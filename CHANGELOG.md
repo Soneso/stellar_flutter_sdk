@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Automatic context rule resolution prefers a rule for the invoked contract or the deployed code over a Default rule when both match the selected signers in the same tier, so the policies of the specific rule, such as a spending limit, are checked. The preference holds within a tier: when several specific rules tie in the first tier, the second tier can still select a Default rule.
 - Automatic context rule resolution leaves out a context rule whose `validUntil` lies before the latest ledger, so a signature does not name a rule that has already expired. `listContextRules` returns expired rules as before. When every rule for a context is left out this way, the error names their IDs.
+- `OZMultiSignerManager.multiSignerTransfer` rejects an empty `selectedSigners` list before it looks up the token decimals, so the call fails with `SmartAccountInvalidInput` without a request.
 
 ## [3.13.0] - 2026-11-27
 

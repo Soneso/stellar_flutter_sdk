@@ -258,11 +258,11 @@ void main() {
   // ==========================================================================
   // multiSignerTransfer — selectedSigners validation
   //
-  // Empty signers must throw SmartAccountInvalidInput. The guard is reached after
-  // requireConnected + requireStellarAddress(recipient) + self-transfer guard
-  // + amount conversion + multiSignerContractCall's requireContractAddress
-  // for the token contract; supplying valid distinct addresses ensures the
-  // failure surfaces on the empty-signers leg.
+  // Empty signers must throw SmartAccountInvalidInput. The guard runs after
+  // requireConnected, requireStellarAddress(recipient) and the self-transfer
+  // guard, and before the decimals lookup and the amount conversion.
+  // Supplying valid distinct addresses ensures the failure surfaces on the
+  // empty-signers leg.
   // ==========================================================================
 
   group('multiSignerTransfer signers validation', () {
@@ -285,6 +285,35 @@ void main() {
         );
       }
     });
+
+    test(
+      'emptySigners_omittedDecimals_throwsInvalidInputWithoutRpcCalls',
+      () async {
+        final mock = MockSorobanServer();
+        final kit = FakePipelineKit(sorobanServer: mock)
+          ..setConnected(credentialId: 'cred', contractId: _validContractId);
+        final manager = OZMultiSignerManager(kit);
+
+        await expectLater(
+          () => manager.multiSignerTransfer(
+            tokenContract: _validTargetContract,
+            recipient: _validAccountAddress,
+            amount: '10',
+            selectedSigners: const <OZSelectedSigner>[],
+          ),
+          throwsA(
+            isA<SmartAccountInvalidInput>().having(
+              (e) => e.message,
+              'message',
+              contains('At least one signer must be provided'),
+            ),
+          ),
+        );
+        expect(mock.getAccountCalls, isEmpty);
+        expect(mock.simulateCalls, isEmpty);
+        expect(mock.sendCalls, isEmpty);
+      },
+    );
   });
 
   // ==========================================================================

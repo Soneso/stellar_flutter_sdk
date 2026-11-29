@@ -114,6 +114,14 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
       );
     }
 
+    // Check before the decimals lookup so a caller error costs no request.
+    if (selectedSigners.isEmpty) {
+      throw SmartAccountValidationException.invalidInput(
+        'selectedSigners',
+        'At least one signer must be provided',
+      );
+    }
+
     final resolvedDecimals =
         decimals ??
         await _kit.transactionOperations.fetchTokenDecimals(tokenContract);
