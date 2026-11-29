@@ -92,7 +92,7 @@ The constructor throws `SmartAccountConfigurationException` when `accountWasmHas
 | `storage` | `OZStorageAdapter` | `OZInMemoryStorageAdapter()` | Credential/session persistence |
 | `externalWallet` | `OZExternalWalletAdapter?` | `null` | Wallet adapter (Freighter/LOBSTR-style) injected into `kit.externalSigners` |
 | `externalEd25519Adapter` | `OZExternalEd25519SignerAdapter?` | `null` | Ed25519 adapter (hardware wallet, HSM, remote signer) injected into `kit.externalSigners` |
-| `maxContextRuleScanId` | `int` | `50` | Highest context-rule ID to scan when listing |
+| `maxContextRuleScanId` | `int` | `50` | Exclusive upper bound on the context-rule IDs scanned when listing |
 | `defaultPolicies` | `Map<String, OZPolicyInstallParams>` | `{}` | Policies installed on a new wallet's default context rule at deploy time; a per-call `policies` argument overrides it |
 | `sorobanServer` | `SorobanServer?` | `null` | Preconfigured RPC server (custom Dio httpClient, proxies); when omitted the kit builds one from `rpcUrl` |
 | `useUpgradedAuth` | `bool` | `true` | Credential arm of the kit's simulations and the `fundWallet` source-account conversion: `ADDRESS_V2` by default; `false` keeps the authorization XDR within the pre-protocol-27 schema for relayers that cannot parse protocol 27 XDR |
@@ -682,7 +682,7 @@ if (result.success) {
 
 ### contractCall
 
-Calls an arbitrary function on an external contract, authorized by the smart account (context-rule type `CallContract(target)`).
+Calls an arbitrary function on an external contract, authorized by the smart account through a matching context rule (`CallContract(target)` or `Default`).
 
 ```dart
 import 'package:dio/dio.dart' as dio;

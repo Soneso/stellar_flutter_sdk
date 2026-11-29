@@ -1753,7 +1753,7 @@ Returns the number of context rules on the connected smart account.
 Future<List<XdrSCVal>> getAllContextRules({int? maxScanId}) async
 ```
 
-Returns the raw `XdrSCVal` representation of every stored context rule. Iterates monotonic IDs from 0 to `maxScanId` (defaulting to `config.maxContextRuleScanId`), skipping gaps from removed rules, and stops once the resolved count equals the on-chain reported rule count.
+Returns the raw `XdrSCVal` representation of the stored context rules with an ID lower than `maxScanId` (defaulting to `config.maxContextRuleScanId`), expired rules included. Iterates monotonic IDs from 0, skipping gaps from removed rules, and stops once the resolved count equals the on-chain reported rule count.
 
 #### listContextRules
 
@@ -1761,7 +1761,7 @@ Returns the raw `XdrSCVal` representation of every stored context rule. Iterates
 Future<List<OZParsedContextRule>> listContextRules({int? maxScanId}) async
 ```
 
-Returns every stored context rule parsed into an `OZParsedContextRule`, expired rules included.
+Calls `getAllContextRules` with `maxScanId` and returns each rule parsed into an `OZParsedContextRule`, expired rules included.
 
 #### updateName
 

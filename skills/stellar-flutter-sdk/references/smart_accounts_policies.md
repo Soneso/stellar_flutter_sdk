@@ -48,7 +48,7 @@ When a transaction runs, each auth context names the one rule that authorizes it
 
 **Single-passkey vs multi-signer.** Every state-changing method on the signer / context-rule / policy managers takes an optional `selectedSigners` list:
 
-- `selectedSigners` empty (the default) -> single-passkey fast path: the connected passkey alone authorizes (one biometric prompt).
+- `selectedSigners` empty (the default) -> single-passkey fast path: only the connected passkey signs (one biometric prompt for each auth entry of the smart account), and the context rule decides whether that signature authorizes the operation.
 - `selectedSigners` non-empty -> routes through `OZMultiSignerManager.submitWithMultipleSigners`: every signer in the list signs. Every passkey entry needs `keyData`, so a bare `OZSelectedSignerPasskey()` fails, while one complete selector for the connected passkey is valid. See [Single-passkey collapse rule](#single-passkey-collapse-rule).
 
 Kit sub-managers covered here (all accessed as properties, never called):
@@ -856,7 +856,7 @@ Throws `SmartAccountInvalidInput` if the policy is not on the rule.
 
 - **Any state-changing manager method with `selectedSigners` non-empty** — signer/policy/context-rule edits, threshold changes.
 - **`multiSignerTransfer`** — SEP-41 `transfer` on a token contract.
-- **`multiSignerContractCall`** — arbitrary contract call authorized under a `CallContract(target)` rule.
+- **`multiSignerContractCall`**: arbitrary contract call authorized under a matching context rule (`CallContract(target)` or `Default`).
 - **`multiSignerExecuteAndSubmit`** — arbitrary call routed through the smart account's own `execute(target, target_fn, target_args)` entry point; the target sees the smart account as the invoker.
 
 ### Single-passkey collapse rule
@@ -1017,7 +1017,7 @@ if (result.success) print('Multi-sig transfer ok: ${result.hash}');
 
 ### multiSignerContractCall
 
-Direct call to an external contract, authorized under a `CallContract` rule on the target.
+Direct call to an external contract, authorized under a matching context rule: a `CallContract` rule on the target or a `Default` rule.
 
 ```dart
 Future<OZTransactionResult> multiSignerContractCall({
@@ -1233,8 +1233,9 @@ if (connected is! OZConnectWalletConnected) {
 final backup = OZSelectedSignerWallet('GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ');
 
 // 4. Add the new passkey on-chain, authorized by the backup signer. The
-//    non-empty selectedSigners list is load-bearing: an empty list would route
-//    to the (nonexistent) new passkey and fail with 3016 UnauthorizedSigner.
+//    non-empty selectedSigners list is load-bearing: an empty list would sign
+//    with the new passkey, which no rule holds yet, and the SDK would throw
+//    SmartAccountCredentialNotFound before submitting.
 final addResult = await kit.signerManager.addPasskey(
   contextRuleId: 0,
   publicKey: reg.publicKey,
@@ -1364,7 +1365,7 @@ When the smart account contract rejects a call in simulation, `SmartAccountTrans
 | 3002 | UnvalidatedContext | The named rule has expired, its type does not match the context, or it has no policies and one of its signers did not sign | Name a rule that matches the context and has not expired; on a rule without policies, every signer signs. When no rule matches, automatic resolution throws `SmartAccountInvalidInput` during signing, before submission. |
 | 3003 | ExternalVerificationFailed | Verifier contract rejected the signature | Signature or key data is wrong, or the verifier was upgraded. |
 | 3004 | NoSignersAndPolicies | Rule would have 0 signers and 0 policies | Supply at least one signer or one policy. |
-| 3005 | PastValidUntil | `validUntil` is <= current ledger | Compute `validUntil` from a future ledger sequence: `(await SorobanServer(kit.config.rpcUrl).getLatestLedger()).sequence` plus a window. |
+| 3005 | PastValidUntil | `validUntil` is before the current ledger | Compute `validUntil` from a future ledger sequence: `(await SorobanServer(kit.config.rpcUrl).getLatestLedger()).sequence` plus a window. |
 | 3006 | SignerNotFound | `signerId` not present on the rule | Use `OZParsedContextRule.signerIds`. |
 | 3007 | DuplicateSigner | Signer already on the rule | Each signer can appear at most once per rule. |
 | 3008 | PolicyNotFound | `policyId` not present on the rule | Use `OZParsedContextRule.policyIds`. |
@@ -1409,7 +1410,7 @@ When the smart account contract rejects a call in simulation, `SmartAccountTrans
 | 3224 | HistoryCapacityExceeded | Transfer history exceeds the per-account/rule cap |
 | 3225 | AlreadyInstalled | Policy already installed on this rule |
 | 3226 | LessThanZero | `transfer` amount argument is negative |
-| 3227 | OnlyCallContractAllowed | Policy installed on a `Default` or `CreateContract` rule; only `CallContract` rules are supported |
+| 3227 | OnlyCallContractAllowed | Policy installed on a `Default`, `CreateContract` or `CreateContractExternalRef` rule; only `CallContract` rules are supported |
 
 ### Handling pattern
 
