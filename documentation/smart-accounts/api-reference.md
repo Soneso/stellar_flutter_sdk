@@ -741,11 +741,12 @@ Future<OZTransactionResult> transfer({
   required String amount,
   int? decimals,
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
   dio.CancelToken? cancelToken,
 }) async
 ```
 
-SEP-41 token transfer from the connected smart account to `recipient`. The decimal `amount` is converted to the token's base units and the transaction is built as a direct `transfer(from, to, amount)` invocation on the token contract; authorisation runs against the matching `CallContract(tokenContract)` context rule.
+SEP-41 token transfer from the connected smart account to `recipient`. The decimal `amount` is converted to the token's base units and the transaction is built as a direct `transfer(from, to, amount)` invocation on the token contract. Authorisation runs against the [context rule that the SDK resolves](#ozresolvecontextruleids-typedef) for the call or that `resolveContextRuleIds` supplies.
 
 **Parameters:**
 
@@ -754,6 +755,7 @@ SEP-41 token transfer from the connected smart account to `recipient`. The decim
 - `amount`: Decimal amount, e.g. `"100"` or `"10.5"`. Converted to the token's base units.
 - `decimals`: Token decimal scale used to convert `amount`. When `null` (default), the token's on-chain `decimals()` is fetched via `fetchTokenDecimals`.
 - `forceMethod`: Optional `OZSubmissionMethod` override.
+- `resolveContextRuleIds`: Optional callback supplying per-entry context-rule IDs. Provide a callback when automatic resolution cannot choose one rule or to bypass auto-resolution.
 
 **Returns:** An `OZTransactionResult` carrying the submission outcome.
 
@@ -805,7 +807,7 @@ Future<OZTransactionResult> contractCall({
 }) async
 ```
 
-Invokes an arbitrary function on an external contract directly from the smart account. The host function calls `target.targetFn(targetArgs)` without going through the smart account's `execute()` entry point. The matching `CallContract(target)` context rule is used for authorisation.
+Invokes an arbitrary function on an external contract directly from the smart account. The host function calls `target.targetFn(targetArgs)` without going through the smart account's `execute()` entry point. Authorisation runs against the [context rule that the SDK resolves](#ozresolvecontextruleids-typedef) for the call or that `resolveContextRuleIds` supplies.
 
 **Parameters:**
 
@@ -897,6 +899,28 @@ typedef OZResolveContextRuleIds = Future<List<int>> Function(
 ```
 
 Optional callback invoked during signing for each authorisation entry that matches the connected smart account. Receives the entry and its index in the auth-entries list and returns the context-rule IDs to use for the entry. When no callback is supplied the SDK auto-resolves the rule IDs from the connected signer and the active context rules.
+
+Automatic resolution picks one rule for each invocation context of the entry. It reads the rules through `listContextRules`, which scans the rule IDs lower than `maxContextRuleScanId`. It considers the rules whose type matches the context and leaves out every rule whose `validUntil` lies before the latest ledger. `listContextRules` still returns such rules. The signers that sign are the connected passkey, or the `selectedSigners` when that list is not empty.
+
+- When exactly one rule remains, automatic resolution uses it, whatever its signers.
+- When several rules remain, two steps compare them with the signers that sign. First: a rule whose signers are exactly those signers. Second: a rule without policies whose signers are all among those signers. The first step that leaves exactly one rule decides.
+- A Default rule matches any operation. Each step prefers rules for a specific context over a Default rule that qualifies with them, then checks whether exactly one rule remains.
+
+Provide a callback when automatic resolution cannot choose one rule or to bypass auto-resolution. A call that names an expired rule through the callback fails in the contract with 3002 `UnvalidatedContext`.
+
+When automatic resolution cannot choose, signing throws `SmartAccountInvalidInput` before the SDK submits the transaction. The message names the context in the printed form of [`OZContextRuleType`](#ozcontextruletype-sealed). When no rule for the context remains, the message reads:
+
+```text
+Invalid input for contextRuleIds: No context rule matches <context>. Add a rule for this context type or a Default rule.
+```
+
+The account then needs a rule for the context or a Default rule that has not expired. When such a rule has an ID the scan does not reach, raise `maxContextRuleScanId` or pass the ID through the callback. When automatic resolution left out expired rules for the context, the message continues with `Automatic resolution left out the rules that expired before ledger <ledger>: <ids>.`
+
+When several rules remain and no step leaves exactly one, the message reads as follows; pass the rule IDs through `resolveContextRuleIds`:
+
+```text
+Invalid input for contextRuleIds: Unable to resolve a unique context rule for <context>. Pass the rule IDs through resolveContextRuleIds. Matched <n> rules: <ids>.
+```
 
 #### OZSubmissionMethod
 
@@ -1160,6 +1184,7 @@ Future<OZAddPasskeySignerResult> addNewPasskeySigner({
   required String userName,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 }) async
 ```
 
@@ -1176,6 +1201,7 @@ Future<OZTransactionResult> addPasskey({
   required Uint8List credentialId,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 }) async
 ```
 
@@ -1189,6 +1215,7 @@ Future<OZTransactionResult> addDelegated({
   required String address,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 }) async
 ```
 
@@ -1205,6 +1232,7 @@ Future<OZTransactionResult> addEd25519({
   required Uint8List publicKey,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 }) async
 ```
 
@@ -1218,6 +1246,7 @@ Future<OZTransactionResult> removeSigner({
   required int signerId,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 }) async
 ```
 
@@ -1233,6 +1262,7 @@ Future<OZTransactionResult> removeSignerBySigner({
   required OZSmartAccountSigner signer,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 }) async
 ```
 
@@ -1297,7 +1327,7 @@ Future<OZTransactionResult> multiSignerContractCall({
 }) async
 ```
 
-Calls an arbitrary function on an external contract directly, with multi-signer authorisation. The smart account's matching `CallContract(target)` context rule is used for authorisation.
+Calls an arbitrary function on an external contract directly, with multi-signer authorisation. Authorisation runs against the [context rule that the SDK resolves](#ozresolvecontextruleids-typedef) for the call or that `resolveContextRuleIds` supplies.
 
 #### multiSignerExecuteAndSubmit
 
@@ -1684,6 +1714,7 @@ Future<OZTransactionResult> addContextRule({
       const <String, OZPolicyInstallParams>{},
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 }) async
 ```
 
@@ -1696,6 +1727,7 @@ Adds a new context rule.
 - `validUntil`: Optional expiration ledger. `null` means no expiration.
 - `signers`: Signers attached to the rule. Must obey the per-rule maximum; each external signer's key data must be at most `OZConstants.maxExternalKeySize` (256) bytes.
 - `policies`: Map from policy contract address to its installation parameters as an `OZPolicyInstallParams`. Use a typed subclass such as `OZSimpleThresholdPolicyParams`, or `OZRawPolicyParams` to wrap a pre-encoded `XdrSCVal` for custom policies. Validated and ordered deterministically before submission.
+- `resolveContextRuleIds`: Optional callback supplying per-entry context-rule IDs. Provide a callback when automatic resolution cannot choose one rule or to bypass auto-resolution.
 
 Throws `SmartAccountValidationException.invalidInput` when the name is empty or exceeds the byte limit, when both `signers` and `policies` are empty, or when the signer, key-data, or policy limits are exceeded. It throws the same for a Delegated signer that is the wallet itself or the shared default deployer. Throws `SmartAccountInvalidAddress` when any other Delegated signer is not a `G…` address or a policy address is malformed.
 
@@ -1713,7 +1745,7 @@ Returns the raw `XdrSCVal` for the rule with the supplied on-chain `id`. Use `li
 Future<int> getContextRulesCount() async
 ```
 
-Returns the number of currently active context rules on the connected smart account.
+Returns the number of context rules on the connected smart account.
 
 #### getAllContextRules
 
@@ -1721,7 +1753,7 @@ Returns the number of currently active context rules on the connected smart acco
 Future<List<XdrSCVal>> getAllContextRules({int? maxScanId}) async
 ```
 
-Returns the raw `XdrSCVal` representation of every active context rule. Iterates monotonic IDs from 0 to `maxScanId` (defaulting to `config.maxContextRuleScanId`), skipping gaps from removed rules, and stops once the resolved count equals the on-chain reported active count.
+Returns the raw `XdrSCVal` representation of every stored context rule. Iterates monotonic IDs from 0 to `maxScanId` (defaulting to `config.maxContextRuleScanId`), skipping gaps from removed rules, and stops once the resolved count equals the on-chain reported rule count.
 
 #### listContextRules
 
@@ -1729,7 +1761,7 @@ Returns the raw `XdrSCVal` representation of every active context rule. Iterates
 Future<List<OZParsedContextRule>> listContextRules({int? maxScanId}) async
 ```
 
-Returns every active context rule parsed into an `OZParsedContextRule`.
+Returns every stored context rule parsed into an `OZParsedContextRule`, expired rules included.
 
 #### updateName
 
@@ -1739,6 +1771,7 @@ Future<OZTransactionResult> updateName({
   required String name,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 }) async
 ```
 
@@ -1752,6 +1785,7 @@ Future<OZTransactionResult> updateValidUntil({
   int? validUntil,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 }) async
 ```
 
@@ -1764,6 +1798,7 @@ Future<OZTransactionResult> removeContextRule({
   required int id,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 }) async
 ```
 
@@ -1794,6 +1829,7 @@ Future<OZTransactionResult> addSimpleThreshold({
   required int threshold,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 }) async
 ```
 
@@ -1809,6 +1845,7 @@ Future<OZTransactionResult> addWeightedThreshold({
   required int threshold,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 }) async
 ```
 
@@ -1825,6 +1862,7 @@ Future<OZTransactionResult> addSpendingLimit({
   int decimals = 7,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 }) async
 ```
 
@@ -1839,6 +1877,7 @@ Future<OZTransactionResult> addPolicy({
   required OZPolicyInstallParams installParams,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 }) async
 ```
 
@@ -1851,6 +1890,7 @@ Adds a policy with custom installation parameters. This is the generic entry poi
 - `installParams`: The policy's installation parameters as an `OZPolicyInstallParams`. Use a typed subclass such as `OZSimpleThresholdPolicyParams`, or `OZRawPolicyParams` to wrap a pre-encoded `XdrSCVal` for custom policies.
 - `selectedSigners`: Empty routes the single-signer passkey path; non-empty routes the multi-signer pipeline.
 - `forceMethod`: Overrides direct-vs-relayer submission.
+- `resolveContextRuleIds`: Optional callback supplying per-entry context-rule IDs. Provide a callback when automatic resolution cannot choose one rule or to bypass auto-resolution.
 
 #### removePolicy
 
@@ -1860,6 +1900,7 @@ Future<OZTransactionResult> removePolicy({
   required int policyId,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 }) async
 ```
 
@@ -1873,6 +1914,7 @@ Future<OZTransactionResult> removePolicyByAddress({
   required String policyAddress,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 }) async
 ```
 
@@ -3673,6 +3715,8 @@ final class OZContextRuleTypeCreateContractExternalRef extends OZContextRuleType
 - `OZContextRuleTypeCallContract` → `Vec([Symbol("CallContract"), Address(contractAddress)])`
 - `OZContextRuleTypeCreateContract` → `Vec([Symbol("CreateContract"), Bytes(wasmHash)])`
 - `OZContextRuleTypeCreateContractExternalRef` → `Vec([Symbol("CreateContractExternalRef"), Address(owner), String(tag)])`
+
+`toString` prints a value as `Default`, `CallContract:<contract address>`, `CreateContract:<WASM hash in lowercase hex>` or `CreateContractExternalRef:<owner>:<tag>`. The context rule resolution errors name the context in this form.
 
 `OZContextRuleTypeCreateContract` defensively copies the supplied `wasmHash` and uses constant-time byte equality.
 

@@ -44,7 +44,7 @@ Smart Account (C-address)
         +-- Policies: [WeightedThreshold(weights, 80)]
 ```
 
-When a transaction runs, each auth context names the one rule that authorizes it. The SDK resolves the rule id from the selected signers and the rules whose type matches the context (a rule of type `Default` matches any context), or your `resolveContextRuleIds` callback supplies it. The contract checks only that rule. A rule without policies passes when every one of its signers has signed; on a rule with policies, each policy enforces its condition and panics when it is not met. An expired rule fails the call (3002 `UnvalidatedContext`) with no fallback to another rule.
+When a transaction runs, each auth context names the one rule that authorizes it. The SDK resolves the rule id from the selected signers and the rules whose type matches the context (a rule of type `Default` matches any context), or your `resolveContextRuleIds` callback supplies it. The contract checks only that rule. A rule without policies passes when every one of its signers has signed; on a rule with policies, each policy enforces its condition and panics when it is not met. An expired rule that your callback names fails the call (3002 `UnvalidatedContext`) with no fallback to another rule. Automatic resolution leaves expired rules out (see [OZResolveContextRuleIds](#ozresolvecontextruleids-advanced)).
 
 **Single-passkey vs multi-signer.** Every state-changing method on the signer / context-rule / policy managers takes an optional `selectedSigners` list:
 
@@ -83,6 +83,7 @@ Future<OZAddPasskeySignerResult> addNewPasskeySigner({
   required String userName,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 });
 
 class OZAddPasskeySignerResult {
@@ -119,6 +120,7 @@ Future<OZTransactionResult> addPasskey({
   required Uint8List credentialId, // raw bytes, NOT Base64URL
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 });
 ```
 
@@ -143,6 +145,7 @@ Future<OZTransactionResult> addDelegated({
   required String address, // G-address of an account; a C-address is refused
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 });
 ```
 
@@ -170,6 +173,7 @@ Future<OZTransactionResult> addEd25519({
   required Uint8List publicKey,    // 32 bytes
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 });
 ```
 
@@ -194,6 +198,7 @@ Future<OZTransactionResult> removeSigner({
   required int signerId,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 });
 ```
 
@@ -224,6 +229,7 @@ Future<OZTransactionResult> removeSignerBySigner({
   required OZSmartAccountSigner signer,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 });
 ```
 
@@ -366,6 +372,7 @@ Future<OZTransactionResult> addContextRule({
   Map<String, OZPolicyInstallParams> policies = const <String, OZPolicyInstallParams>{}, // C-address -> install params
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 });
 ```
 
@@ -441,7 +448,7 @@ final rules = await kit.contextRuleManager.listContextRules();
 for (final rule in rules) {
   print('Rule #${rule.id}: ${rule.name} (${rule.contextType})');
   print('  signers: ${rule.signers.length}  policies: ${rule.policies.length}');
-  if (rule.validUntil != null) print('  expires at ledger ${rule.validUntil}');
+  if (rule.validUntil != null) print('  valid until ledger ${rule.validUntil}');
 }
 ```
 
@@ -457,6 +464,7 @@ Future<OZTransactionResult> updateName({
   required String name,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 });
 ```
 
@@ -477,6 +485,7 @@ Future<OZTransactionResult> updateValidUntil({
   int? validUntil,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 });
 ```
 
@@ -492,7 +501,7 @@ await kit.contextRuleManager.updateValidUntil(id: 1, validUntil: inAWeek);
 await kit.contextRuleManager.updateValidUntil(id: 1, validUntil: null);
 ```
 
-Once `validUntil` is past, a call that names the rule fails with 3002 `UnvalidatedContext`; the contract does not fall back to another rule. Expired rules remain on-chain until `removeContextRule`, and the SDK's rule resolution does not skip them, so remove an expired rule or name a valid one through `resolveContextRuleIds`.
+`validUntil` is the last ledger at which the rule applies. After that ledger, a call that names the rule fails with 3002 `UnvalidatedContext`; the contract does not fall back to another rule. Expired rules remain on-chain until `removeContextRule`, and `listContextRules` still returns them; automatic resolution leaves out every rule whose `validUntil` lies before the latest ledger.
 
 ### removeContextRule
 
@@ -501,6 +510,7 @@ Future<OZTransactionResult> removeContextRule({
   required int id,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 });
 ```
 
@@ -565,6 +575,7 @@ Future<OZTransactionResult> addPolicy({
   required OZPolicyInstallParams installParams,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 });
 ```
 
@@ -625,6 +636,7 @@ Future<OZTransactionResult> addSimpleThreshold({
   required int threshold, // >= 1
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 });
 ```
 
@@ -652,6 +664,7 @@ Future<OZTransactionResult> addWeightedThreshold({
   required int threshold,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 });
 ```
 
@@ -684,6 +697,7 @@ Future<OZTransactionResult> addSpendingLimit({
   int decimals = 7,             // scale used to convert spendingLimit to base units
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 });
 ```
 
@@ -796,6 +810,7 @@ Future<OZTransactionResult> removePolicy({
   required int policyId,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 });
 ```
 
@@ -817,6 +832,7 @@ Future<OZTransactionResult> removePolicyByAddress({
   required String policyAddress,
   List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 });
 ```
 
@@ -1074,7 +1090,13 @@ typedef OZResolveContextRuleIds = Future<List<int>> Function(
 );
 ```
 
-The SDK auto-resolves which rule IDs each auth entry should invoke via a 3-tier match against `selectedSigners` (exact set, rule-subset with no policies, selected-subset). Supply this callback to force a choice or to disambiguate.
+Without the callback, the SDK resolves one rule ID for each invocation context of an auth entry. It reads the rules through `listContextRules`, which scans the rule IDs lower than `maxContextRuleScanId`. It considers the rules whose type matches the context and leaves out every rule whose `validUntil` lies before the latest ledger. `listContextRules` still returns such rules. The signers that sign are the `selectedSigners` of a multi-signer call, or the connected passkey on the single-passkey path.
+
+- Exactly one rule remains: the SDK uses it, whatever its signers.
+- Several rules remain: two steps compare them with the signers that sign. First, a rule whose signers are exactly those signers; second, a rule without policies whose signers are all among those signers. The first step that leaves exactly one rule decides.
+- Within a step, a rule for the specific context (a contract call, a contract creation) is preferred over a Default rule. A Default rule matches any operation.
+
+A threshold rule signed by some of its signers passes neither step, so automatic resolution cannot choose it beside another rule for the same context. Provide a callback when automatic resolution cannot choose one rule or to bypass auto-resolution. A call that names an expired rule through the callback fails in the contract with 3002 `UnvalidatedContext`.
 
 ```dart
 // From your app: kit (OZSmartAccountKit), recipient (String), signers (List<OZSelectedSigner>), tokenSac (String)
@@ -1089,7 +1111,21 @@ await kit.multiSignerManager.multiSignerTransfer(
 );
 ```
 
-When auto-resolution cannot find a unique rule it throws `SmartAccountInvalidInput` with one of: "No context rule matches ..." (add a matching or Default rule), "Selected signers match multiple context rules: ..." (use the callback), or "No context rule contains all selected signers." (the selection crosses rules).
+When automatic resolution cannot choose, signing throws `SmartAccountInvalidInput` before the SDK submits the transaction. `<context>` in the message is the printed form of `OZContextRuleType`: `Default`, `CallContract:<contract address>`, `CreateContract:<WASM hash in lowercase hex>` or `CreateContractExternalRef:<owner>:<tag>`.
+
+When no rule for the context remains, the account needs a rule for the context or a Default rule that has not expired. When such a rule has an ID the scan does not reach, raise `maxContextRuleScanId` or pass the ID through the callback. The message reads:
+
+```text
+Invalid input for contextRuleIds: No context rule matches <context>. Add a rule for this context type or a Default rule.
+```
+
+When automatic resolution left out expired rules for the context, the message continues with `Automatic resolution left out the rules that expired before ledger <ledger>: <ids>.`
+
+When several rules remain and no step leaves exactly one, pass the intended rule IDs through `resolveContextRuleIds`, as the `forceRule2` example does. The message reads:
+
+```text
+Invalid input for contextRuleIds: Unable to resolve a unique context rule for <context>. Pass the rule IDs through resolveContextRuleIds. Matched <n> rules: <ids>.
+```
 
 ### Custody requirements
 
@@ -1325,7 +1361,7 @@ When the smart account contract rejects a call in simulation, `SmartAccountTrans
 | Code | Symbol | Meaning | Fix |
 |------|--------|---------|-----|
 | 3000 | ContextRuleNotFound | `contextRuleId` does not exist | Pass a valid ID from `listContextRules()`; IDs are never reused. |
-| 3002 | UnvalidatedContext | No rule matches this operation's context type | Add a `CallContract` / `CreateContract` rule, or a `Default` rule. |
+| 3002 | UnvalidatedContext | The named rule has expired, its type does not match the context, or it has no policies and one of its signers did not sign | Name a rule that matches the context and has not expired; on a rule without policies, every signer signs. When no rule matches, automatic resolution throws `SmartAccountInvalidInput` during signing, before submission. |
 | 3003 | ExternalVerificationFailed | Verifier contract rejected the signature | Signature or key data is wrong, or the verifier was upgraded. |
 | 3004 | NoSignersAndPolicies | Rule would have 0 signers and 0 policies | Supply at least one signer or one policy. |
 | 3005 | PastValidUntil | `validUntil` is <= current ledger | Compute `validUntil` from a future ledger sequence: `(await SorobanServer(kit.config.rpcUrl).getLatestLedger()).sequence` plus a window. |

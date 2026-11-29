@@ -380,7 +380,7 @@ When a context rule requires multiple signers, use
 `kit.multiSignerManager` to coordinate signatures. `multiSignerTransfer()`
 handles token transfers; `multiSignerContractCall()` handles arbitrary
 external contract calls (e.g., governance votes, multisig swaps),
-authorized through the matching call-contract context rule; and
+authorized through the matching context rule; and
 `multiSignerExecuteAndSubmit()` routes a call through the smart account's
 `execute` entry point.
 

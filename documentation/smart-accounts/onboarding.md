@@ -112,11 +112,11 @@ Each context rule stores:
 - A name (human-readable string).
 - A list of signers (up to 15).
 - A list of policies (up to 5).
-- An optional expiration ledger number, useful for temporary authorization grants. After that ledger the contract rejects the rule; automatic resolution ignores the expiration, so choose or create a rule that has not expired.
+- An optional expiration ledger number, the last ledger at which the rule applies, useful for temporary authorization grants. After that ledger the contract rejects the rule with error 3002 `UnvalidatedContext`. Automatic resolution leaves an expired rule out, and `listContextRules` still returns it.
 
 Each context rule supports up to 15 signers and 5 policies.
 
-When a transaction requires authorization, the contract checks one rule per authorization context, the rule the client names. The SDK resolves the rule ids automatically or takes them from your `resolveContextRuleIds` callback, and signs them with the payload. A Default rule matches any context.
+When a transaction requires authorization, the contract checks one rule per authorization context, the rule the client names. The SDK resolves the rule ids automatically or takes them from your `resolveContextRuleIds` callback, and signs them with the payload. A Default rule matches any context. Automatic resolution reads the rules with an ID lower than `maxContextRuleScanId` and uses the only rule for the context. With several rules, a first step looks for a rule whose signers are exactly the signers that sign. A second step looks for a rule without policies whose signers all sign. Each step prefers a rule for the specific context over a Default rule, and the first step that leaves exactly one rule decides. Otherwise signing throws `SmartAccountInvalidInput`. Provide a callback when automatic resolution cannot choose one rule or to bypass auto-resolution. The [API reference](api-reference.md#ozresolvecontextruleids-typedef) describes the rules and the errors in full.
 
 SDK methods:
 ```dart
@@ -130,7 +130,7 @@ await kit.contextRuleManager.addContextRule(
   signers: <OZSmartAccountSigner>[delegatedSigner, passkeySigner],
 );
 
-// Get count of active rules
+// Get the number of context rules
 final count = await kit.contextRuleManager.getContextRulesCount();
 
 // Get a specific rule by id

@@ -659,6 +659,7 @@ Future<OZTransactionResult> transfer({
   required String amount,        // decimal string — converted to the token's base units
   int? decimals,                 // token decimal scale; null fetches decimals() on-chain
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
   dio.CancelToken? cancelToken,
 });
 ```
