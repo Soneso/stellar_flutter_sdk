@@ -67,6 +67,7 @@ class OZSigningOperationState {
   const OZSigningOperationState({
     required this.authDigestScheme,
     required this.expirationLedger,
+    required this.latestLedger,
   });
 
   /// The digest scheme of the wallet's code, or `null` when no auth entry
@@ -75,6 +76,10 @@ class OZSigningOperationState {
 
   /// The ledger at which the signatures expire.
   final int expirationLedger;
+
+  /// The latest ledger the signing read reported; expired context rules
+  /// are judged against it.
+  final int latestLedger;
 }
 
 /// Prepares one signing operation over the simulated [authEntries] for the
@@ -117,6 +122,7 @@ Future<OZSigningOperationState> ozPrepareSigningOperation(
     return OZSigningOperationState(
       authDigestScheme: null,
       expirationLedger: sequence + expirationLedgers,
+      latestLedger: sequence,
     );
   }
 
@@ -124,6 +130,7 @@ Future<OZSigningOperationState> ozPrepareSigningOperation(
   return OZSigningOperationState(
     authDigestScheme: read.scheme,
     expirationLedger: read.latestLedger + expirationLedgers,
+    latestLedger: read.latestLedger,
   );
 }
 

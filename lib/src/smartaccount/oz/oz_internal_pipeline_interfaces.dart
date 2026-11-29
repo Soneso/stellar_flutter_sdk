@@ -51,11 +51,14 @@ abstract class OZContextRuleManagerInterface {
   /// Resolves the context rule IDs that apply to the given auth entry under
   /// the supplied signers and pre-fetched context rules. Implementations
   /// must accept the [contextRules] returned by [listContextRules].
+  /// With [latestLedger], rules whose `validUntil` lies before that ledger
+  /// are left out.
   Future<List<int>> resolveContextRuleIdsForEntry(
     XdrSorobanAuthorizationEntry entry,
     List<OZSmartAccountSigner> signers,
-    List<OZParsedContextRule> contextRules,
-  );
+    List<OZParsedContextRule> contextRules, {
+    required int? latestLedger,
+  });
 
   /// Returns the raw on-chain `ScVal` representations of every active
   /// context rule, used to discover external-signer key data when local
@@ -93,10 +96,13 @@ abstract class OZMultiSignerManagerInterface {
   /// optional [forceMethod] mirrors the named parameter on the concrete
   /// implementation and forces submission via RPC or relayer respectively
   /// instead of letting the SDK pick automatically.
+  /// The optional [resolveContextRuleIds] supplies the context rule IDs
+  /// for each auth entry and replaces the automatic resolution.
   Future<OZTransactionResult> submitWithMultipleSigners({
     required XdrHostFunction hostFunction,
     required List<OZSelectedSigner> selectedSigners,
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   });
 }
 

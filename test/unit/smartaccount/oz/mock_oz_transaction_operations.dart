@@ -92,6 +92,7 @@ class MockOZTransactionOperations extends OZTransactionOperations {
     required String amount,
     int? decimals,
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
     dio.CancelToken? cancelToken,
   }) async {
     transferCalls.add(
@@ -101,6 +102,7 @@ class MockOZTransactionOperations extends OZTransactionOperations {
         amount: amount,
         decimals: decimals,
         forceMethod: forceMethod,
+        resolveContextRuleIds: resolveContextRuleIds,
         cancelToken: cancelToken,
       ),
     );
@@ -202,6 +204,7 @@ class TransferInvocation {
     required this.amount,
     required this.decimals,
     required this.forceMethod,
+    required this.resolveContextRuleIds,
     required this.cancelToken,
   });
 
@@ -210,6 +213,7 @@ class TransferInvocation {
   final String amount;
   final int? decimals;
   final OZSubmissionMethod? forceMethod;
+  final OZResolveContextRuleIds? resolveContextRuleIds;
   final dio.CancelToken? cancelToken;
 }
 

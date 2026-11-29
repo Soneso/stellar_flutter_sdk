@@ -49,8 +49,9 @@ class _MutableRuleManager implements OZContextRuleManagerInterface {
   Future<List<int>> resolveContextRuleIdsForEntry(
     XdrSorobanAuthorizationEntry entry,
     List<OZSmartAccountSigner> signers,
-    List<OZParsedContextRule> contextRules,
-  ) async {
+    List<OZParsedContextRule> contextRules, {
+    int? latestLedger,
+  }) async {
     if (rules.isEmpty) return const <int>[];
     return <int>[rules.first.id];
   }
@@ -286,7 +287,7 @@ void main() {
   // Manager behaviour probes
   //
   // Each case captures an externally-observable contract (host function
-  // shape, validation surface, three-tier rule resolution).
+  // shape, validation surface, tiered rule resolution).
   // =======================================================================
 
   group('manager behaviour probes', () {
@@ -352,50 +353,46 @@ void main() {
       expect(h.txOps.submitCalls, isEmpty);
     });
 
-    test(
-      'resolveContextRuleIdsForEntry_threeTierAlgorithm_identicalArbitration',
-      () {
-        // Probe: the 3-tier arbitration. Three rules — exact match,
-        // signer-subset match (no policies), selected-subset match —
-        // exercise tiers 1, 2, and 3 in turn. The Dart resolver returns
-        // the unique winner per tier.
-        final mgr = OZContextRuleManager(FakePipelineKit());
-        final signerA = OZDelegatedSigner(_accountAddressA);
-        final signerB = OZDelegatedSigner(_accountAddressB);
+    test('resolveContextRuleIdsForEntry_exactMatch_identicalArbitration', () {
+      // Probe: the exact-match tier. Two Default rules, one with exactly the
+      // selected signers; the Dart resolver returns it.
+      final mgr = OZContextRuleManager(FakePipelineKit());
+      final signerA = OZDelegatedSigner(_accountAddressA);
+      final signerB = OZDelegatedSigner(_accountAddressB);
 
-        // Tier 1: exact bidirectional signer-set match wins outright.
-        final tier1Rules = <OZParsedContextRule>[
-          OZParsedContextRule(
-            id: 1,
-            contextType: const OZContextRuleTypeDefault(),
-            name: 'exact',
-            signers: <OZSmartAccountSigner>[signerA, signerB],
-            signerIds: const <int>[10, 20],
-            policies: const <String>[],
-            policyIds: const <int>[],
-          ),
-          OZParsedContextRule(
-            id: 2,
-            contextType: const OZContextRuleTypeDefault(),
-            name: 'extra-signer',
-            signers: <OZSmartAccountSigner>[signerA, signerB, signerA],
-            signerIds: const <int>[30, 40, 50],
-            policies: const <String>[],
-            policyIds: const <int>[],
-          ),
-        ];
-        // Build a minimal auth entry for the connected smart-account
-        // contract — the resolver only inspects the invocation tree.
-        final entry = _buildAuthEntry();
-        final selected = <OZSmartAccountSigner>[signerA, signerB];
-        final tier1 = mgr.resolveContextRuleIdsForEntryWithRules(
-          entry,
-          selected,
-          tier1Rules,
-        );
-        expect(tier1, <int>[1]);
-      },
-    );
+      // Tier 1: exact bidirectional signer-set match wins outright.
+      final tier1Rules = <OZParsedContextRule>[
+        OZParsedContextRule(
+          id: 1,
+          contextType: const OZContextRuleTypeDefault(),
+          name: 'exact',
+          signers: <OZSmartAccountSigner>[signerA, signerB],
+          signerIds: const <int>[10, 20],
+          policies: const <String>[],
+          policyIds: const <int>[],
+        ),
+        OZParsedContextRule(
+          id: 2,
+          contextType: const OZContextRuleTypeDefault(),
+          name: 'extra-signer',
+          signers: <OZSmartAccountSigner>[signerA, signerB, signerA],
+          signerIds: const <int>[30, 40, 50],
+          policies: const <String>[],
+          policyIds: const <int>[],
+        ),
+      ];
+      // Build a minimal auth entry for the connected smart-account
+      // contract. The resolver only inspects the invocation tree.
+      final entry = _buildAuthEntry();
+      final selected = <OZSmartAccountSigner>[signerA, signerB];
+      final tier1 = mgr.resolveContextRuleIdsForEntryWithRules(
+        entry,
+        selected,
+        tier1Rules,
+        latestLedger: null,
+      );
+      expect(tier1, <int>[1]);
+    });
   });
 }
 

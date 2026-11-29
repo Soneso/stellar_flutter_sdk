@@ -500,6 +500,7 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
               signedEntry,
               smartAccountSigners,
               contextRules,
+              latestLedger: signingState.latestLedger,
             );
       }
 

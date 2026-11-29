@@ -24,12 +24,14 @@ Future<OZTransactionResult> ozRouteSubmission(
   XdrHostFunction hostFunction,
   List<OZSelectedSigner> selectedSigners,
   OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
 ) {
   if (selectedSigners.isEmpty) {
     return kit.transactionOperations.submit(
       hostFunction: hostFunction,
       auth: const <XdrSorobanAuthorizationEntry>[],
       forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
     );
   }
   final manager = kit.multiSignerManager as OZMultiSignerManagerInterface;
@@ -37,6 +39,7 @@ Future<OZTransactionResult> ozRouteSubmission(
     hostFunction: hostFunction,
     selectedSigners: selectedSigners,
     forceMethod: forceMethod,
+    resolveContextRuleIds: resolveContextRuleIds,
   );
 }
 

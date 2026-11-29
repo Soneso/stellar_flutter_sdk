@@ -109,6 +109,26 @@ Future<Uint8List> harnessPayload(XdrSorobanAuthorizationEntry entry) =>
       Network.TESTNET.networkPassphrase,
     );
 
+/// The on-chain value of a Default rule without signers and policies that
+/// is valid until [validUntil], or without expiry.
+XdrSCVal harnessDefaultRule(int id, {int? validUntil}) {
+  XdrSCMapEntry field(String key, XdrSCVal value) =>
+      XdrSCMapEntry(XdrSCVal.forSymbol(key), value);
+  return XdrSCVal.forMap(<XdrSCMapEntry>[
+    field('context_type', const OZContextRuleTypeDefault().toScVal()),
+    field('id', XdrSCVal.forU32(id)),
+    field('name', XdrSCVal.forString('rule $id')),
+    field('policies', XdrSCVal.forVec(<XdrSCVal>[])),
+    field('policy_ids', XdrSCVal.forVec(<XdrSCVal>[])),
+    field('signer_ids', XdrSCVal.forVec(<XdrSCVal>[])),
+    field('signers', XdrSCVal.forVec(<XdrSCVal>[])),
+    field(
+      'valid_until',
+      validUntil == null ? XdrSCVal.forVoid() : XdrSCVal.forU32(validUntil),
+    ),
+  ]);
+}
+
 /// An Ed25519 adapter over a run-time key that records the digests it signs.
 class RecordingEd25519Adapter extends OZExternalEd25519SignerAdapter {
   RecordingEd25519Adapter() : _keyPair = KeyPair.random();
@@ -283,8 +303,14 @@ class _ForwardingContextRuleManager implements OZContextRuleManagerInterface {
   Future<List<int>> resolveContextRuleIdsForEntry(
     XdrSorobanAuthorizationEntry entry,
     List<OZSmartAccountSigner> signers,
-    List<OZParsedContextRule> contextRules,
-  ) => target.resolveContextRuleIdsForEntry(entry, signers, contextRules);
+    List<OZParsedContextRule> contextRules, {
+    int? latestLedger,
+  }) => target.resolveContextRuleIdsForEntry(
+    entry,
+    signers,
+    contextRules,
+    latestLedger: latestLedger,
+  );
 
   @override
   Future<List<XdrSCVal>> getAllContextRules() => target.getAllContextRules();
@@ -301,11 +327,18 @@ class _ForwardingContextRuleManager implements OZContextRuleManagerInterface {
 /// connected passkey answering once. Without [onChainRules] the rule IDs
 /// are [ruleIds]; with them the kit lists those rules from the chain and
 /// resolves the IDs itself.
+/// With [call], that operation runs in place of `submit` and receives the
+/// kit and the resolver.
 Future<SingleSignerRun> runSingleSignerSubmit(
   List<XdrSorobanAuthorizationEntry> entries,
   Object signingRead, {
   List<int> ruleIds = const <int>[0],
   List<XdrSCVal>? onChainRules,
+  Future<OZTransactionResult> Function(
+    FakePipelineKit kit,
+    OZResolveContextRuleIds? resolveContextRuleIds,
+  )?
+  call,
 }) async {
   final deployer = KeyPair.random();
   final server = harnessServer(
@@ -362,14 +395,17 @@ Future<SingleSignerRun> runSingleSignerSubmit(
   )..setConnected(credentialId: _credentialId, contractId: harnessWallet);
   ruleManager.target = OZContextRuleManager(kit);
 
+  final OZResolveContextRuleIds? resolver = onChainRules == null
+      ? (_, __) async => ruleIds
+      : null;
   try {
-    final result = await kit.transactionOperations.submit(
-      hostFunction: _hostFunction(),
-      auth: const <XdrSorobanAuthorizationEntry>[],
-      resolveContextRuleIds: onChainRules == null
-          ? (_, __) async => ruleIds
-          : null,
-    );
+    final result = call != null
+        ? await call(kit, resolver)
+        : await kit.transactionOperations.submit(
+            hostFunction: _hostFunction(),
+            auth: const <XdrSorobanAuthorizationEntry>[],
+            resolveContextRuleIds: resolver,
+          );
     return SingleSignerRun(server, provider, result, null);
   } catch (e) {
     return SingleSignerRun(server, provider, null, e);
@@ -398,6 +434,8 @@ class MultiSignerRun {
 /// entries [entriesFor] builds for the recording wallet signer's address,
 /// signed by an Ed25519 signer, the wallet signer, or both, with the rule
 /// IDs [ruleIds].
+/// With [onChainRules] the kit lists those rules from the chain and
+/// resolves the IDs itself.
 Future<MultiSignerRun> runMultiSignerSubmit(
   List<XdrSorobanAuthorizationEntry> Function(String walletSignerAddress)
   entriesFor,
@@ -405,6 +443,7 @@ Future<MultiSignerRun> runMultiSignerSubmit(
   bool withEd25519 = true,
   bool withWalletSigner = false,
   List<int> ruleIds = const <int>[0],
+  List<XdrSCVal>? onChainRules,
 }) async {
   final deployer = KeyPair.random();
   final ed25519 = RecordingEd25519Adapter();
@@ -413,7 +452,9 @@ Future<MultiSignerRun> runMultiSignerSubmit(
     deployer,
     entriesFor(wallet.address),
     signingRead,
+    onChainRules: onChainRules,
   );
+  final ruleManager = _ForwardingContextRuleManager();
   final kit = FakePipelineKit(
     config: OZSmartAccountConfig(
       rpcUrl: 'https://soroban-testnet.stellar.org',
@@ -423,12 +464,14 @@ Future<MultiSignerRun> runMultiSignerSubmit(
     ),
     sorobanServer: server,
     deployer: deployer,
+    contextRuleManager: onChainRules == null ? null : ruleManager,
     externalSigners: OZExternalSignerManager(
       networkPassphrase: Network.TESTNET.networkPassphrase,
       walletAdapter: wallet,
       ed25519Adapter: ed25519,
     ),
   )..setConnected(credentialId: _credentialId, contractId: harnessWallet);
+  ruleManager.target = OZContextRuleManager(kit);
   kit.setMultiSignerManager(OZMultiSignerManager(kit));
 
   try {
@@ -443,7 +486,9 @@ Future<MultiSignerRun> runMultiSignerSubmit(
                 publicKey: ed25519.publicKey,
               ),
           ],
-          resolveContextRuleIds: (_, __) async => ruleIds,
+          resolveContextRuleIds: onChainRules == null
+              ? (_, __) async => ruleIds
+              : null,
         );
     return MultiSignerRun(server, ed25519, wallet, result, null);
   } catch (e) {

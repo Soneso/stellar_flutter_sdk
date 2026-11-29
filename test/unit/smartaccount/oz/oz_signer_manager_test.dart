@@ -56,8 +56,9 @@ class _ScriptedRuleManager implements OZContextRuleManagerInterface {
   Future<List<int>> resolveContextRuleIdsForEntry(
     XdrSorobanAuthorizationEntry entry,
     List<OZSmartAccountSigner> signers,
-    List<OZParsedContextRule> contextRules,
-  ) async => <int>[_rule.id];
+    List<OZParsedContextRule> contextRules, {
+    int? latestLedger,
+  }) async => <int>[_rule.id];
 
   @override
   Future<List<XdrSCVal>> getAllContextRules({int? maxScanId}) async =>
@@ -268,6 +269,138 @@ void main() {
         expect(args.length, 2);
         expect(args[0].u32?.uint32, 9);
         expect(args[1].u32?.uint32, 13);
+      },
+    );
+
+    test(
+      'every submitting method hands resolveContextRuleIds to submit',
+      () async {
+        final signer = OZDelegatedSigner(_accountAddressA);
+        final rule = OZParsedContextRule(
+          id: 0,
+          contextType: const OZContextRuleTypeDefault(),
+          name: 'rule',
+          signers: <OZSmartAccountSigner>[signer],
+          signerIds: const <int>[7],
+          policies: const <String>[_verifierContract],
+          policyIds: const <int>[9],
+        );
+        Future<List<int>> callback(
+          XdrSorobanAuthorizationEntry entry,
+          int index,
+        ) async => <int>[42];
+        final publicKey = Uint8List(65)..[0] = 0x04;
+
+        final cases = <String, Future<void> Function(FakePipelineKit kit)>{
+          'addPasskey': (kit) => OZSignerManager(kit).addPasskey(
+            contextRuleId: 0,
+            publicKey: publicKey,
+            credentialId: Uint8List(16),
+            resolveContextRuleIds: callback,
+          ),
+          'addDelegated': (kit) => OZSignerManager(kit).addDelegated(
+            contextRuleId: 0,
+            address: _accountAddressA,
+            resolveContextRuleIds: callback,
+          ),
+          'addEd25519': (kit) => OZSignerManager(kit).addEd25519(
+            contextRuleId: 0,
+            verifierAddress: _verifierContract,
+            publicKey: Uint8List(32)..fillRange(0, 32, 1),
+            resolveContextRuleIds: callback,
+          ),
+          'removeSigner': (kit) => OZSignerManager(kit).removeSigner(
+            contextRuleId: 0,
+            signerId: 1,
+            resolveContextRuleIds: callback,
+          ),
+          'removeSignerBySigner': (kit) =>
+              OZSignerManager(kit).removeSignerBySigner(
+                contextRuleId: 0,
+                signer: signer,
+                resolveContextRuleIds: callback,
+              ),
+          'addSimpleThreshold': (kit) =>
+              OZPolicyManager(kit).addSimpleThreshold(
+                contextRuleId: 0,
+                policyAddress: _verifierContract,
+                threshold: 1,
+                resolveContextRuleIds: callback,
+              ),
+          'addWeightedThreshold': (kit) =>
+              OZPolicyManager(kit).addWeightedThreshold(
+                contextRuleId: 0,
+                policyAddress: _verifierContract,
+                signerWeights: <OZSmartAccountSigner, int>{signer: 1},
+                threshold: 1,
+                resolveContextRuleIds: callback,
+              ),
+          'addSpendingLimit': (kit) => OZPolicyManager(kit).addSpendingLimit(
+            contextRuleId: 0,
+            policyAddress: _verifierContract,
+            spendingLimit: '10',
+            periodLedgers: 100,
+            resolveContextRuleIds: callback,
+          ),
+          'removePolicy': (kit) => OZPolicyManager(kit).removePolicy(
+            contextRuleId: 0,
+            policyId: 1,
+            resolveContextRuleIds: callback,
+          ),
+          'removePolicyByAddress': (kit) =>
+              OZPolicyManager(kit).removePolicyByAddress(
+                contextRuleId: 0,
+                policyAddress: _verifierContract,
+                resolveContextRuleIds: callback,
+              ),
+          'addPolicy': (kit) => OZPolicyManager(kit).addPolicy(
+            contextRuleId: 0,
+            policyAddress: _verifierContract,
+            installParams: OZRawPolicyParams(XdrSCVal.forVoid()),
+            resolveContextRuleIds: callback,
+          ),
+          'addContextRule': (kit) => OZContextRuleManager(kit).addContextRule(
+            contextType: const OZContextRuleTypeDefault(),
+            name: 'rule',
+            signers: <OZSmartAccountSigner>[signer],
+            resolveContextRuleIds: callback,
+          ),
+          'updateName': (kit) => OZContextRuleManager(
+            kit,
+          ).updateName(id: 1, name: 'rule', resolveContextRuleIds: callback),
+          'updateValidUntil': (kit) =>
+              OZContextRuleManager(kit).updateValidUntil(
+                id: 1,
+                validUntil: 2000,
+                resolveContextRuleIds: callback,
+              ),
+          'removeContextRule': (kit) => OZContextRuleManager(
+            kit,
+          ).removeContextRule(id: 1, resolveContextRuleIds: callback),
+        };
+
+        final failures = <String>[];
+        for (final row in cases.entries) {
+          final h = _buildHarness(
+            contextRuleManager: _ScriptedRuleManager(rule),
+          );
+          try {
+            await row.value(h.kit);
+          } on Object catch (e) {
+            failures.add('${row.key}: $e');
+            continue;
+          }
+          final calls = h.txOps.submitCalls;
+          if (calls.length != 1 ||
+              !identical(calls.single.resolveContextRuleIds, callback)) {
+            failures.add('${row.key}: submit did not receive the callback');
+          }
+        }
+        expect(
+          failures,
+          isEmpty,
+          reason: 'Every submitting method must pass the callback on',
+        );
       },
     );
 
@@ -570,10 +703,15 @@ void main() {
       final txOps = MockOZTransactionOperations(kit);
       kit.setTransactionOperations(txOps);
 
+      Future<List<int>> callback(
+        XdrSorobanAuthorizationEntry entry,
+        int index,
+      ) async => <int>[42];
       final mgr = OZSignerManager(kit);
       final result = await mgr.addNewPasskeySigner(
         contextRuleId: 0,
         userName: 'alice',
+        resolveContextRuleIds: callback,
       );
 
       expect(result.publicKey.length, 65);
@@ -581,6 +719,7 @@ void main() {
       expect(result.transactionResult.success, isTrue);
       // Verify a CredentialCreated event was emitted.
       expect(txOps.submitCalls, hasLength(1));
+      expect(txOps.submitCalls.single.resolveContextRuleIds, same(callback));
     });
   });
 
@@ -723,5 +862,29 @@ void main() {
 
       expect(mockMulti.submitWithMultipleSignersCalls, hasLength(1));
     });
+
+    test(
+      'removeSigner with selectedSigners hands resolveContextRuleIds to submitWithMultipleSigners',
+      () async {
+        final h = _buildHarness();
+        final mockMulti = MockOZMultiSignerManager(h.kit);
+        h.kit.setMultiSignerManager(mockMulti);
+        final mgr = OZSignerManager(h.kit);
+        Future<List<int>> callback(
+          XdrSorobanAuthorizationEntry entry,
+          int index,
+        ) async => <int>[42];
+        await mgr.removeSigner(
+          contextRuleId: 0,
+          signerId: 1,
+          selectedSigners: <OZSelectedSigner>[const OZSelectedSignerPasskey()],
+          resolveContextRuleIds: callback,
+        );
+        expect(
+          mockMulti.submitWithMultipleSignersCalls.single.resolveContextRuleIds,
+          same(callback),
+        );
+      },
+    );
   });
 }

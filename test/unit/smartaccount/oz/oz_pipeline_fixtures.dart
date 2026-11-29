@@ -374,8 +374,9 @@ class StubContextRuleManager implements OZContextRuleManagerInterface {
   Future<List<int>> resolveContextRuleIdsForEntry(
     XdrSorobanAuthorizationEntry entry,
     List<OZSmartAccountSigner> signers,
-    List<OZParsedContextRule> contextRules,
-  ) async {
+    List<OZParsedContextRule> contextRules, {
+    int? latestLedger,
+  }) async {
     return resolved;
   }
 

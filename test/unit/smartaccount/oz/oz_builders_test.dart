@@ -216,6 +216,37 @@ void main() {
     });
   });
 
+  group('OZContextRuleType toString', () {
+    test('a Default context prints as Default', () {
+      expect(const OZContextRuleTypeDefault().toString(), 'Default');
+    });
+
+    test('a call context prints its contract address', () {
+      expect(
+        const OZContextRuleTypeCallContract(_kValidContractId).toString(),
+        'CallContract:$_kValidContractId',
+      );
+    });
+
+    test('a deployment context prints its WASM hash in lowercase hex', () {
+      final wasmHash = Uint8List.fromList(List<int>.generate(32, (i) => i));
+      expect(
+        OZContextRuleTypeCreateContract(wasmHash).toString(),
+        'CreateContract:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f',
+      );
+    });
+
+    test('an executable reference context prints its owner and tag', () {
+      expect(
+        const OZContextRuleTypeCreateContractExternalRef(
+          _kValidContractId,
+          'account-v1',
+        ).toString(),
+        'CreateContractExternalRef:$_kValidContractId:account-v1',
+      );
+    });
+  });
+
   group('OZParsedContextRule equality', () {
     // These tests exercise OZParsedContextRule.operator== including the
     // _listEquals helper (lines 202-208 of oz_builders.dart).

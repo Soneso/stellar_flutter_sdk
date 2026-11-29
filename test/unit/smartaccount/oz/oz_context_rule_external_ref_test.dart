@@ -108,6 +108,7 @@ List<int> _resolve(
   entry,
   const <OZSmartAccountSigner>[],
   rules,
+  latestLedger: null,
 );
 
 Matcher _invalidInput(String message) => throwsA(

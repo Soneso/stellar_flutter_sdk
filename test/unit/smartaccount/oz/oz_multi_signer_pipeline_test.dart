@@ -1342,6 +1342,36 @@ void main() {
       expect(run.server.latestLedgerCallCount, 1);
       expect(run.wallet.preimages, hasLength(1));
     });
+
+    test(
+      'an expired rule on chain is left out and the rule valid at the latest ledger signs with the Ed25519 signer',
+      () async {
+        final entry = harnessEntry();
+        final run = await runMultiSignerSubmit(
+          (_) => <XdrSorobanAuthorizationEntry>[entry],
+          harnessInstanceRead(v080Executable()),
+          onChainRules: <XdrSCVal>[
+            harnessDefaultRule(0, validUntil: harnessSigningLedger - 1),
+            harnessDefaultRule(1, validUntil: harnessSigningLedger),
+          ],
+        );
+
+        expect(run.error, isNull);
+        expect(run.result!.success, isTrue);
+        expect(
+          run.ed25519.digests,
+          <Uint8List>[
+            IndependentAuthDigest.preimageDigest(
+              harnessWallet,
+              await harnessPayload(entry),
+              <int>[1],
+            ),
+          ],
+          reason:
+              'Rule 0 expired one ledger before the signing read, rule 1 is valid at it',
+        );
+      },
+    );
   });
 }
 

@@ -1303,6 +1303,64 @@ void main() {
       expect(run.provider.authenticateCalls, isEmpty);
       expect(run.server.sendCalls, isEmpty);
     });
+
+    test(
+      'an expired rule on chain is left out and the rule valid at the latest ledger signs',
+      () async {
+        final entry = harnessEntry();
+        final run = await runSingleSignerSubmit(
+          <XdrSorobanAuthorizationEntry>[entry],
+          harnessInstanceRead(v080Executable()),
+          onChainRules: <XdrSCVal>[
+            harnessDefaultRule(0, validUntil: harnessSigningLedger - 1),
+            harnessDefaultRule(1, validUntil: harnessSigningLedger),
+          ],
+        );
+
+        expect(run.error, isNull);
+        expect(run.result!.success, isTrue);
+        expect(
+          run.challenges,
+          <Uint8List>[
+            IndependentAuthDigest.preimageDigest(
+              harnessWallet,
+              await harnessPayload(entry),
+              <int>[1],
+            ),
+          ],
+          reason:
+              'Rule 0 expired one ledger before the signing read, rule 1 is valid at it',
+        );
+      },
+    );
+
+    test(
+      'transfer binds the rule IDs of the callback into the signed digest',
+      () async {
+        final entry = harnessEntry();
+        final run = await runSingleSignerSubmit(
+          <XdrSorobanAuthorizationEntry>[entry],
+          harnessInstanceRead(v080Executable()),
+          ruleIds: const <int>[42],
+          call: (kit, resolver) => kit.transactionOperations.transfer(
+            tokenContract: harnessWebAuthnVerifier,
+            recipient: KeyPair.random().accountId,
+            amount: '1',
+            decimals: 7,
+            resolveContextRuleIds: resolver,
+          ),
+        );
+
+        expect(run.error, isNull);
+        expect(run.challenges, <Uint8List>[
+          IndependentAuthDigest.preimageDigest(
+            harnessWallet,
+            await harnessPayload(entry),
+            <int>[42],
+          ),
+        ]);
+      },
+    );
   });
 
   group('submit pipeline: polling error branches', () {

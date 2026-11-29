@@ -118,6 +118,8 @@ class OZSignerManager {
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
   ///
   /// Throws [WebAuthnNotSupported] when no WebAuthn provider is configured,
   /// [SmartAccountWalletNotConnected] when no wallet is connected,
@@ -129,6 +131,7 @@ class OZSignerManager {
     required String userName,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     final connected = await _kit.requireConnected();
 
@@ -178,6 +181,7 @@ class OZSignerManager {
       credentialId: registrationResult.credentialId,
       selectedSigners: selectedSigners,
       forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
     );
 
     return OZAddPasskeySignerResult(
@@ -207,6 +211,8 @@ class OZSignerManager {
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
   ///
   /// ```dart
   /// await kit.signerManager.addPasskey(
@@ -224,6 +230,7 @@ class OZSignerManager {
     required Uint8List credentialId,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     await _kit.requireConnected();
 
@@ -261,6 +268,7 @@ class OZSignerManager {
       signer: signer,
       selectedSigners: selectedSigners,
       forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
     );
   }
 
@@ -280,6 +288,8 @@ class OZSignerManager {
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
   ///
   /// Throws [SmartAccountInvalidInput] when [address] is the shared default
   /// deployer or the wallet itself, and [SmartAccountInvalidAddress] when it
@@ -289,6 +299,7 @@ class OZSignerManager {
     required String address,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     await _kit.requireConnected();
 
@@ -299,6 +310,7 @@ class OZSignerManager {
       signer: signer,
       selectedSigners: selectedSigners,
       forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
     );
   }
 
@@ -315,12 +327,15 @@ class OZSignerManager {
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
   Future<OZTransactionResult> addEd25519({
     required int contextRuleId,
     required String verifierAddress,
     required Uint8List publicKey,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     await _kit.requireConnected();
 
@@ -334,6 +349,7 @@ class OZSignerManager {
       signer: signer,
       selectedSigners: selectedSigners,
       forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
     );
   }
 
@@ -354,11 +370,14 @@ class OZSignerManager {
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
   Future<OZTransactionResult> removeSigner({
     required int contextRuleId,
     required int signerId,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     final connected = await _kit.requireConnected();
 
@@ -380,6 +399,7 @@ class OZSignerManager {
       hostFunction,
       selectedSigners,
       forceMethod,
+      resolveContextRuleIds,
     );
   }
 
@@ -401,6 +421,8 @@ class OZSignerManager {
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
   ///
   /// Throws [SmartAccountInvalidInput] when the signer is not found on the rule or
   /// when the parsed `signerIds` list is shorter than `signers`.
@@ -409,6 +431,7 @@ class OZSignerManager {
     required OZSmartAccountSigner signer,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     final ruleScVal = await _kit.contextRuleManager.getContextRule(
       contextRuleId,
@@ -443,6 +466,7 @@ class OZSignerManager {
       signerId: rule.signerIds[signerIndex],
       selectedSigners: selectedSigners,
       forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
     );
   }
 
@@ -455,6 +479,7 @@ class OZSignerManager {
     required OZSmartAccountSigner signer,
     required List<OZSelectedSigner> selectedSigners,
     required OZSubmissionMethod? forceMethod,
+    required OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     final connected = await _kit.requireConnected();
 
@@ -482,6 +507,7 @@ class OZSignerManager {
       hostFunction,
       selectedSigners,
       forceMethod,
+      resolveContextRuleIds,
     );
   }
 }

@@ -283,12 +283,15 @@ class OZPolicyManager {
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
   Future<OZTransactionResult> addSimpleThreshold({
     required int contextRuleId,
     required String policyAddress,
     required int threshold,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     final params = OZSimpleThresholdPolicyParams(threshold: threshold);
     return addPolicy(
@@ -297,6 +300,7 @@ class OZPolicyManager {
       installParams: params,
       selectedSigners: selectedSigners,
       forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
     );
   }
 
@@ -315,6 +319,8 @@ class OZPolicyManager {
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
   ///
   /// ```dart
   /// await kit.policyManager.addWeightedThreshold(
@@ -331,6 +337,7 @@ class OZPolicyManager {
     required int threshold,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     final params = OZWeightedThresholdPolicyParams(
       signerWeights: signerWeights,
@@ -342,6 +349,7 @@ class OZPolicyManager {
       installParams: params,
       selectedSigners: selectedSigners,
       forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
     );
   }
 
@@ -362,6 +370,8 @@ class OZPolicyManager {
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
   Future<OZTransactionResult> addSpendingLimit({
     required int contextRuleId,
     required String policyAddress,
@@ -370,6 +380,7 @@ class OZPolicyManager {
     int decimals = 7,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     final BigInt baseUnits;
     try {
@@ -396,6 +407,7 @@ class OZPolicyManager {
       installParams: params,
       selectedSigners: selectedSigners,
       forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
     );
   }
 
@@ -415,11 +427,14 @@ class OZPolicyManager {
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
   Future<OZTransactionResult> removePolicy({
     required int contextRuleId,
     required int policyId,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     final connected = await _kit.requireConnected();
 
@@ -434,6 +449,7 @@ class OZPolicyManager {
       hostFunction,
       selectedSigners,
       forceMethod,
+      resolveContextRuleIds,
     );
   }
 
@@ -452,11 +468,14 @@ class OZPolicyManager {
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
   Future<OZTransactionResult> removePolicyByAddress({
     required int contextRuleId,
     required String policyAddress,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     requireContractAddress(policyAddress, fieldName: 'policyAddress');
 
@@ -486,6 +505,7 @@ class OZPolicyManager {
       policyId: rule.policyIds[policyIndex],
       selectedSigners: selectedSigners,
       forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
     );
   }
 
@@ -511,6 +531,8 @@ class OZPolicyManager {
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
   ///
   /// ```dart
   /// await kit.policyManager.addPolicy(
@@ -525,6 +547,7 @@ class OZPolicyManager {
     required OZPolicyInstallParams installParams,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     final connected = await _kit.requireConnected();
     requireContractAddress(policyAddress, fieldName: 'policyAddress');
@@ -541,6 +564,7 @@ class OZPolicyManager {
       hostFunction,
       selectedSigners,
       forceMethod,
+      resolveContextRuleIds,
     );
   }
 

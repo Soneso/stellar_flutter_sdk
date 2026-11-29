@@ -107,8 +107,8 @@ class OZTransactionResult {
 ///
 /// When no callback is provided the SDK resolves rule IDs automatically from
 /// the connected signer and the active context rules. Provide a callback
-/// when automatic resolution fails due to ambiguity (multiple matching
-/// rules) or to bypass auto-resolution.
+/// when automatic resolution cannot choose one rule or to bypass
+/// auto-resolution.
 ///
 /// Example:
 ///
@@ -191,7 +191,9 @@ class OZTransactionOperations {
   /// is the recipient address (G-address or C-address). [decimals] is the
   /// token's decimal scale used to convert [amount]; when `null` (default) it
   /// is fetched on-chain via [fetchTokenDecimals]. [forceMethod] optionally
-  /// overrides the auto-detected submission method.
+  /// overrides the auto-detected submission method. [resolveContextRuleIds]
+  /// optionally supplies a per-entry callback resolving the context rule
+  /// IDs.
   ///
   /// Throws [SmartAccountWalletNotConnected] when no wallet is connected,
   /// [SmartAccountInvalidAddress] when the recipient address is malformed,
@@ -209,6 +211,7 @@ class OZTransactionOperations {
     required String amount,
     int? decimals,
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
     dio.CancelToken? cancelToken,
   }) async {
     _checkCancellation(cancelToken);
@@ -239,6 +242,7 @@ class OZTransactionOperations {
       targetFn: 'transfer',
       targetArgs: targetArgs,
       forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
       cancelToken: cancelToken,
     );
   }
@@ -712,9 +716,12 @@ class OZTransactionOperations {
         resolvedContextRuleIds = await resolveContextRuleIds(entry, entryIndex);
       } else {
         resolvedContextRuleIds = await _kit.contextRuleManager
-            .resolveContextRuleIdsForEntry(entry, <OZSmartAccountSigner>[
-              signer,
-            ], contextRules);
+            .resolveContextRuleIdsForEntry(
+              entry,
+              <OZSmartAccountSigner>[signer],
+              contextRules,
+              latestLedger: signingState.latestLedger,
+            );
       }
 
       // ozPrepareSigningOperation reads the scheme whenever an entry belongs
