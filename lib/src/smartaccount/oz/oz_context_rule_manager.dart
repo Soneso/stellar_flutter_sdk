@@ -211,8 +211,8 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
     return transactionOps.simulateAndExtractResult(hostFunction);
   }
 
-  /// Returns the count of currently active context rules on the
-  /// connected smart account.
+  /// Returns the number of context rules stored on the connected
+  /// smart account, expired rules included.
   Future<int> getContextRulesCount() async {
     final connected = await _kit.requireConnected();
 
@@ -241,17 +241,17 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   }
 
   /// Iterates monotonic on-chain IDs, returning the raw `ScVal`
-  /// representation of every currently-active context rule. Stops as
-  /// soon as the resolved count equals the on-chain reported active
-  /// count. Removed-rule gaps are skipped via `try/catch` on simulation
-  /// failure.
+  /// representation of each stored context rule below the scan ceiling,
+  /// expired rules included. Stops as soon as the resolved count equals
+  /// the on-chain rule count. Removed-rule gaps are skipped via
+  /// `try/catch` on simulation failure.
   ///
   /// Parameters:
   ///
   /// - [maxScanId]: exclusive ceiling on the rule ids scanned. Ids are
-  ///   monotonic and may have gaps from removed rules, so the scan walks
-  ///   ids until either the ceiling is reached or the active-rule count is
-  ///   collected. Defaults to `config.maxContextRuleScanId`.
+  ///   monotonic and may have gaps from removed rules. The scan walks ids
+  ///   until it reaches the ceiling or has collected the stored-rule count.
+  ///   Defaults to `config.maxContextRuleScanId`.
   @override
   Future<List<XdrSCVal>> getAllContextRules({int? maxScanId}) async {
     final scanLimit = maxScanId ?? _kit.config.maxContextRuleScanId;
@@ -273,16 +273,16 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
     return result;
   }
 
-  /// Lists every active context rule, parsed into [OZParsedContextRule]
-  /// instances. Fetches the rules via [getAllContextRules] and translates
-  /// each one through [parseContextRule].
+  /// Lists the stored context rules below the scan ceiling, expired ones
+  /// included, parsed into [OZParsedContextRule] instances. Fetches the
+  /// rules via [getAllContextRules] and parses each with [parseContextRule].
   ///
   /// Parameters:
   ///
   /// - [maxScanId]: exclusive ceiling on the rule ids scanned. Ids are
-  ///   monotonic and may have gaps from removed rules, so the scan walks
-  ///   ids until either the ceiling is reached or the active-rule count is
-  ///   collected. Defaults to `config.maxContextRuleScanId`.
+  ///   monotonic and may have gaps from removed rules. The scan walks ids
+  ///   until it reaches the ceiling or has collected the stored-rule count.
+  ///   Defaults to `config.maxContextRuleScanId`.
   @override
   Future<List<OZParsedContextRule>> listContextRules({int? maxScanId}) async {
     final raw = await getAllContextRules(maxScanId: maxScanId);

@@ -286,12 +286,12 @@ class OZSmartAccountConfig {
   /// operations.
   final OZExternalEd25519SignerAdapter? externalEd25519Adapter;
 
-  /// Maximum rule ID to scan when iterating context rules.
+  /// Exclusive upper bound on the rule IDs scanned for context rules.
   ///
   /// The contract assigns monotonically increasing IDs to context rules.
-  /// When rules are removed, their IDs leave gaps. Iteration walks IDs from
-  /// 0 up to this value to find all active rules. Increase if the account
-  /// has had many add/remove cycles. Default: 50.
+  /// When rules are removed, their IDs leave gaps. Iteration walks the IDs
+  /// lower than this value and finds the stored rules, expired ones included.
+  /// Increase if the account has had many add/remove cycles. Default: 50.
   final int maxContextRuleScanId;
 
   /// Policies installed on a new wallet's default context rule at deploy

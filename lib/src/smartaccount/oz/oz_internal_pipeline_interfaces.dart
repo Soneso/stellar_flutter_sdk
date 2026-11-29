@@ -44,8 +44,8 @@ abstract class OZCredentialManagerInterface {
 /// context-rule manager layer.
 @internal
 abstract class OZContextRuleManagerInterface {
-  /// Returns the parsed list of all context rules currently active on the
-  /// connected smart account.
+  /// Returns the parsed context rules stored on the connected smart account
+  /// below the scan ceiling, expired rules included.
   Future<List<OZParsedContextRule>> listContextRules();
 
   /// Resolves the context rule IDs that apply to the given auth entry under
@@ -60,9 +60,9 @@ abstract class OZContextRuleManagerInterface {
     required int? latestLedger,
   });
 
-  /// Returns the raw on-chain `ScVal` representations of every active
-  /// context rule, used to discover external-signer key data when local
-  /// storage does not have the credential.
+  /// Returns the raw on-chain `ScVal` representations of the stored context
+  /// rules below the scan ceiling, used to discover external-signer key data
+  /// when local storage does not have the credential.
   Future<List<XdrSCVal>> getAllContextRules();
 
   /// Returns the raw on-chain `ScVal` representation of a single rule
@@ -97,7 +97,7 @@ abstract class OZMultiSignerManagerInterface {
   /// implementation and forces submission via RPC or relayer respectively
   /// instead of letting the SDK pick automatically.
   /// The optional [resolveContextRuleIds] supplies the context rule IDs
-  /// for each auth entry and replaces the automatic resolution.
+  /// for each smart account auth entry and replaces the automatic resolution.
   Future<OZTransactionResult> submitWithMultipleSigners({
     required XdrHostFunction hostFunction,
     required List<OZSelectedSigner> selectedSigners,

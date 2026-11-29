@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `OZTransactionOperations.transfer` and the methods of `OZSignerManager`, `OZPolicyManager` and `OZContextRuleManager` that submit a transaction take the optional `resolveContextRuleIds` callback that `contractCall` takes. The callback supplies the context rule IDs for each auth entry and replaces the automatic resolution. A class that extends or implements one of these classes and overrides such a method adds the parameter.
+- `OZTransactionOperations.transfer` and the methods of `OZSignerManager`, `OZPolicyManager` and `OZContextRuleManager` that submit a transaction take the optional `resolveContextRuleIds` callback that `contractCall` takes. The callback supplies the context rule IDs for each auth entry of the smart account and replaces the automatic resolution. A class that extends or implements one of these classes and overrides such a method adds the parameter.
 - A security policy (`SECURITY.md`): vulnerabilities are reported through GitHub's private vulnerability reporting, and only the latest stable release receives security fixes.
 
 ### Changed

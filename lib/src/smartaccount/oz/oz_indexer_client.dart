@@ -229,7 +229,7 @@ class OZIndexedContractSummary {
   /// Most recent ledger number when activity for the contract was seen.
   final int lastSeenLedger;
 
-  /// Identifiers of all currently active context rules on the contract.
+  /// Context rule IDs as the indexer reports them, with no expiry filter.
   final List<int> contextRuleIds;
 
   factory OZIndexedContractSummary.fromJson(Map<String, dynamic> json) {

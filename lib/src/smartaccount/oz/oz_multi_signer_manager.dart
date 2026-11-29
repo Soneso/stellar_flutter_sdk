@@ -91,9 +91,9 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
   ///   scale is fetched from [tokenContract].
   /// - [selectedSigners]: the explicit signers that authorise the transfer.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
-  /// - [resolveContextRuleIds]: when supplied, this callback resolves the
-  ///   context-rule ids for each auth entry; when null, the ids are
-  ///   resolved automatically from [selectedSigners] and the active rules.
+  /// - [resolveContextRuleIds]: this callback supplies the context-rule ids
+  ///   for each auth entry of the smart account. Without it, automatic
+  ///   resolution uses [selectedSigners] and the active rules.
   Future<OZTransactionResult> multiSignerTransfer({
     required String tokenContract,
     required String recipient,
@@ -145,9 +145,9 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
   /// Calls an arbitrary function on an external contract directly with
   /// multi-signer authorisation.
   ///
-  /// The smart account's matching `CallContract(target)` context rule
-  /// is used for authorisation, allowing per-contract multi-signer
-  /// rules to take effect.
+  /// A matching context rule of the smart account (`CallContract(target)`
+  /// or Default) is used for authorisation, allowing per-contract
+  /// multi-signer rules to take effect.
   ///
   /// Parameters:
   ///
@@ -156,9 +156,9 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
   /// - [targetArgs]: the call arguments as a pre-encoded [XdrSCVal] list.
   /// - [selectedSigners]: the explicit signers that authorise the call.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
-  /// - [resolveContextRuleIds]: when supplied, this callback resolves the
-  ///   context-rule ids for each auth entry; when null, the ids are
-  ///   resolved automatically from [selectedSigners] and the active rules.
+  /// - [resolveContextRuleIds]: this callback supplies the context-rule ids
+  ///   for each auth entry of the smart account. Without it, automatic
+  ///   resolution uses [selectedSigners] and the active rules.
   ///
   /// ```dart
   /// await kit.multiSignerManager.multiSignerContractCall(
@@ -211,9 +211,9 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
   /// - [targetArgs]: the call arguments as a pre-encoded [XdrSCVal] list.
   /// - [selectedSigners]: the explicit signers that authorise the call.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
-  /// - [resolveContextRuleIds]: when supplied, this callback resolves the
-  ///   context-rule ids for each auth entry; when null, the ids are
-  ///   resolved automatically from [selectedSigners] and the active rules.
+  /// - [resolveContextRuleIds]: this callback supplies the context-rule ids
+  ///   for each auth entry of the smart account. Without it, automatic
+  ///   resolution uses [selectedSigners] and the active rules.
   Future<OZTransactionResult> multiSignerExecuteAndSubmit({
     required String target,
     required String targetFn,
@@ -280,9 +280,9 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
   ///   the low-level escape hatch the typed multi-signer methods build on.
   /// - [selectedSigners]: the explicit signers that authorise the call.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
-  /// - [resolveContextRuleIds]: when supplied, this callback resolves the
-  ///   context-rule ids for each auth entry; when null, the ids are
-  ///   resolved automatically from [selectedSigners] and the active rules.
+  /// - [resolveContextRuleIds]: this callback supplies the context-rule ids
+  ///   for each auth entry of the smart account. Without it, automatic
+  ///   resolution uses [selectedSigners] and the active rules.
   ///
   /// Response failures throw [SmartAccountTransactionSimulationFailed] with
   /// diagnostic data. Its reported code is a heuristic selection; see

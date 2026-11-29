@@ -289,8 +289,8 @@ class OZTransactionOperations {
   ///
   /// Builds a host function that calls `target.targetFn(targetArgs)`. The
   /// smart account authorises the call via `require_auth` triggered by the
-  /// target contract; the matching `CallContract(target)` context rule is
-  /// used for authorization.
+  /// target contract; a matching context rule (`CallContract(target)` or
+  /// Default) is used for authorization.
   ///
   /// Use this for any external contract interaction (token approve, token
   /// transfer, DeFi protocol calls) where the smart account is the
