@@ -943,7 +943,8 @@ void main() {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
         webauthnProvider: provider,
       );
@@ -1042,7 +1043,8 @@ void main() {
         final config = OZSmartAccountConfig(
           rpcUrl: 'https://soroban-testnet.stellar.org',
           networkPassphrase: Network.TESTNET.networkPassphrase,
-          accountWasmHash: '0' * 64,
+          accountWasmHash:
+              '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
           webauthnVerifierAddress: _contractA,
           webauthnProvider: provider,
         );
@@ -1122,7 +1124,8 @@ void main() {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
         webauthnProvider: provider,
       );
@@ -1300,6 +1303,157 @@ void main() {
       ], harnessInstanceReadError());
 
       expect(run.error, isA<SmartAccountTransactionSubmissionFailed>());
+      expect(run.provider.authenticateCalls, isEmpty);
+      expect(run.server.sendCalls, isEmpty);
+    });
+
+    test('a missing instance entry throws signing failed and asks no '
+        'passkey', () async {
+      final run = await runSingleSignerSubmit(
+        <XdrSorobanAuthorizationEntry>[harnessEntry()],
+        GetLedgerEntriesResponse(<String, dynamic>{})
+          ..entries = <LedgerEntry>[]
+          ..latestLedger = harnessSigningLedger,
+      );
+
+      expect(
+        run.error,
+        isA<SmartAccountTransactionSigningFailed>().having(
+          (e) => e.message,
+          'message',
+          'Transaction signing failed: Smart account $harnessWallet has no '
+              'contract instance entry, so its code cannot be checked before '
+              'signing',
+        ),
+      );
+      expect(run.provider.authenticateCalls, isEmpty);
+      expect(run.server.sendCalls, isEmpty);
+    });
+
+    test('an instance running an unaccepted WASM hash throws a wallet '
+        'exception and asks no passkey', () async {
+      final run = await runSingleSignerSubmit(
+        <XdrSorobanAuthorizationEntry>[harnessEntry()],
+        harnessInstanceRead(
+          XdrContractExecutable.forWasm(Util.hexToBytes('f' * 64)),
+        ),
+        acceptedWasmHashes: null,
+      );
+
+      expect(
+        run.error,
+        isA<SmartAccountWalletCodeNotAccepted>()
+            .having(
+              (e) => e.code,
+              'code',
+              SmartAccountErrorCode.walletCodeNotAccepted,
+            )
+            .having((e) => e.contractId, 'contractId', harnessWallet)
+            .having((e) => e.actualWasmHash, 'actualWasmHash', 'f' * 64)
+            .having((e) => e.acceptedWasmHashes, 'acceptedWasmHashes', const <
+              String
+            >[
+              '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
+            ]),
+      );
+      expect(run.provider.authenticateCalls, isEmpty);
+      expect(run.server.sendCalls, isEmpty);
+    });
+
+    test('a Stellar Asset or external reference executable throws code not '
+        'accepted and asks no passkey', () async {
+      for (final executable in <XdrContractExecutable>[
+        XdrContractExecutable.forAsset(),
+        XdrContractExecutable.forExternalRef(
+          XdrSCAddress.forContractId(harnessWebAuthnVerifier),
+          'account-v1',
+        ),
+      ]) {
+        final run = await runSingleSignerSubmit(
+          <XdrSorobanAuthorizationEntry>[harnessEntry()],
+          harnessInstanceRead(executable),
+          acceptedWasmHashes: null,
+        );
+
+        expect(
+          run.error,
+          isA<SmartAccountWalletCodeNotAccepted>()
+              .having((e) => e.contractId, 'contractId', harnessWallet)
+              .having((e) => e.actualWasmHash, 'actualWasmHash', isNull),
+        );
+        expect(run.provider.authenticateCalls, isEmpty);
+        expect(run.server.sendCalls, isEmpty);
+      }
+    });
+
+    test('a listed 0.7.3 build signs the legacy digest and a listed own build '
+        'mapped to preimageV1 signs the preimage digest', () async {
+      const hash1e51 =
+          '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a';
+      const hash073 =
+          '203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f';
+      final ownHash = '1f' * 32;
+
+      final legacyEntry = harnessEntry();
+      final legacyRun = await runSingleSignerSubmit(
+        <XdrSorobanAuthorizationEntry>[legacyEntry],
+        harnessInstanceRead(
+          XdrContractExecutable.forWasm(Util.hexToBytes(hash073)),
+        ),
+        ruleIds: const <int>[2],
+        acceptedWasmHashes: const <String>[hash1e51, hash073],
+      );
+      expect(legacyRun.error, isNull);
+      expect(legacyRun.result!.success, isTrue);
+      expect(legacyRun.challenges, <Uint8List>[
+        IndependentAuthDigest.legacyDigest(
+          await harnessPayload(legacyEntry),
+          <int>[2],
+        ),
+      ]);
+
+      final ownEntry = harnessEntry();
+      final ownRun = await runSingleSignerSubmit(
+        <XdrSorobanAuthorizationEntry>[ownEntry],
+        harnessInstanceRead(
+          XdrContractExecutable.forWasm(Util.hexToBytes(ownHash)),
+        ),
+        ruleIds: const <int>[2],
+        authDigestSchemes: <String, OZAuthDigestScheme>{
+          ownHash: OZAuthDigestScheme.preimageV1,
+        },
+        acceptedWasmHashes: <String>[hash1e51, ownHash],
+      );
+      expect(ownRun.error, isNull);
+      expect(ownRun.result!.success, isTrue);
+      expect(ownRun.challenges, <Uint8List>[
+        IndependentAuthDigest.preimageDigest(
+          harnessWallet,
+          await harnessPayload(ownEntry),
+          <int>[2],
+        ),
+      ]);
+    });
+
+    test('a mapped but unlisted build throws code not accepted and asks no '
+        'passkey', () async {
+      final run = await runSingleSignerSubmit(
+        <XdrSorobanAuthorizationEntry>[harnessEntry()],
+        harnessInstanceRead(v080Executable()),
+        acceptedWasmHashes: null,
+      );
+
+      expect(
+        run.error,
+        isA<SmartAccountWalletCodeNotAccepted>()
+            .having((e) => e.code.code, 'code', 2005)
+            .having((e) => e.contractId, 'contractId', harnessWallet)
+            .having(
+              (e) => e.actualWasmHash,
+              'actualWasmHash',
+              v080AccountWasmHash,
+            ),
+      );
       expect(run.provider.authenticateCalls, isEmpty);
       expect(run.server.sendCalls, isEmpty);
     });

@@ -37,6 +37,9 @@ enum SmartAccountErrorCode {
 
   walletNotFound(2003),
 
+  /// The smart account runs code the config does not accept.
+  walletCodeNotAccepted(2005),
+
   credentialNotFound(3001),
 
   /// A credential with the same identifier already exists.
@@ -164,6 +167,8 @@ sealed class SmartAccountException implements Exception {
         return SmartAccountWalletAlreadyExists(message, err);
       case SmartAccountErrorCode.walletNotFound:
         return SmartAccountWalletNotFound(message, err);
+      case SmartAccountErrorCode.walletCodeNotAccepted:
+        return SmartAccountWalletCodeNotAccepted(message, err);
       case SmartAccountErrorCode.credentialNotFound:
         return SmartAccountCredentialNotFound(message, err);
       case SmartAccountErrorCode.credentialAlreadyExists:
@@ -311,6 +316,31 @@ sealed class SmartAccountWalletException extends SmartAccountException {
     String identifier, {
     Object? cause,
   }) => SmartAccountWalletNotFound('Wallet not found: $identifier', cause);
+
+  /// Creates the code identity error for a smart account whose code the config
+  /// does not accept.
+  static SmartAccountWalletCodeNotAccepted codeNotAccepted({
+    required String contractId,
+    required String? actualWasmHash,
+    required List<String> acceptedWasmHashes,
+  }) {
+    final normalizedActual = actualWasmHash?.toLowerCase();
+    final normalizedAccepted = List<String>.unmodifiable(
+      acceptedWasmHashes.map((h) => h.toLowerCase()),
+    );
+    final message = normalizedActual != null
+        ? 'Smart account $contractId runs code $normalizedActual that is not '
+              'in acceptedWasmHashes. If the account was upgraded on purpose, '
+              'add this hash to acceptedWasmHashes.'
+        : 'Smart account $contractId runs no WASM code, so it cannot match '
+              'acceptedWasmHashes.';
+    return SmartAccountWalletCodeNotAccepted._(
+      message,
+      contractId: contractId,
+      actualWasmHash: normalizedActual,
+      acceptedWasmHashes: normalizedAccepted,
+    );
+  }
 }
 
 /// Operation requires a connected wallet, but none is connected.
@@ -332,6 +362,39 @@ final class SmartAccountWalletAlreadyExists
 final class SmartAccountWalletNotFound extends SmartAccountWalletException {
   const SmartAccountWalletNotFound(String message, [Object? cause])
     : super(SmartAccountErrorCode.walletNotFound, message, cause);
+}
+
+/// The smart account runs code that is not in `acceptedWasmHashes`, or no
+/// WASM code. An instance made by [SmartAccountException.wrapError] carries no
+/// contract ID, no hash and an empty list.
+final class SmartAccountWalletCodeNotAccepted
+    extends SmartAccountWalletException {
+  /// The refused smart account; `null` for an instance made by
+  /// [SmartAccountException.wrapError].
+  final String? contractId;
+
+  /// The WASM hash the account runs, in lowercase hex; `null` when it runs no
+  /// WASM code or the instance was made by [SmartAccountException.wrapError].
+  final String? actualWasmHash;
+
+  /// The accepted hashes the check applied, in lowercase; empty for an instance
+  /// made by [SmartAccountException.wrapError].
+  final List<String> acceptedWasmHashes;
+
+  /// Creates the error without a contract ID, a hash and a list;
+  /// [SmartAccountException.wrapError] uses it.
+  const SmartAccountWalletCodeNotAccepted(String message, [Object? cause])
+    : contractId = null,
+      actualWasmHash = null,
+      acceptedWasmHashes = const <String>[],
+      super(SmartAccountErrorCode.walletCodeNotAccepted, message, cause);
+
+  const SmartAccountWalletCodeNotAccepted._(
+    String message, {
+    required String this.contractId,
+    required this.actualWasmHash,
+    required this.acceptedWasmHashes,
+  }) : super(SmartAccountErrorCode.walletCodeNotAccepted, message);
 }
 
 /// Credential-related errors (3xxx range).

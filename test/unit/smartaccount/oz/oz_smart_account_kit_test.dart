@@ -26,7 +26,7 @@ const String _validRpcUrl = 'http://127.0.0.1:1';
 const String _validPassphrase = 'Stellar Flutter SDK OZ kit unit-test ; 2026';
 
 const String _validWasmHash =
-    'a000000000000000000000000000000000000000000000000000000000000000';
+    '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a';
 
 // why: distinct C-addresses so accidental conflation between the verifier
 // contract and the smart-account contract IDs surfaces during assertions.

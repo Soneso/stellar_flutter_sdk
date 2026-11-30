@@ -619,7 +619,8 @@ void main() {
           config: OZSmartAccountConfig(
             rpcUrl: 'https://soroban-testnet.stellar.org',
             networkPassphrase: Network.TESTNET.networkPassphrase,
-            accountWasmHash: '0' * 64,
+            accountWasmHash:
+                '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
             webauthnVerifierAddress:
                 'CDCYWK73YTYFJZZSJ5V7EDFNHYBG4QN3VUNG2IGD27KJDDPNCZKBCBXK',
             webauthnProvider: webauthn,
@@ -689,7 +690,8 @@ void main() {
         config: OZSmartAccountConfig(
           rpcUrl: 'https://soroban-testnet.stellar.org',
           networkPassphrase: Network.TESTNET.networkPassphrase,
-          accountWasmHash: '0' * 64,
+          accountWasmHash:
+              '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
           webauthnVerifierAddress:
               'CDCYWK73YTYFJZZSJ5V7EDFNHYBG4QN3VUNG2IGD27KJDDPNCZKBCBXK',
           webauthnProvider: webauthn,

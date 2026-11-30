@@ -19,6 +19,7 @@ import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_storage_adapter.dart'
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_transaction_operations.dart';
 import 'package:stellar_flutter_sdk/src/soroban/soroban_server.dart';
 import 'package:stellar_flutter_sdk/src/transaction.dart';
+import 'package:stellar_flutter_sdk/src/util.dart';
 import 'package:stellar_flutter_sdk/src/xdr/xdr.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart'
     show
@@ -58,7 +59,8 @@ class FakePipelineKit implements OZSmartAccountWalletKitInterface {
            OZSmartAccountConfig(
              rpcUrl: 'https://soroban-testnet.stellar.org',
              networkPassphrase: Network.TESTNET.networkPassphrase,
-             accountWasmHash: '0' * 64, // placeholder 32-byte hex
+             accountWasmHash:
+                 '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
              webauthnVerifierAddress:
                  'CDCYWK73YTYFJZZSJ5V7EDFNHYBG4QN3VUNG2IGD27KJDDPNCZKBCBXK',
            ),
@@ -126,6 +128,8 @@ class FakePipelineKit implements OZSmartAccountWalletKitInterface {
 
   String? _connectedCredentialId;
   String? _connectedContractId;
+  final List<String> droppedRefusedWallets = <String>[];
+  final List<String> removedSessionForCalls = <String>[];
 
   /// Sets the connected state directly without going through the wallet
   /// lifecycle, useful for validation tests.
@@ -218,6 +222,33 @@ class FakePipelineKit implements OZSmartAccountWalletKitInterface {
   Future<void> setHeadlessConnectedState({required String contractId}) async {
     _connectedCredentialId = null;
     _connectedContractId = contractId;
+  }
+
+  @override
+  Future<void> dropRefusedWallet(String contractId) async {
+    droppedRefusedWallets.add(contractId);
+    final cleared = _connectedContractId == contractId;
+    if (cleared) {
+      _connectedCredentialId = null;
+      _connectedContractId = null;
+    }
+    try {
+      await removeSessionIfFor(contractId);
+    } catch (_) {}
+    if (cleared) {
+      _events.emit(
+        OZSmartAccountEventWalletDisconnected(contractId: contractId),
+      );
+    }
+  }
+
+  @override
+  Future<void> removeSessionIfFor(String contractId) async {
+    removedSessionForCalls.add(contractId);
+    final session = await _storage.getSession();
+    if (session?.contractId == contractId) {
+      await _storage.clearSession();
+    }
   }
 
   @override
@@ -723,13 +754,12 @@ class MockSorobanServer extends SorobanServer {
 const String v080AccountWasmHash =
     'c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1';
 
-/// The answer to the instance read a signing operation makes for the wallet
-/// [contractId]: its persistent instance entry running [executable] (by
-/// default the all-zero WASM hash, which no table maps, so the wallet signs
-/// the legacy digest), reported at [latestLedger].
-GetLedgerEntriesResponse walletInstanceLedgerEntries(
-  String contractId, {
-  XdrContractExecutable? executable,
+/// The answer to the instance read for the wallet [contractId]: its
+/// persistent instance entry with [entryXdr] as the base64 ledger entry
+/// data, passed as given and not decoded here, reported at [latestLedger].
+GetLedgerEntriesResponse rawWalletInstanceLedgerEntries(
+  String contractId,
+  String entryXdr, {
   int latestLedger = 1000,
 }) {
   final contract = XdrSCAddress.forContractId(contractId);
@@ -739,6 +769,40 @@ GetLedgerEntriesResponse walletInstanceLedgerEntries(
       XdrSCVal.forLedgerKeyContractInstance(),
       XdrContractDataDurability.PERSISTENT,
     );
+  return GetLedgerEntriesResponse(<String, dynamic>{})
+    ..entries = <LedgerEntry>[
+      LedgerEntry(
+        instanceKey.toBase64EncodedXdrString(),
+        entryXdr,
+        latestLedger,
+        latestLedger + 1000,
+        null,
+      ),
+    ]
+    ..latestLedger = latestLedger;
+}
+
+/// The error the SDK's decoder throws for [entryXdr] as ledger entry data.
+/// Throws [StateError] when [entryXdr] decodes.
+Object ledgerEntryDataDecodeError(String entryXdr) {
+  try {
+    XdrLedgerEntryData.fromBase64EncodedXdrString(entryXdr);
+  } catch (e) {
+    return e;
+  }
+  throw StateError('$entryXdr decodes as ledger entry data');
+}
+
+/// The answer to the instance read a signing operation makes for the wallet
+/// [contractId]: its persistent instance entry running [executable] (by
+/// default the stellar-contracts 1e513890 build, which signs the legacy
+/// digest), reported at [latestLedger].
+GetLedgerEntriesResponse walletInstanceLedgerEntries(
+  String contractId, {
+  XdrContractExecutable? executable,
+  int latestLedger = 1000,
+}) {
+  final contract = XdrSCAddress.forContractId(contractId);
   final data = XdrLedgerEntryData(XdrLedgerEntryType.CONTRACT_DATA)
     ..contractData = XdrContractDataEntry(
       XdrExtensionPoint(0),
@@ -747,22 +811,21 @@ GetLedgerEntriesResponse walletInstanceLedgerEntries(
       XdrContractDataDurability.PERSISTENT,
       XdrSCVal.forContractInstance(
         XdrSCContractInstance(
-          executable ?? XdrContractExecutable.forWasm(Uint8List(32)),
+          executable ??
+              XdrContractExecutable.forWasm(
+                Util.hexToBytes(
+                  '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
+                ),
+              ),
           null,
         ),
       ),
     );
-  return GetLedgerEntriesResponse(<String, dynamic>{})
-    ..entries = <LedgerEntry>[
-      LedgerEntry(
-        instanceKey.toBase64EncodedXdrString(),
-        data.toBase64EncodedXdrString(),
-        latestLedger,
-        latestLedger + 1000,
-        null,
-      ),
-    ]
-    ..latestLedger = latestLedger;
+  return rawWalletInstanceLedgerEntries(
+    contractId,
+    data.toBase64EncodedXdrString(),
+    latestLedger: latestLedger,
+  );
 }
 
 // ---------------------------------------------------------------------------

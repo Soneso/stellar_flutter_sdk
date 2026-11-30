@@ -23,20 +23,26 @@ const String _verifier =
 const String _account =
     'GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ';
 
+const String _defaultAccountWasmHash =
+    '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a';
+const String _v073AccountWasmHash =
+    '203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f';
 final String _ownHash = '1f' * 32;
 final String _unmappedHash = '0' * 64;
 
 OZSmartAccountConfig _config({
   Map<String, OZAuthDigestScheme> authDigestSchemes =
       const <String, OZAuthDigestScheme>{},
+  List<String>? acceptedWasmHashes,
   int signatureExpirationLedgers = 720,
 }) => OZSmartAccountConfig(
   rpcUrl: 'https://soroban-testnet.stellar.org',
   networkPassphrase: Network.TESTNET.networkPassphrase,
-  accountWasmHash: 'a${'0' * 63}',
+  accountWasmHash: _defaultAccountWasmHash,
   webauthnVerifierAddress: _verifier,
   signatureExpirationLedgers: signatureExpirationLedgers,
   authDigestSchemes: authDigestSchemes,
+  acceptedWasmHashes: acceptedWasmHashes,
 );
 
 XdrContractExecutable _wasm(String hex) =>
@@ -131,12 +137,14 @@ GetLedgerEntriesResponse _entriesWith(
 ({FakePipelineKit kit, MockSorobanServer soroban}) _kit({
   Map<String, OZAuthDigestScheme> authDigestSchemes =
       const <String, OZAuthDigestScheme>{},
+  List<String>? acceptedWasmHashes,
   int signatureExpirationLedgers = 720,
 }) {
   final soroban = MockSorobanServer();
   final kit = FakePipelineKit(
     config: _config(
       authDigestSchemes: authDigestSchemes,
+      acceptedWasmHashes: acceptedWasmHashes,
       signatureExpirationLedgers: signatureExpirationLedgers,
     ),
     sorobanServer: soroban,
@@ -154,23 +162,37 @@ void main() {
   group('scheme tables', () {
     test('the built-in 0.8.0 build is preimageV1 in any case', () {
       expect(
-        _config().authDigestSchemeFor(v080AccountWasmHash),
+        _config(
+          acceptedWasmHashes: const <String>[
+            _defaultAccountWasmHash,
+            v080AccountWasmHash,
+          ],
+        ).acceptedCodeSchemes[v080AccountWasmHash],
         OZAuthDigestScheme.preimageV1,
       );
       expect(
-        _config().authDigestSchemeFor(v080AccountWasmHash.toUpperCase()),
+        _config(
+          acceptedWasmHashes: <String>[
+            _defaultAccountWasmHash,
+            v080AccountWasmHash.toUpperCase(),
+          ],
+        ).acceptedCodeSchemes[v080AccountWasmHash],
         OZAuthDigestScheme.preimageV1,
       );
     });
 
-    test('an unmapped hash is legacyConcat', () {
+    test('an unmapped hash has no digest scheme', () {
       expect(
-        _config().authDigestSchemeFor(_unmappedHash),
-        OZAuthDigestScheme.legacyConcat,
+        () => _config(
+          acceptedWasmHashes: <String>[_defaultAccountWasmHash, _unmappedHash],
+        ),
+        throwsA(isA<SmartAccountInvalidConfig>()),
       );
       expect(
-        _config().authDigestSchemeFor(_ownHash),
-        OZAuthDigestScheme.legacyConcat,
+        () => _config(
+          acceptedWasmHashes: <String>[_defaultAccountWasmHash, _ownHash],
+        ),
+        throwsA(isA<SmartAccountInvalidConfig>()),
       );
     });
 
@@ -179,17 +201,31 @@ void main() {
         authDigestSchemes: <String, OZAuthDigestScheme>{
           _ownHash.toUpperCase(): OZAuthDigestScheme.preimageV1,
         },
+        acceptedWasmHashes: <String>[
+          _defaultAccountWasmHash,
+          _ownHash,
+          v080AccountWasmHash,
+        ],
       );
       expect(
-        config.authDigestSchemeFor(_ownHash),
+        config.acceptedCodeSchemes[_ownHash],
+        OZAuthDigestScheme.preimageV1,
+      );
+      final upperAccepted = _config(
+        authDigestSchemes: <String, OZAuthDigestScheme>{
+          _ownHash: OZAuthDigestScheme.preimageV1,
+        },
+        acceptedWasmHashes: <String>[
+          _defaultAccountWasmHash,
+          _ownHash.toUpperCase(),
+        ],
+      );
+      expect(
+        upperAccepted.acceptedCodeSchemes[_ownHash],
         OZAuthDigestScheme.preimageV1,
       );
       expect(
-        config.authDigestSchemeFor(_ownHash.toUpperCase()),
-        OZAuthDigestScheme.preimageV1,
-      );
-      expect(
-        config.authDigestSchemeFor(v080AccountWasmHash),
+        config.acceptedCodeSchemes[v080AccountWasmHash],
         OZAuthDigestScheme.preimageV1,
         reason: 'The built-in entry stays',
       );
@@ -200,9 +236,13 @@ void main() {
         authDigestSchemes: <String, OZAuthDigestScheme>{
           v080AccountWasmHash: OZAuthDigestScheme.legacyConcat,
         },
+        acceptedWasmHashes: const <String>[
+          _defaultAccountWasmHash,
+          v080AccountWasmHash,
+        ],
       );
       expect(
-        config.authDigestSchemeFor(v080AccountWasmHash),
+        config.acceptedCodeSchemes[v080AccountWasmHash],
         OZAuthDigestScheme.legacyConcat,
       );
     });
@@ -257,9 +297,10 @@ void main() {
           _ownHash: OZAuthDigestScheme.preimageV1,
           _ownHash.toUpperCase(): OZAuthDigestScheme.preimageV1,
         },
+        acceptedWasmHashes: <String>[_defaultAccountWasmHash, _ownHash],
       );
       expect(
-        agreeing.authDigestSchemeFor(_ownHash),
+        agreeing.acceptedCodeSchemes[_ownHash],
         OZAuthDigestScheme.preimageV1,
       );
     });
@@ -268,14 +309,17 @@ void main() {
       final schemes = <String, OZAuthDigestScheme>{
         _ownHash: OZAuthDigestScheme.preimageV1,
       };
-      final config = _config(authDigestSchemes: schemes);
+      final config = _config(
+        authDigestSchemes: schemes,
+        acceptedWasmHashes: <String>[_defaultAccountWasmHash, _ownHash],
+      );
       schemes[_ownHash] = OZAuthDigestScheme.legacyConcat;
 
       expect(config.authDigestSchemes, <String, OZAuthDigestScheme>{
         _ownHash: OZAuthDigestScheme.preimageV1,
       });
       expect(
-        config.authDigestSchemeFor(_ownHash),
+        config.acceptedCodeSchemes[_ownHash],
         OZAuthDigestScheme.preimageV1,
       );
       expect(
@@ -289,7 +333,12 @@ void main() {
       final schemes = <String, OZAuthDigestScheme>{
         _ownHash: OZAuthDigestScheme.preimageV1,
       };
+      final accepted = <String>[_defaultAccountWasmHash, _ownHash];
       final config = _config(authDigestSchemes: schemes);
+      final configWithAccepted = _config(
+        authDigestSchemes: schemes,
+        acceptedWasmHashes: accepted,
+      );
 
       expect(_config().authDigestSchemes, isEmpty);
       expect(config.copyWith().authDigestSchemes, schemes);
@@ -304,28 +353,39 @@ void main() {
       expect(config, isNot(_config()));
       expect(config.hashCode, isNot(_config().hashCode));
       expect(
-        config.copyWith(maxContextRuleScanId: 5).authDigestSchemeFor(_ownHash),
+        configWithAccepted
+            .copyWith(maxContextRuleScanId: 5)
+            .acceptedCodeSchemes[_ownHash],
         OZAuthDigestScheme.preimageV1,
       );
 
       final built = OZSmartAccountConfig.builder(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: 'a${'0' * 63}',
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _verifier,
-      ).authDigestSchemes(schemes).build();
+      ).authDigestSchemes(schemes).acceptedWasmHashes(accepted).build();
       expect(built.authDigestSchemes, schemes);
       expect(
-        built.authDigestSchemeFor(_ownHash),
+        built.acceptedCodeSchemes[_ownHash],
         OZAuthDigestScheme.preimageV1,
       );
-      expect(built, config.copyWith(signatureExpirationLedgers: 720));
+      expect(
+        built,
+        configWithAccepted.copyWith(signatureExpirationLedgers: 720),
+      );
     });
   });
 
   group('instance read', () {
     test('reads the persistent instance of the wallet once', () async {
-      final h = _kit();
+      final h = _kit(
+        acceptedWasmHashes: const <String>[
+          _defaultAccountWasmHash,
+          v080AccountWasmHash,
+        ],
+      );
       h.soroban.ledgerEntriesResponses.add(
         walletInstanceLedgerEntries(
           _wallet,
@@ -360,6 +420,7 @@ void main() {
         authDigestSchemes: <String, OZAuthDigestScheme>{
           _ownHash: OZAuthDigestScheme.preimageV1,
         },
+        acceptedWasmHashes: <String>[_defaultAccountWasmHash, _ownHash],
       );
       own.soroban.ledgerEntriesResponses.add(
         walletInstanceLedgerEntries(_wallet, executable: _wasm(_ownHash)),
@@ -373,6 +434,10 @@ void main() {
         authDigestSchemes: <String, OZAuthDigestScheme>{
           v080AccountWasmHash: OZAuthDigestScheme.legacyConcat,
         },
+        acceptedWasmHashes: const <String>[
+          _defaultAccountWasmHash,
+          v080AccountWasmHash,
+        ],
       );
       overridden.soroban.ledgerEntriesResponses.add(
         walletInstanceLedgerEntries(
@@ -386,18 +451,32 @@ void main() {
       );
     });
 
-    test('an unmapped hash signs legacyConcat', () async {
+    test('an unmapped hash throws code not accepted', () async {
       final h = _kit();
       h.soroban.ledgerEntriesResponses.add(
         walletInstanceLedgerEntries(_wallet, executable: _wasm(_unmappedHash)),
       );
-      expect(
-        (await _prepareWalletEntry(h)).authDigestScheme,
-        OZAuthDigestScheme.legacyConcat,
+      await expectLater(
+        _prepareWalletEntry(h),
+        throwsA(
+          isA<SmartAccountWalletCodeNotAccepted>()
+              .having(
+                (e) => e.code,
+                'code',
+                SmartAccountErrorCode.walletCodeNotAccepted,
+              )
+              .having((e) => e.contractId, 'contractId', _wallet)
+              .having((e) => e.actualWasmHash, 'actualWasmHash', _unmappedHash)
+              .having(
+                (e) => e.acceptedWasmHashes,
+                'acceptedWasmHashes',
+                const <String>[_defaultAccountWasmHash],
+              ),
+        ),
       );
     });
 
-    test('an external reference executable signs legacyConcat', () async {
+    test('an external reference executable throws code not accepted', () async {
       final h = _kit(
         authDigestSchemes: <String, OZAuthDigestScheme>{
           v080AccountWasmHash: OZAuthDigestScheme.preimageV1,
@@ -412,13 +491,22 @@ void main() {
           ),
         ),
       );
-      expect(
-        (await _prepareWalletEntry(h)).authDigestScheme,
-        OZAuthDigestScheme.legacyConcat,
+      await expectLater(
+        _prepareWalletEntry(h),
+        throwsA(
+          isA<SmartAccountWalletCodeNotAccepted>()
+              .having((e) => e.contractId, 'contractId', _wallet)
+              .having((e) => e.actualWasmHash, 'actualWasmHash', isNull)
+              .having(
+                (e) => e.acceptedWasmHashes,
+                'acceptedWasmHashes',
+                const <String>[_defaultAccountWasmHash],
+              ),
+        ),
       );
     });
 
-    test('a Stellar Asset executable signs legacyConcat', () async {
+    test('a Stellar Asset executable throws code not accepted', () async {
       final h = _kit();
       h.soroban.ledgerEntriesResponses.add(
         walletInstanceLedgerEntries(
@@ -426,33 +514,78 @@ void main() {
           executable: XdrContractExecutable.forAsset(),
         ),
       );
-      expect(
-        (await _prepareWalletEntry(h)).authDigestScheme,
-        OZAuthDigestScheme.legacyConcat,
+      await expectLater(
+        _prepareWalletEntry(h),
+        throwsA(
+          isA<SmartAccountWalletCodeNotAccepted>()
+              .having((e) => e.contractId, 'contractId', _wallet)
+              .having((e) => e.actualWasmHash, 'actualWasmHash', isNull)
+              .having(
+                (e) => e.acceptedWasmHashes,
+                'acceptedWasmHashes',
+                const <String>[_defaultAccountWasmHash],
+              ),
+        ),
       );
     });
 
-    test('a missing instance entry signs legacyConcat at the reported '
-        'ledger', () async {
+    test('a missing instance entry throws signing failed', () async {
       final h = _kit();
       h.soroban.ledgerEntriesResponses.add(
         GetLedgerEntriesResponse(<String, dynamic>{})
           ..entries = <LedgerEntry>[]
           ..latestLedger = 321,
       );
-      final state = await _prepareWalletEntry(h);
-      expect(state.authDigestScheme, OZAuthDigestScheme.legacyConcat);
-      expect(state.expirationLedger, 321 + 720);
+      await expectLater(
+        _prepareWalletEntry(h),
+        throwsA(
+          isA<SmartAccountTransactionSigningFailed>().having(
+            (e) => e.message,
+            'message',
+            'Transaction signing failed: Smart account $_wallet has no '
+                'contract instance entry, so its code cannot be checked '
+                'before signing',
+          ),
+        ),
+      );
     });
 
-    test('a response without an entry list signs legacyConcat', () async {
+    test('a response without an entry list throws signing failed', () async {
       final h = _kit();
       h.soroban.ledgerEntriesResponses.add(
         GetLedgerEntriesResponse(<String, dynamic>{})..latestLedger = 55,
       );
-      final state = await _prepareWalletEntry(h);
-      expect(state.authDigestScheme, OZAuthDigestScheme.legacyConcat);
-      expect(state.expirationLedger, 55 + 720);
+      await expectLater(
+        _prepareWalletEntry(h),
+        throwsA(
+          isA<SmartAccountTransactionSigningFailed>().having(
+            (e) => e.message,
+            'message',
+            'Transaction signing failed: Smart account $_wallet has no '
+                'contract instance entry, so its code cannot be checked '
+                'before signing',
+          ),
+        ),
+      );
+    });
+
+    test('a listed 0.7.3 build selects legacyConcat', () async {
+      final h = _kit(
+        acceptedWasmHashes: const <String>[
+          _defaultAccountWasmHash,
+          _v073AccountWasmHash,
+        ],
+      );
+      h.soroban.ledgerEntriesResponses.add(
+        walletInstanceLedgerEntries(
+          _wallet,
+          executable: _wasm(_v073AccountWasmHash),
+        ),
+      );
+      expect(
+        (await _prepareWalletEntry(h)).authDigestScheme,
+        OZAuthDigestScheme.legacyConcat,
+      );
     });
 
     test(
@@ -569,12 +702,17 @@ void main() {
     });
 
     test('an upgrade between two operations changes the scheme', () async {
-      final h = _kit();
+      final h = _kit(
+        acceptedWasmHashes: const <String>[
+          _defaultAccountWasmHash,
+          v080AccountWasmHash,
+        ],
+      );
       h.soroban.ledgerEntriesResponses
         ..add(
           walletInstanceLedgerEntries(
             _wallet,
-            executable: _wasm(_unmappedHash),
+            executable: _wasm(_defaultAccountWasmHash),
           ),
         )
         ..add(
@@ -597,7 +735,13 @@ void main() {
   group('once-per-operation preparation', () {
     test('several wallet entries read the instance once and expire from '
         'its ledger', () async {
-      final h = _kit(signatureExpirationLedgers: 17);
+      final h = _kit(
+        signatureExpirationLedgers: 17,
+        acceptedWasmHashes: const <String>[
+          _defaultAccountWasmHash,
+          v080AccountWasmHash,
+        ],
+      );
       h.soroban.ledgerEntriesResponses.add(
         walletInstanceLedgerEntries(
           _wallet,

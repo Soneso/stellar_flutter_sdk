@@ -138,6 +138,12 @@ void main() {
   // Relayer proxy and indexer
 
   test('smoke relayer and indexer', timeout: _liveTimeout, _smoke);
+
+  test(
+    'code identity refuses an unaccepted build and accepts a listed build',
+    timeout: _liveTimeout,
+    _codeIdentity,
+  );
 }
 
 // Cases
@@ -654,6 +660,45 @@ Future<void> _smoke() async {
   }
 }
 
+Future<void> _codeIdentity() async {
+  final deployer = await _fundedAccount();
+  final ed25519Key = KeyPair.random();
+  final walletId = await _deployWallet(deployer, _v070, <OZSmartAccountSigner>[
+    OZExternalSigner(_ed25519Verifier, ed25519Key.publicKey),
+  ]);
+
+  final refusingKit = _kit(_v080, deployer);
+  try {
+    await expectLater(
+      () => refusingKit.walletOperations.connectToContract(walletId),
+      throwsA(
+        isA<SmartAccountWalletCodeNotAccepted>()
+            .having((e) => e.contractId, 'contractId', walletId)
+            .having((e) => e.actualWasmHash, 'actualWasmHash', _v070WasmHash),
+      ),
+    );
+    expect(refusingKit.isConnected, isFalse);
+  } finally {
+    await refusingKit.close();
+  }
+
+  final acceptingKit = _kit(
+    _v080,
+    deployer,
+    acceptedWasmHashes: const <String>[_v080WasmHash, _v070WasmHash],
+    authDigestSchemes: const <String, OZAuthDigestScheme>{
+      _v070WasmHash: OZAuthDigestScheme.legacyConcat,
+    },
+  );
+  try {
+    await acceptingKit.walletOperations.connectToContract(walletId);
+    expect(acceptingKit.isConnected, isTrue);
+    expect(acceptingKit.contractId, equals(walletId));
+  } finally {
+    await acceptingKit.close();
+  }
+}
+
 // Helpers
 
 /// A wallet with the auth entry its Ed25519 signer signed in a confirmed
@@ -708,6 +753,8 @@ OZSmartAccountKit _kit(
   KeyPair deployer, {
   WebAuthnProvider? webauthnProvider,
   String? relayerUrl,
+  Map<String, OZAuthDigestScheme>? authDigestSchemes,
+  List<String>? acceptedWasmHashes,
 }) => OZSmartAccountKit.create(
   config: OZSmartAccountConfig(
     rpcUrl: _rpcUrl,
@@ -717,6 +764,14 @@ OZSmartAccountKit _kit(
     deployerKeypair: deployer,
     webauthnProvider: webauthnProvider,
     relayerUrl: relayerUrl,
+    authDigestSchemes:
+        authDigestSchemes ??
+        (build.wasmHash == _v070WasmHash
+            ? const <String, OZAuthDigestScheme>{
+                _v070WasmHash: OZAuthDigestScheme.legacyConcat,
+              }
+            : const <String, OZAuthDigestScheme>{}),
+    acceptedWasmHashes: acceptedWasmHashes,
   ),
 );
 

@@ -53,17 +53,8 @@ Uint8List _validSecp256r1PublicKey() {
   return out;
 }
 
-LedgerEntry _fakeLedgerEntry() {
-  // Minimal LedgerEntry that passes null check in _verifyContractExists.
-  // key and xdr are base64-encoded XDR placeholders that decode without error.
-  // Using the simplest possible valid XDR: void ScVal encoded to base64.
-  return LedgerEntry.fromJson(<String, dynamic>{
-    'key': 'AAAAAA==', // minimal base64 XDR placeholder
-    'xdr': 'AAAAAA==', // minimal base64 XDR placeholder
-    'lastModifiedLedgerSeq': 1000,
-    'liveUntilLedgerSeq': 2000,
-  });
-}
+LedgerEntry _fakeLedgerEntry() =>
+    walletInstanceLedgerEntries(_contractA).entries!.single;
 
 void main() {
   group('OZConnectWalletConnected equality and copyWith', () {
@@ -126,32 +117,30 @@ void main() {
   });
 
   group('OZWalletOperations.connectWallet authentication error paths', () {
-    test(
-      'webAuthnThrowsGenericException_wrapsAsAuthenticationFailed',
-      () async {
-        // When the WebAuthn provider throws a non-WebAuthnException during
-        // connectWallet, lines 715-717 wrap it.
-        final provider = RecordingWebAuthnProvider();
-        provider.authenticateResponses.add(Exception('network error'));
+    test('webAuthnThrowsGenericException_wrapsAsAuthenticationFailed', () async {
+      // When the WebAuthn provider throws a non-WebAuthnException during
+      // connectWallet, lines 715-717 wrap it.
+      final provider = RecordingWebAuthnProvider();
+      provider.authenticateResponses.add(Exception('network error'));
 
-        final config = OZSmartAccountConfig(
-          rpcUrl: 'https://soroban-testnet.stellar.org',
-          networkPassphrase: Network.TESTNET.networkPassphrase,
-          accountWasmHash: '0' * 64,
-          webauthnVerifierAddress: _contractA,
-          webauthnProvider: provider,
-        );
-        final kit = FakePipelineKit(config: config);
-        final ops = OZWalletOperations(kit);
+      final config = OZSmartAccountConfig(
+        rpcUrl: 'https://soroban-testnet.stellar.org',
+        networkPassphrase: Network.TESTNET.networkPassphrase,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
+        webauthnVerifierAddress: _contractA,
+        webauthnProvider: provider,
+      );
+      final kit = FakePipelineKit(config: config);
+      final ops = OZWalletOperations(kit);
 
-        await expectLater(
-          () => ops.connectWallet(
-            options: const OZConnectWalletOptions(prompt: true),
-          ),
-          throwsA(isA<WebAuthnAuthenticationFailed>()),
-        );
-      },
-    );
+      await expectLater(
+        () => ops.connectWallet(
+          options: const OZConnectWalletOptions(prompt: true),
+        ),
+        throwsA(isA<WebAuthnAuthenticationFailed>()),
+      );
+    });
 
     test('connectWallet_derivedContractOnChain_returnsConnected', () async {
       // _resolveViaDerivation finds the contract on-chain (lines 725-735).
@@ -192,7 +181,8 @@ void main() {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
         webauthnProvider: provider,
       );
@@ -252,7 +242,8 @@ void main() {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
         webauthnProvider: provider,
       );
@@ -334,7 +325,8 @@ void main() {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
         webauthnProvider: provider,
       );
@@ -436,7 +428,8 @@ void main() {
         final config = OZSmartAccountConfig(
           rpcUrl: 'https://soroban-testnet.stellar.org',
           networkPassphrase: Network.TESTNET.networkPassphrase,
-          accountWasmHash: '0' * 64,
+          accountWasmHash:
+              '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
           webauthnVerifierAddress: _contractA,
           webauthnProvider: provider,
         );
@@ -469,7 +462,8 @@ void main() {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
         webauthnProvider: provider,
       );
@@ -506,7 +500,8 @@ void main() {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
         webauthnProvider: provider,
       );
@@ -553,7 +548,8 @@ void main() {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
         webauthnProvider: provider,
       );
@@ -600,7 +596,8 @@ void main() {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
         webauthnProvider: provider,
       );
@@ -642,7 +639,8 @@ void main() {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
         webauthnProvider: provider,
       );
@@ -655,5 +653,56 @@ void main() {
       expect(result.credentialId, equals(_credentialIdB64));
       expect(provider.authenticateCalls.single.challenge, equals(challenge));
     });
+  });
+
+  group('OZWalletOperations.connectWallet code identity refusal', () {
+    test(
+      'connectByCredential_unacceptedCode_throwsLeavesDisconnectedNoSessionAndKeepsCredential',
+      () async {
+        final credentials = StubCredentialManager();
+        credentials.inject(
+          OZStoredCredential(
+            credentialId: _credentialIdB64,
+            publicKey: _validSecp256r1PublicKey(),
+            contractId: _contractA,
+          ),
+        );
+        final mock = MockSorobanServer();
+        mock.getContractDataResponses.add(
+          walletInstanceLedgerEntries(
+            _contractA,
+            executable: XdrContractExecutable.forWasm(
+              Util.hexToBytes('f' * 64),
+            ),
+          ).entries!.single,
+        );
+        final storage = OZInMemoryStorageAdapter();
+        final kit = FakePipelineKit(
+          sorobanServer: mock,
+          credentialManager: credentials,
+          storage: storage,
+        );
+        final ops = OZWalletOperations(kit);
+
+        await expectLater(
+          () => ops.connectWallet(
+            options: const OZConnectWalletOptions(
+              credentialId: _credentialIdB64,
+            ),
+          ),
+          throwsA(
+            isA<SmartAccountWalletCodeNotAccepted>()
+                .having((e) => e.contractId, 'contractId', _contractA)
+                .having((e) => e.actualWasmHash, 'actualWasmHash', 'f' * 64),
+          ),
+        );
+
+        expect(kit.isConnected, isFalse);
+        expect(kit.contractId, isNull);
+        expect(await storage.getSession(), isNull);
+        expect(await credentials.getCredential(_credentialIdB64), isNotNull);
+        expect(credentials.deletedCredentialIds, isEmpty);
+      },
+    );
   });
 }

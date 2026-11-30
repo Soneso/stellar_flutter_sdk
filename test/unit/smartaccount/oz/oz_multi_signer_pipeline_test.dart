@@ -144,7 +144,8 @@ _harness() async {
   final config = OZSmartAccountConfig(
     rpcUrl: 'https://soroban-testnet.stellar.org',
     networkPassphrase: Network.TESTNET.networkPassphrase,
-    accountWasmHash: '0' * 64,
+    accountWasmHash:
+        '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
     webauthnVerifierAddress: _contractA,
     webauthnProvider: provider,
   );
@@ -561,7 +562,8 @@ void main() {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
       );
       final kit = FakePipelineKit(
@@ -683,7 +685,8 @@ void main() {
         final config = OZSmartAccountConfig(
           rpcUrl: 'https://soroban-testnet.stellar.org',
           networkPassphrase: Network.TESTNET.networkPassphrase,
-          accountWasmHash: '0' * 64,
+          accountWasmHash:
+              '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
           webauthnVerifierAddress: _contractA,
         );
         final kit = FakePipelineKit(
@@ -770,7 +773,8 @@ void main() {
         final config = OZSmartAccountConfig(
           rpcUrl: 'https://soroban-testnet.stellar.org',
           networkPassphrase: Network.TESTNET.networkPassphrase,
-          accountWasmHash: '0' * 64,
+          accountWasmHash:
+              '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
           webauthnVerifierAddress: _contractA,
         );
         final kit = FakePipelineKit(
@@ -836,7 +840,8 @@ void main() {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
       );
       final kit = FakePipelineKit(
@@ -914,7 +919,8 @@ void main() {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
         // No webauthnProvider: source-account entries don't need passkey signing.
       );
@@ -1028,7 +1034,8 @@ void main() {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
         useUpgradedAuthForWalletSigners: useUpgradedAuth,
       );
@@ -1161,7 +1168,8 @@ void main() {
         config: OZSmartAccountConfig(
           rpcUrl: 'https://soroban-testnet.stellar.org',
           networkPassphrase: Network.TESTNET.networkPassphrase,
-          accountWasmHash: '0' * 64,
+          accountWasmHash:
+              '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
           webauthnVerifierAddress: _contractA,
           useUpgradedAuth: useUpgradedAuth,
         ),
@@ -1323,6 +1331,34 @@ void main() {
         isEmpty,
         reason: 'The foreign entry of the wallet signer must not be signed',
       );
+      expect(run.ed25519.digests, isEmpty);
+      expect(run.server.sendCalls, isEmpty);
+    });
+
+    test('a mapped but unlisted build throws code not accepted and asks no '
+        'signer', () async {
+      final run = await runMultiSignerSubmit(
+        (walletSigner) => <XdrSorobanAuthorizationEntry>[
+          harnessEntry(address: walletSigner, target: _contractB),
+          harnessEntry(),
+        ],
+        harnessInstanceRead(v080Executable()),
+        withWalletSigner: true,
+        acceptedWasmHashes: null,
+      );
+
+      expect(
+        run.error,
+        isA<SmartAccountWalletCodeNotAccepted>()
+            .having((e) => e.code.code, 'code', 2005)
+            .having((e) => e.contractId, 'contractId', harnessWallet)
+            .having(
+              (e) => e.actualWasmHash,
+              'actualWasmHash',
+              v080AccountWasmHash,
+            ),
+      );
+      expect(run.wallet.preimages, isEmpty);
       expect(run.ed25519.digests, isEmpty);
       expect(run.server.sendCalls, isEmpty);
     });

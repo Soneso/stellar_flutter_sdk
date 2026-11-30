@@ -1182,7 +1182,7 @@ void main() {
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: 'Test SDF Network ; September 2015',
         accountWasmHash:
-            'a000000000000000000000000000000000000000000000000000000000000000',
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _validVerifier,
       );
 
@@ -1195,7 +1195,7 @@ void main() {
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: 'Test SDF Network ; September 2015',
         accountWasmHash:
-            'a000000000000000000000000000000000000000000000000000000000000000',
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _validVerifier,
         sessionExpiryMs: oneDayMs,
       );
@@ -1272,7 +1272,7 @@ void main() {
     const String _validVerifier =
         'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM';
     const String _validWasmHash =
-        'a000000000000000000000000000000000000000000000000000000000000000';
+        '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a';
     const String _kitContractId =
         'CDCYWK73YTYFJZZSJ5V7EDFNHYBG4QN3VUNG2IGD27KJDDPNCZKBCBXK';
 

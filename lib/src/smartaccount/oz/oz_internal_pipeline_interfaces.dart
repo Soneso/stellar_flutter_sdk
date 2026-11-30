@@ -168,6 +168,15 @@ abstract class OZSmartAccountKitInterface {
   /// is present.
   Future<void> setHeadlessConnectedState({required String contractId});
 
+  /// Removes the stored session when it names this contract, and disconnects
+  /// the kit when it is connected to this contract. Any other connection and
+  /// any other session stay untouched. A failure to remove the stored session
+  /// is dropped, so the error that led here reaches the caller.
+  Future<void> dropRefusedWallet(String contractId);
+
+  /// Removes the stored session when it names this contract.
+  Future<void> removeSessionIfFor(String contractId);
+
   /// The currently connected smart-account contract address, or `null`
   /// when no wallet is connected. Distinct from [requireConnected]: the
   /// throwing path is for state-changing flows that cannot proceed

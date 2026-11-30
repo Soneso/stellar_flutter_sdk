@@ -10,6 +10,7 @@ const Map<SmartAccountErrorCode, int> _codeTable = {
   SmartAccountErrorCode.walletNotConnected: 2001,
   SmartAccountErrorCode.walletAlreadyExists: 2002,
   SmartAccountErrorCode.walletNotFound: 2003,
+  SmartAccountErrorCode.walletCodeNotAccepted: 2005,
   SmartAccountErrorCode.credentialNotFound: 3001,
   SmartAccountErrorCode.credentialAlreadyExists: 3002,
   SmartAccountErrorCode.credentialInvalid: 3003,
@@ -44,6 +45,8 @@ final Map<SmartAccountErrorCode, Type> _expectedArmType = {
   SmartAccountErrorCode.walletNotConnected: SmartAccountWalletNotConnected,
   SmartAccountErrorCode.walletAlreadyExists: SmartAccountWalletAlreadyExists,
   SmartAccountErrorCode.walletNotFound: SmartAccountWalletNotFound,
+  SmartAccountErrorCode.walletCodeNotAccepted:
+      SmartAccountWalletCodeNotAccepted,
   SmartAccountErrorCode.credentialNotFound: SmartAccountCredentialNotFound,
   SmartAccountErrorCode.credentialAlreadyExists:
       SmartAccountCredentialAlreadyExists,
@@ -117,10 +120,10 @@ void main() {
   });
 
   group('SmartAccountErrorCode', () {
-    test('test_smart_account_error_code_has_28_distinct_numeric_values', () {
+    test('test_smart_account_error_code_has_29_distinct_numeric_values', () {
       final allValues = SmartAccountErrorCode.values.map((c) => c.code).toSet();
-      expect(SmartAccountErrorCode.values.length, 28);
-      expect(allValues.length, 28);
+      expect(SmartAccountErrorCode.values.length, 29);
+      expect(allValues.length, 29);
     });
 
     test('test_smart_account_error_code_INVALID_CONFIG_equals_1001', () {
@@ -132,9 +135,9 @@ void main() {
     });
 
     test(
-      'test_smart_account_error_code_all_28_codes_match_authoritative_table',
+      'test_smart_account_error_code_all_29_codes_match_authoritative_table',
       () {
-        expect(_codeTable.length, 28);
+        expect(_codeTable.length, 29);
         _codeTable.forEach((code, expected) {
           expect(code.code, expected, reason: 'Mismatch for $code');
         });
@@ -190,7 +193,7 @@ void main() {
       expect(wrapped.code, SmartAccountErrorCode.invalidInput);
     });
 
-    test('test_wrap_error_maps_each_of_28_codes_to_correct_arm', () {
+    test('test_wrap_error_maps_each_of_29_codes_to_correct_arm', () {
       for (final code in SmartAccountErrorCode.values) {
         final wrapped = SmartAccountException.wrapError(
           Exception('underlying'),
@@ -204,6 +207,23 @@ void main() {
         );
       }
     });
+
+    test('test_wrap_error_walletCodeNotAccepted_clearsStructuredFields', () {
+      final cause = Exception('code mismatch');
+      final wrapped = SmartAccountException.wrapError(
+        cause,
+        defaultCode: SmartAccountErrorCode.walletCodeNotAccepted,
+      );
+      expect(wrapped, isA<SmartAccountWalletCodeNotAccepted>());
+      final codeErr = wrapped as SmartAccountWalletCodeNotAccepted;
+      expect(codeErr.code, SmartAccountErrorCode.walletCodeNotAccepted);
+      expect(codeErr.code.code, 2005);
+      expect(codeErr.message, 'Exception: code mismatch');
+      expect(codeErr.cause, same(cause));
+      expect(codeErr.contractId, isNull);
+      expect(codeErr.actualWasmHash, isNull);
+      expect(codeErr.acceptedWasmHashes, isEmpty);
+    });
   });
 
   group('Sealed-subtype arm counts', () {
@@ -213,14 +233,15 @@ void main() {
         <Type>{SmartAccountInvalidConfig, SmartAccountMissingConfig}.length,
         2,
       );
-      // Wallet: 3
+      // Wallet: 4
       expect(
         <Type>{
           SmartAccountWalletNotConnected,
           SmartAccountWalletAlreadyExists,
           SmartAccountWalletNotFound,
+          SmartAccountWalletCodeNotAccepted,
         }.length,
-        3,
+        4,
       );
       // Credential: 4
       expect(
@@ -410,6 +431,50 @@ void main() {
         SmartAccountWalletException.notFound('id').message,
         'Wallet not found: id',
       );
+      const contractId =
+          'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';
+      final accepted = <String>[
+        '1B5F4534A76322DA2AD7C745F6900857A6802B0CA79850C35A03561DF997785A',
+      ];
+      final withHash = SmartAccountWalletException.codeNotAccepted(
+        contractId: contractId,
+        actualWasmHash: 'F' * 64,
+        acceptedWasmHashes: accepted,
+      );
+      expect(withHash, isA<SmartAccountWalletCodeNotAccepted>());
+      expect(withHash.code, SmartAccountErrorCode.walletCodeNotAccepted);
+      expect(withHash.code.code, 2005);
+      expect(
+        withHash.message,
+        'Smart account $contractId runs code ${'f' * 64} that is not in '
+        'acceptedWasmHashes. If the account was upgraded on purpose, add '
+        'this hash to acceptedWasmHashes.',
+      );
+      expect(withHash.contractId, contractId);
+      expect(withHash.actualWasmHash, 'f' * 64);
+      expect(withHash.acceptedWasmHashes, <String>[
+        '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
+      ]);
+      expect(() => withHash.acceptedWasmHashes.clear(), throwsUnsupportedError);
+
+      final withoutWasm = SmartAccountWalletException.codeNotAccepted(
+        contractId: contractId,
+        actualWasmHash: null,
+        acceptedWasmHashes: accepted,
+      );
+      expect(withoutWasm, isA<SmartAccountWalletCodeNotAccepted>());
+      expect(withoutWasm.code, SmartAccountErrorCode.walletCodeNotAccepted);
+      expect(withoutWasm.code.code, 2005);
+      expect(
+        withoutWasm.message,
+        'Smart account $contractId runs no WASM code, so it cannot match '
+        'acceptedWasmHashes.',
+      );
+      expect(withoutWasm.contractId, contractId);
+      expect(withoutWasm.actualWasmHash, isNull);
+      expect(withoutWasm.acceptedWasmHashes, <String>[
+        '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
+      ]);
     });
 
     test('credential factories', () {
@@ -620,6 +685,7 @@ void main() {
         SmartAccountWalletNotConnected(),
         SmartAccountWalletAlreadyExists('a'),
         SmartAccountWalletNotFound('a'),
+        SmartAccountWalletCodeNotAccepted('a'),
         SmartAccountCredentialNotFound('a'),
         SmartAccountCredentialAlreadyExists('a'),
         SmartAccountCredentialInvalid('a'),
@@ -664,7 +730,7 @@ void main() {
 
       // Inventory: the switch above lists 10 sealed sub-types, matching the
       // expected error-class tree.
-      expect(samples.length, 28);
+      expect(samples.length, 29);
     });
   });
 }

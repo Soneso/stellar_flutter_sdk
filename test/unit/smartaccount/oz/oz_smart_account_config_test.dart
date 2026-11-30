@@ -8,7 +8,7 @@ const String _validPassphrase = 'Test SDF Network ; September 2015';
 const String _publicPassphrase =
     'Public Global Stellar Network ; September 2015';
 const String _validWasmHash =
-    'a000000000000000000000000000000000000000000000000000000000000000';
+    '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a';
 const String _validVerifier =
     'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM';
 
@@ -151,6 +151,18 @@ void main() {
           rpcUrl: _validRpcUrl,
           networkPassphrase: _validPassphrase,
           accountWasmHash: 'abcdef',
+          webauthnVerifierAddress: _validVerifier,
+        ),
+        throwsA(isA<SmartAccountInvalidConfig>()),
+      );
+    });
+
+    test('testAccountWasmHash_unmappedHashThrows', () {
+      expect(
+        () => OZSmartAccountConfig(
+          rpcUrl: _validRpcUrl,
+          networkPassphrase: _validPassphrase,
+          accountWasmHash: 'f' * 64,
           webauthnVerifierAddress: _validVerifier,
         ),
         throwsA(isA<SmartAccountInvalidConfig>()),
@@ -941,6 +953,240 @@ void main() {
       // Same instance must produce equal configs.
       expect(a == b, isTrue);
       expect(a.hashCode, equals(b.hashCode));
+    });
+  });
+
+  group('acceptedWasmHashes', () {
+    const hash1e51 =
+        '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a';
+    const hash073 =
+        '203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f';
+    const hash080 =
+        'c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1';
+    final unmappedHash = 'f' * 64;
+
+    OZSmartAccountConfig makeConfig({
+      String accountWasmHash = hash1e51,
+      Map<String, OZAuthDigestScheme> authDigestSchemes =
+          const <String, OZAuthDigestScheme>{},
+      List<String>? acceptedWasmHashes,
+    }) => OZSmartAccountConfig(
+      rpcUrl: _validRpcUrl,
+      networkPassphrase: _validPassphrase,
+      accountWasmHash: accountWasmHash,
+      webauthnVerifierAddress: _validVerifier,
+      authDigestSchemes: authDigestSchemes,
+      acceptedWasmHashes: acceptedWasmHashes,
+    );
+
+    test('default resolves to lowercase accountWasmHash alone', () {
+      final config = makeConfig(accountWasmHash: hash1e51.toUpperCase());
+
+      expect(config.acceptedWasmHashes, const <String>[hash1e51]);
+      expect(
+        () => config.acceptedWasmHashes.add(hash073),
+        throwsUnsupportedError,
+      );
+    });
+
+    test('explicit empty list throws SmartAccountInvalidConfig', () {
+      expect(
+        () => makeConfig(acceptedWasmHashes: const <String>[]),
+        throwsA(
+          isA<SmartAccountInvalidConfig>().having(
+            (e) => e.message,
+            'message',
+            'Invalid configuration: acceptedWasmHashes must not be empty; '
+                'omit it to accept only accountWasmHash',
+          ),
+        ),
+      );
+    });
+
+    test('invalid hex entries throw naming the entry', () {
+      for (final bad in <String>['a' * 63, 'g' * 64]) {
+        expect(
+          () => makeConfig(acceptedWasmHashes: <String>[hash1e51, bad]),
+          throwsA(
+            isA<SmartAccountInvalidConfig>().having(
+              (e) => e.message,
+              'message',
+              'Invalid configuration: acceptedWasmHashes entry must be a '
+                  '64-character hex string (SHA-256 of WASM), got: $bad',
+            ),
+          ),
+        );
+      }
+    });
+
+    test(
+      'uppercase and mixed-case entries normalize and collapse duplicates',
+      () {
+        final mixed =
+            '${hash073.substring(0, 32).toUpperCase()}${hash073.substring(32)}';
+        final config = makeConfig(
+          acceptedWasmHashes: <String>[
+            hash1e51.toUpperCase(),
+            mixed,
+            hash1e51,
+            hash073.toUpperCase(),
+          ],
+        );
+
+        expect(config.acceptedWasmHashes, const <String>[hash1e51, hash073]);
+        expect(config.acceptedCodeSchemes, const <String, OZAuthDigestScheme>{
+          hash1e51: OZAuthDigestScheme.legacyConcat,
+          hash073: OZAuthDigestScheme.legacyConcat,
+        });
+      },
+    );
+
+    test('list without accountWasmHash throws naming accountWasmHash', () {
+      expect(
+        () => makeConfig(
+          accountWasmHash: hash1e51.toUpperCase(),
+          acceptedWasmHashes: const <String>[hash073, hash080],
+        ),
+        throwsA(
+          isA<SmartAccountInvalidConfig>().having(
+            (e) => e.message,
+            'message',
+            'Invalid configuration: acceptedWasmHashes must contain '
+                'accountWasmHash ($hash1e51)',
+          ),
+        ),
+      );
+    });
+
+    test('unmapped entry throws unless mapped in authDigestSchemes', () {
+      expect(
+        () => makeConfig(acceptedWasmHashes: <String>[hash1e51, unmappedHash]),
+        throwsA(
+          isA<SmartAccountInvalidConfig>().having(
+            (e) => e.message,
+            'message',
+            'Invalid configuration: acceptedWasmHashes entry $unmappedHash '
+                'has no digest scheme; add it to authDigestSchemes',
+          ),
+        ),
+      );
+
+      final mapped = makeConfig(
+        acceptedWasmHashes: <String>[hash1e51, unmappedHash],
+        authDigestSchemes: <String, OZAuthDigestScheme>{
+          unmappedHash: OZAuthDigestScheme.preimageV1,
+        },
+      );
+      expect(mapped.acceptedWasmHashes, <String>[hash1e51, unmappedHash]);
+      expect(
+        mapped.acceptedCodeSchemes[unmappedHash],
+        OZAuthDigestScheme.preimageV1,
+      );
+    });
+
+    test(
+      'built-in table maps 1b5f4534, 203e2970 and c514d35e without config',
+      () {
+        final c1 = makeConfig(accountWasmHash: hash1e51);
+        final c2 = makeConfig(accountWasmHash: hash073);
+        final c3 = makeConfig(accountWasmHash: hash080);
+
+        expect(
+          c1.acceptedCodeSchemes[hash1e51],
+          OZAuthDigestScheme.legacyConcat,
+        );
+        expect(
+          c2.acceptedCodeSchemes[hash073],
+          OZAuthDigestScheme.legacyConcat,
+        );
+        expect(c3.acceptedCodeSchemes[hash080], OZAuthDigestScheme.preimageV1);
+      },
+    );
+
+    test('builder and copyWith pass acceptedWasmHashes through', () {
+      final built = OZSmartAccountConfig.builder(
+        rpcUrl: _validRpcUrl,
+        networkPassphrase: _validPassphrase,
+        accountWasmHash: hash1e51,
+        webauthnVerifierAddress: _validVerifier,
+      ).acceptedWasmHashes(const <String>[hash1e51, hash073]).build();
+
+      expect(built.acceptedWasmHashes, const <String>[hash1e51, hash073]);
+      expect(
+        built.copyWith(timeoutInSeconds: 45).acceptedWasmHashes,
+        const <String>[hash1e51, hash073],
+      );
+      expect(
+        built
+            .copyWith(acceptedWasmHashes: const <String>[hash1e51, hash080])
+            .acceptedWasmHashes,
+        const <String>[hash1e51, hash080],
+      );
+    });
+
+    test('builder setting a list then null builds the default', () {
+      final built =
+          OZSmartAccountConfig.builder(
+                rpcUrl: _validRpcUrl,
+                networkPassphrase: _validPassphrase,
+                accountWasmHash: hash1e51,
+                webauthnVerifierAddress: _validVerifier,
+              )
+              .acceptedWasmHashes(const <String>[hash1e51, hash073])
+              .acceptedWasmHashes(null)
+              .build();
+
+      expect(built.acceptedWasmHashes, const <String>[hash1e51]);
+      expect(built, equals(makeConfig(accountWasmHash: hash1e51)));
+    });
+
+    test(
+      'copyWith follows accountWasmHash when omitted, validates explicit list',
+      () {
+        final implicitConfig = makeConfig(accountWasmHash: hash1e51);
+        final copiedImplicit = implicitConfig.copyWith(
+          accountWasmHash: hash080,
+        );
+        expect(copiedImplicit.acceptedWasmHashes, const <String>[hash080]);
+        expect(
+          copiedImplicit.acceptedCodeSchemes,
+          const <String, OZAuthDigestScheme>{
+            hash080: OZAuthDigestScheme.preimageV1,
+          },
+        );
+
+        final explicitConfig = makeConfig(
+          accountWasmHash: hash1e51,
+          acceptedWasmHashes: const <String>[hash1e51, hash073],
+        );
+        expect(
+          () => explicitConfig.copyWith(accountWasmHash: hash080),
+          throwsA(
+            isA<SmartAccountInvalidConfig>().having(
+              (e) => e.message,
+              'message',
+              'Invalid configuration: acceptedWasmHashes must contain '
+                  'accountWasmHash ($hash080)',
+            ),
+          ),
+        );
+      },
+    );
+
+    test('equality and hashCode compare resolved acceptedWasmHashes', () {
+      final defaultConfig = makeConfig(accountWasmHash: hash1e51);
+      final explicitUpper = makeConfig(
+        accountWasmHash: hash1e51,
+        acceptedWasmHashes: <String>[hash1e51.toUpperCase()],
+      );
+      final wider = makeConfig(
+        accountWasmHash: hash1e51,
+        acceptedWasmHashes: const <String>[hash1e51, hash073],
+      );
+
+      expect(defaultConfig, equals(explicitUpper));
+      expect(defaultConfig.hashCode, equals(explicitUpper.hashCode));
+      expect(defaultConfig == wider, isFalse);
     });
   });
 }

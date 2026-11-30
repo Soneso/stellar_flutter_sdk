@@ -22,6 +22,7 @@ import '../core/allow_credential.dart';
 import '../core/smart_account_errors.dart';
 import '../core/smart_account_utils.dart';
 import '../core/web_authn_provider.dart';
+import 'oz_auth_digest_scheme.dart';
 import 'oz_base64url.dart';
 import 'oz_constants.dart';
 import 'oz_internal_pipeline_interfaces.dart';
@@ -413,6 +414,10 @@ class OZWalletOperations {
   /// Response failures throw [SmartAccountTransactionSimulationFailed] with
   /// diagnostic data. Its reported code is a heuristic selection; see
   /// [SimulateTransactionResponse.reportedContractError] for its limits.
+  ///
+  /// Throws [SmartAccountWalletCodeNotAccepted] if the deployed account runs
+  /// code that is not in `acceptedWasmHashes`; checked when funding waits for
+  /// the deployed instance.
   Future<OZCreateWalletResult> createWallet({
     String userName = 'Smart Account User',
     bool autoSubmit = false,
@@ -593,7 +598,13 @@ class OZWalletOperations {
         }
         // Wait for RPC visibility of the deployed instance before fundWallet
         // simulates against it (see waitForContractVisibleToRpc).
-        await waitForContractVisibleToRpc(contractId, cancelToken);
+        final instanceEntry = await waitForContractVisibleToRpc(
+          contractId,
+          cancelToken,
+        );
+        // The connected state was set before the deployment; a refused wallet
+        // must not stay connected.
+        await _requireAcceptedWalletCode(contractId, instanceEntry);
         await _kit.transactionOperations.fundWallet(
           nativeTokenContract: tokenContract,
           forceMethod: forceMethod,
@@ -636,6 +647,11 @@ class OZWalletOperations {
   /// The optional [cancelToken] can be cancelled to abort an in-flight
   /// network request; cancellation surfaces from any network step that
   /// observes the cancellation between awaits.
+  ///
+  /// Throws [SmartAccountWalletCodeNotAccepted] if the smart account runs code
+  /// that is not in `acceptedWasmHashes`, or no WASM code. A session restore
+  /// does not throw in that case: it clears the stored session and continues
+  /// as for a wallet that is not on-chain.
   Future<OZConnectWalletResult?> connectWallet({
     OZConnectWalletOptions options = const OZConnectWalletOptions(),
     dio.CancelToken? cancelToken,
@@ -679,11 +695,12 @@ class OZWalletOperations {
         } on SmartAccountWalletNotFound {
           // The stored contract is not on-chain. Clear the stale session and
           // fall through to the WebAuthn fallback below.
-          try {
-            await _kit.getStorage().clearSession();
-          } catch (_) {
-            // Non-critical — clearing is best-effort.
-          }
+          await _clearRestoredSession(session.contractId);
+        } on SmartAccountWalletCodeNotAccepted {
+          // A wallet whose code is not accepted is treated like a missing one.
+          // The session is cleared and the caller sees the error on the next
+          // explicit connect.
+          await _clearRestoredSession(session.contractId);
         }
       }
 
@@ -810,7 +827,9 @@ class OZWalletOperations {
   ///
   /// Throws [SmartAccountInvalidAddress] when [contractId] is not a valid
   /// C-address, and [SmartAccountWalletException.notFound] when no contract
-  /// exists at [contractId].
+  /// exists at [contractId]. Throws [SmartAccountWalletCodeNotAccepted] if the
+  /// smart account runs code that is not in `acceptedWasmHashes`, or no WASM
+  /// code.
   Future<OZConnectToContractResult> connectToContract(
     String contractId, {
     dio.CancelToken? cancelToken,
@@ -821,7 +840,10 @@ class OZWalletOperations {
     requireContractAddress(contractId, fieldName: 'contractId');
 
     // 2. Verify the contract exists on-chain (reuse the existing check).
-    await _verifyContractExists(contractId);
+    final instanceEntry = await _verifyContractExists(contractId);
+    // The address alone does not identify the code. An upgrade or a deployment
+    // by another party can put other code at it.
+    await _requireAcceptedWalletCode(contractId, instanceEntry);
 
     // 3. Clear any persisted session so a later silent connectWallet() restore
     //    cannot resurrect a stale passkey session that contradicts this
@@ -856,7 +878,8 @@ class OZWalletOperations {
   }) async {
     // End-of-cascade verify. Redundant for the derivation/indexer arms
     // but mandatory for storage hits and explicit-contractId paths.
-    await _verifyContractExists(finalContractId);
+    final instanceEntry = await _verifyContractExists(finalContractId);
+    await _requireAcceptedWalletCode(finalContractId, instanceEntry);
 
     try {
       await _credentialManager.deleteCredential(
@@ -1063,6 +1086,10 @@ class OZWalletOperations {
   /// Response failures throw [SmartAccountTransactionSimulationFailed] with
   /// diagnostic data. Its reported code is a heuristic selection; see
   /// [SimulateTransactionResponse.reportedContractError] for its limits.
+  ///
+  /// Throws [SmartAccountWalletCodeNotAccepted] if the deployed account runs
+  /// code that is not in `acceptedWasmHashes`; checked when funding waits for
+  /// the deployed instance.
   Future<OZDeployPendingResult> deployPendingCredential({
     required String credentialId,
     bool autoSubmit = true,
@@ -1181,7 +1208,13 @@ class OZWalletOperations {
     if (autoFund) {
       // Wait for RPC visibility of the deployed instance before fundWallet
       // simulates against it (see waitForContractVisibleToRpc).
-      await waitForContractVisibleToRpc(contractId, cancelToken);
+      final instanceEntry = await waitForContractVisibleToRpc(
+        contractId,
+        cancelToken,
+      );
+      // The connected state was set before the deployment; a refused wallet
+      // must not stay connected.
+      await _requireAcceptedWalletCode(contractId, instanceEntry);
       await _kit.transactionOperations.fundWallet(
         nativeTokenContract: nativeTokenContract!,
         forceMethod: forceMethod,
@@ -1420,12 +1453,12 @@ class OZWalletOperations {
   /// Verifies a smart account contract exists on-chain by checking its
   /// instance ledger entry.
   ///
-  /// Returns normally when the entry is present (live or archived — the
-  /// RPC's `getLedgerEntries` surfaces archived entries as real entries).
+  /// Returns the instance entry, live or archived: the RPC's
+  /// `getLedgerEntries` surfaces archived entries as real entries.
   /// Throws [SmartAccountWalletNotFound] when the contract address is malformed or
   /// when no entry exists. Other exceptions propagate so the caller can
   /// distinguish "not on-chain" from "inconclusive lookup".
-  Future<void> _verifyContractExists(String contractId) async {
+  Future<LedgerEntry> _verifyContractExists(String contractId) async {
     final LedgerEntry? instanceEntry;
     try {
       checkContractDataOwnerAsFormat(contractId);
@@ -1457,6 +1490,32 @@ class OZWalletOperations {
       throw SmartAccountWalletException.notFound(
         'Contract not found at address: $contractId',
       );
+    }
+    return instanceEntry;
+  }
+
+  /// Checks the code of the instance entry. On a refusal it disconnects the
+  /// kit from the contract and removes its stored session. A decode failure
+  /// propagates: it says nothing about the code.
+  Future<void> _requireAcceptedWalletCode(
+    String contractId,
+    LedgerEntry instanceEntry,
+  ) async {
+    final executable =
+        instanceEntry.ledgerEntryDataXdr.contractData?.val.instance?.executable;
+    try {
+      ozCheckAcceptedWalletCode(_kit.config, contractId, executable);
+    } on SmartAccountWalletCodeNotAccepted {
+      await _kit.dropRefusedWallet(contractId);
+      rethrow;
+    }
+  }
+
+  Future<void> _clearRestoredSession(String contractId) async {
+    try {
+      await _kit.removeSessionIfFor(contractId);
+    } catch (_) {
+      // Non-critical: clearing is best-effort.
     }
   }
 
@@ -1869,11 +1928,11 @@ class OZWalletOperations {
   /// timeout error then carries no cause.
   ///
   /// [cancelToken] is observed before each poll and during each inter-poll
-  /// sleep so the caller can abort in flight. Throws
-  /// [SmartAccountTransactionException.timeout] when the contract does
-  /// not become visible within [timeout].
+  /// sleep so the caller can abort in flight. Returns the instance entry that
+  /// ended the wait. Throws [SmartAccountTransactionException.timeout] when
+  /// the contract does not become visible within [timeout].
   @visibleForTesting
-  Future<void> waitForContractVisibleToRpc(
+  Future<LedgerEntry> waitForContractVisibleToRpc(
     String contractId,
     dio.CancelToken? cancelToken, {
     Duration pollInterval = const Duration(
@@ -1895,7 +1954,7 @@ class OZWalletOperations {
           XdrContractDataDurability.PERSISTENT,
         );
         if (entry != null) {
-          return;
+          return entry;
         }
       } on Exception catch (e) {
         // Transient RPC exceptions are treated as "not yet visible" and

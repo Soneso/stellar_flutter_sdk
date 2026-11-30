@@ -15,6 +15,12 @@ import 'oz_pipeline_fixtures.dart';
 /// tests.
 const String _contractA =
     'CDCYWK73YTYFJZZSJ5V7EDFNHYBG4QN3VUNG2IGD27KJDDPNCZKBCBXK';
+const String _contractB =
+    'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM';
+const String _defaultWasmHash =
+    '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a';
+const String _v073WasmHash =
+    '203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f';
 
 /// Valid recipient G-address for the transfer guard sub-case. Distinct from
 /// [_contractA] so the self-transfer check does not fire before the guard.
@@ -22,7 +28,16 @@ const String _recipientG =
     'GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ';
 
 /// Builds a non-null instance ledger entry signalling "contract exists".
-LedgerEntry _existingInstanceEntry() => LedgerEntry('', '', 0, null, null);
+LedgerEntry _existingInstanceEntry([String contractId = _contractA]) =>
+    walletInstanceLedgerEntries(contractId).entries!.single;
+
+LedgerEntry _instanceEntryWith(
+  String contractId,
+  XdrContractExecutable executable,
+) => walletInstanceLedgerEntries(
+  contractId,
+  executable: executable,
+).entries!.single;
 
 /// Matcher for the single-passkey guard: a validation exception whose message
 /// names the headless connection and directs the caller to the multi-signer
@@ -264,6 +279,416 @@ void main() {
         () => kit.requireConnected(),
         throwsA(isA<SmartAccountWalletNotConnected>()),
       );
+    });
+
+    test(
+      'testConnectToContract_unacceptedWasmHash_throwsWalletException',
+      () async {
+        final soroban = MockSorobanServer();
+        soroban.getContractDataResponses.add(
+          _instanceEntryWith(
+            _contractA,
+            XdrContractExecutable.forWasm(Util.hexToBytes('f' * 64)),
+          ),
+        );
+        final kit = FakePipelineKit(sorobanServer: soroban);
+        final ops = OZWalletOperations(kit);
+
+        await expectLater(
+          () => ops.connectToContract(_contractA),
+          throwsA(
+            isA<SmartAccountWalletCodeNotAccepted>()
+                .having(
+                  (e) => e.code,
+                  'code',
+                  SmartAccountErrorCode.walletCodeNotAccepted,
+                )
+                .having((e) => e.contractId, 'contractId', _contractA)
+                .having((e) => e.actualWasmHash, 'actualWasmHash', 'f' * 64)
+                .having(
+                  (e) => e.acceptedWasmHashes,
+                  'acceptedWasmHashes',
+                  const <String>[_defaultWasmHash],
+                ),
+          ),
+        );
+
+        expect(kit.isConnected, isFalse);
+        expect(kit.contractId, isNull);
+        expect(soroban.getContractDataCalls, hasLength(1));
+      },
+    );
+
+    test(
+      'testConnectToContract_listedV073Build_connectsInSingleRpcRequest',
+      () async {
+        final soroban = MockSorobanServer();
+        soroban.getContractDataResponses.add(
+          _instanceEntryWith(
+            _contractA,
+            XdrContractExecutable.forWasm(Util.hexToBytes(_v073WasmHash)),
+          ),
+        );
+        final kit = FakePipelineKit(
+          config: OZSmartAccountConfig(
+            rpcUrl: 'https://soroban-testnet.stellar.org',
+            networkPassphrase: Network.TESTNET.networkPassphrase,
+            accountWasmHash: _defaultWasmHash,
+            webauthnVerifierAddress: _contractB,
+            acceptedWasmHashes: const <String>[_defaultWasmHash, _v073WasmHash],
+          ),
+          sorobanServer: soroban,
+        );
+        final ops = OZWalletOperations(kit);
+
+        final result = await ops.connectToContract(_contractA);
+
+        expect(result.contractId, equals(_contractA));
+        expect(kit.isConnected, isTrue);
+        expect(kit.contractId, equals(_contractA));
+        expect(soroban.getContractDataCalls, hasLength(1));
+      },
+    );
+
+    test(
+      'testConnectToContract_nonWasmExecutable_throwsCodeNotAcceptedWithNullHash',
+      () async {
+        for (final executable in <XdrContractExecutable>[
+          XdrContractExecutable.forAsset(),
+          XdrContractExecutable.forExternalRef(
+            XdrSCAddress.forContractId(_contractB),
+            'account-v1',
+          ),
+        ]) {
+          final soroban = MockSorobanServer();
+          soroban.getContractDataResponses.add(
+            _instanceEntryWith(_contractA, executable),
+          );
+          final kit = FakePipelineKit(sorobanServer: soroban);
+          final ops = OZWalletOperations(kit);
+
+          await expectLater(
+            () => ops.connectToContract(_contractA),
+            throwsA(
+              isA<SmartAccountWalletCodeNotAccepted>()
+                  .having((e) => e.contractId, 'contractId', _contractA)
+                  .having((e) => e.actualWasmHash, 'actualWasmHash', isNull)
+                  .having(
+                    (e) => e.acceptedWasmHashes,
+                    'acceptedWasmHashes',
+                    const <String>[_defaultWasmHash],
+                  ),
+            ),
+          );
+          expect(kit.isConnected, isFalse);
+        }
+      },
+    );
+
+    test(
+      'testConnectToContract_refusedOtherWallet_keepsExistingConnectionAndSession',
+      () async {
+        final soroban = MockSorobanServer();
+        soroban.getContractDataResponses.add(
+          _instanceEntryWith(
+            _contractB,
+            XdrContractExecutable.forWasm(Util.hexToBytes('f' * 64)),
+          ),
+        );
+        final storage = OZInMemoryStorageAdapter();
+        final now = DateTime.now().millisecondsSinceEpoch;
+        await storage.saveSession(
+          OZStoredSession(
+            credentialId: 'cred-a',
+            contractId: _contractA,
+            connectedAt: now,
+            expiresAt: now + 60_000,
+          ),
+        );
+        final kit = FakePipelineKit(sorobanServer: soroban, storage: storage)
+          ..setConnected(credentialId: 'cred-a', contractId: _contractA);
+        final disconnectedEvents = <OZSmartAccountEventWalletDisconnected>[];
+        kit.events.on<OZSmartAccountEventWalletDisconnected>(
+          disconnectedEvents.add,
+        );
+        final ops = OZWalletOperations(kit);
+
+        await expectLater(
+          () => ops.connectToContract(_contractB),
+          throwsA(isA<SmartAccountWalletCodeNotAccepted>()),
+        );
+
+        expect(kit.isConnected, isTrue);
+        expect(kit.contractId, equals(_contractA));
+        expect(kit.credentialId, equals('cred-a'));
+        expect(kit.droppedRefusedWallets, equals(<String>[_contractB]));
+        expect(disconnectedEvents, isEmpty);
+        expect((await storage.getSession())?.contractId, equals(_contractA));
+      },
+    );
+
+    test(
+      'testConnectToContract_refusedSameWallet_disconnectsAndEmitsOnce',
+      () async {
+        final soroban = MockSorobanServer();
+        soroban.getContractDataResponses.add(
+          _instanceEntryWith(
+            _contractA,
+            XdrContractExecutable.forWasm(Util.hexToBytes('f' * 64)),
+          ),
+        );
+        final kit = FakePipelineKit(sorobanServer: soroban)
+          ..setConnected(credentialId: 'cred-a', contractId: _contractA);
+        final disconnectedEvents = <OZSmartAccountEventWalletDisconnected>[];
+        kit.events.on<OZSmartAccountEventWalletDisconnected>(
+          disconnectedEvents.add,
+        );
+        final ops = OZWalletOperations(kit);
+
+        await expectLater(
+          () => ops.connectToContract(_contractA),
+          throwsA(isA<SmartAccountWalletCodeNotAccepted>()),
+        );
+
+        expect(kit.isConnected, isFalse);
+        expect(kit.contractId, isNull);
+        expect(kit.credentialId, isNull);
+        expect(kit.droppedRefusedWallets, equals(<String>[_contractA]));
+        expect(disconnectedEvents, hasLength(1));
+        expect(disconnectedEvents.single.contractId, equals(_contractA));
+      },
+    );
+
+    test(
+      'testConnectToContract_refusalWithFailingClearSession_stillThrowsCodeNotAccepted',
+      () async {
+        final soroban = MockSorobanServer();
+        soroban.getContractDataResponses.add(
+          _instanceEntryWith(
+            _contractA,
+            XdrContractExecutable.forWasm(Util.hexToBytes('f' * 64)),
+          ),
+        );
+        final storage = _ClearSessionFaultStorage();
+        final now = DateTime.now().millisecondsSinceEpoch;
+        await storage.saveSession(
+          OZStoredSession(
+            credentialId: 'cred-a',
+            contractId: _contractA,
+            connectedAt: now,
+            expiresAt: now + 60_000,
+          ),
+        );
+        final kit = FakePipelineKit(sorobanServer: soroban, storage: storage);
+        final ops = OZWalletOperations(kit);
+
+        await expectLater(
+          () => ops.connectToContract(_contractA),
+          throwsA(isA<SmartAccountWalletCodeNotAccepted>()),
+        );
+      },
+    );
+
+    group('real kit refused session removal', () {
+      OZSmartAccountKit buildRealKit(
+        MockSorobanServer soroban,
+        OZStorageAdapter storage,
+      ) {
+        final config = OZSmartAccountConfig(
+          rpcUrl: 'http://127.0.0.1:1',
+          networkPassphrase: Network.TESTNET.networkPassphrase,
+          accountWasmHash: _defaultWasmHash,
+          webauthnVerifierAddress: _contractB,
+          storage: storage,
+        );
+        return OZSmartAccountKit.forTesting(
+          config: config,
+          storage: storage,
+          relayerClient: null,
+          indexerClient: null,
+          externalSigners: OZExternalSignerManager(
+            networkPassphrase: config.networkPassphrase,
+          ),
+          sorobanServer: soroban,
+        );
+      }
+
+      OZStoredSession sessionFor(String contractId) {
+        final now = DateTime.now().millisecondsSinceEpoch;
+        return OZStoredSession(
+          credentialId: 'cred-1',
+          contractId: contractId,
+          connectedAt: now,
+          expiresAt: now + 60_000,
+        );
+      }
+
+      LedgerEntry unacceptedEntryFor(String contractId) => _instanceEntryWith(
+        contractId,
+        XdrContractExecutable.forWasm(Util.hexToBytes('f' * 64)),
+      );
+
+      test('refused connect on A keeps stored session of B', () async {
+        final soroban = MockSorobanServer()
+          ..getContractDataResponses.add(unacceptedEntryFor(_contractA));
+        final storage = OZInMemoryStorageAdapter();
+        await storage.saveSession(sessionFor(_contractB));
+        final kit = buildRealKit(soroban, storage);
+        await kit.setConnectedState(
+          credentialId: 'cred-1',
+          contractId: _contractA,
+        );
+        await expectLater(
+          () => kit.walletOperations.connectToContract(_contractA),
+          throwsA(isA<SmartAccountWalletCodeNotAccepted>()),
+        );
+        expect(kit.isConnected, isFalse);
+        expect((await storage.getSession())?.contractId, equals(_contractB));
+        await kit.close();
+      });
+
+      test(
+        'refused explicit connect on A removes stored session of A',
+        () async {
+          final soroban = MockSorobanServer()
+            ..getContractDataResponses.add(unacceptedEntryFor(_contractA));
+          final storage = OZInMemoryStorageAdapter();
+          await storage.saveSession(sessionFor(_contractA));
+          final kit = buildRealKit(soroban, storage);
+          await expectLater(
+            () => kit.walletOperations.connectToContract(_contractA),
+            throwsA(isA<SmartAccountWalletCodeNotAccepted>()),
+          );
+          expect(await storage.getSession(), isNull);
+          await kit.close();
+        },
+      );
+
+      test(
+        'refused session restore of A removes stored session of A',
+        () async {
+          final soroban = MockSorobanServer()
+            ..getContractDataResponses.add(unacceptedEntryFor(_contractA));
+          final storage = OZInMemoryStorageAdapter();
+          await storage.saveSession(sessionFor(_contractA));
+          final kit = buildRealKit(soroban, storage);
+          final restored = await kit.walletOperations.connectWallet(
+            options: const OZConnectWalletOptions(prompt: false),
+          );
+          expect(restored, isNull);
+          expect(kit.isConnected, isFalse);
+          expect(await storage.getSession(), isNull);
+          await kit.close();
+        },
+      );
+
+      test(
+        'undecodable instance entry on A propagates error and keeps connection and session',
+        () async {
+          const undecodableEntry = 'AAAAYw==';
+          final decodeError = ledgerEntryDataDecodeError(undecodableEntry);
+          final soroban = MockSorobanServer()
+            ..getContractDataResponses.add(
+              rawWalletInstanceLedgerEntries(
+                _contractA,
+                undecodableEntry,
+              ).entries!.single,
+            );
+          final storage = OZInMemoryStorageAdapter();
+          await storage.saveSession(sessionFor(_contractA));
+          final kit = buildRealKit(soroban, storage);
+          await kit.setConnectedState(
+            credentialId: 'cred-1',
+            contractId: _contractA,
+          );
+          await expectLater(
+            () => kit.walletOperations.connectToContract(_contractA),
+            throwsA(
+              allOf(
+                isNot(isA<SmartAccountWalletException>()),
+                isA<Object>()
+                    .having(
+                      (e) => e.runtimeType,
+                      'type',
+                      decodeError.runtimeType,
+                    )
+                    .having((e) => '$e', 'text', '$decodeError'),
+              ),
+            ),
+          );
+          expect(kit.isConnected, isTrue);
+          expect(kit.contractId, equals(_contractA));
+          expect((await storage.getSession())?.contractId, equals(_contractA));
+          await kit.close();
+        },
+      );
+
+      test('connected to A, refused connect on A disconnects, removes session, '
+          'and emits once', () async {
+        final soroban = MockSorobanServer()
+          ..getContractDataResponses.add(unacceptedEntryFor(_contractA));
+        final storage = OZInMemoryStorageAdapter();
+        await storage.saveSession(sessionFor(_contractA));
+        final kit = buildRealKit(soroban, storage);
+        await kit.setConnectedState(
+          credentialId: 'cred-1',
+          contractId: _contractA,
+        );
+        final disconnectedEvents = <OZSmartAccountEventWalletDisconnected>[];
+        kit.events.on<OZSmartAccountEventWalletDisconnected>(
+          disconnectedEvents.add,
+        );
+        await expectLater(
+          () => kit.walletOperations.connectToContract(_contractA),
+          throwsA(isA<SmartAccountWalletCodeNotAccepted>()),
+        );
+        expect(kit.isConnected, isFalse);
+        expect(kit.contractId, isNull);
+        expect(await storage.getSession(), isNull);
+        expect(disconnectedEvents, hasLength(1));
+        expect(disconnectedEvents.single.contractId, equals(_contractA));
+        await kit.close();
+      });
+
+      test('connected to B with B session, refused connect on A keeps B and '
+          'emits no disconnect', () async {
+        final soroban = MockSorobanServer()
+          ..getContractDataResponses.add(unacceptedEntryFor(_contractA));
+        final storage = OZInMemoryStorageAdapter();
+        await storage.saveSession(sessionFor(_contractB));
+        final kit = buildRealKit(soroban, storage);
+        await kit.setConnectedState(
+          credentialId: 'cred-1',
+          contractId: _contractB,
+        );
+        final disconnectedEvents = <OZSmartAccountEventWalletDisconnected>[];
+        kit.events.on<OZSmartAccountEventWalletDisconnected>(
+          disconnectedEvents.add,
+        );
+        await expectLater(
+          () => kit.walletOperations.connectToContract(_contractA),
+          throwsA(isA<SmartAccountWalletCodeNotAccepted>()),
+        );
+        expect(kit.isConnected, isTrue);
+        expect(kit.contractId, equals(_contractB));
+        expect((await storage.getSession())?.contractId, equals(_contractB));
+        expect(disconnectedEvents, isEmpty);
+        await kit.close();
+      });
+
+      test('refused connect on A with failing clearSession throws '
+          'SmartAccountWalletCodeNotAccepted', () async {
+        final soroban = MockSorobanServer()
+          ..getContractDataResponses.add(unacceptedEntryFor(_contractA));
+        final storage = _ClearSessionFaultStorage();
+        await storage.saveSession(sessionFor(_contractA));
+        final kit = buildRealKit(soroban, storage);
+        await expectLater(
+          () => kit.walletOperations.connectToContract(_contractA),
+          throwsA(isA<SmartAccountWalletCodeNotAccepted>()),
+        );
+        await kit.close();
+      });
     });
 
     test(

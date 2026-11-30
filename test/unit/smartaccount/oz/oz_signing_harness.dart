@@ -42,9 +42,13 @@ const String _txHash =
 XdrContractExecutable v080Executable() =>
     XdrContractExecutable.forWasm(Util.hexToBytes(v080AccountWasmHash));
 
-/// An executable no table maps, which signs the legacy digest.
-XdrContractExecutable legacyExecutable() =>
-    XdrContractExecutable.forWasm(Uint8List(32));
+/// The executable of the stellar-contracts 1e513890 build, which signs the
+/// legacy digest.
+XdrContractExecutable legacyExecutable() => XdrContractExecutable.forWasm(
+  Util.hexToBytes(
+    '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
+  ),
+);
 
 /// The instance read answer for [harnessWallet] running [executable].
 GetLedgerEntriesResponse harnessInstanceRead(
@@ -323,6 +327,14 @@ class _ForwardingContextRuleManager implements OZContextRuleManagerInterface {
       target.parseContextRule(scVal);
 }
 
+const String _defaultHarnessAccountWasmHash =
+    '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a';
+
+const List<String> _defaultHarnessAcceptedWasmHashes = <String>[
+  _defaultHarnessAccountWasmHash,
+  v080AccountWasmHash,
+];
+
 /// Runs `submit` over a simulation that returns [entries], with the
 /// connected passkey answering once. Without [onChainRules] the rule IDs
 /// are [ruleIds]; with them the kit lists those rules from the chain and
@@ -334,6 +346,9 @@ Future<SingleSignerRun> runSingleSignerSubmit(
   Object signingRead, {
   List<int> ruleIds = const <int>[0],
   List<XdrSCVal>? onChainRules,
+  Map<String, OZAuthDigestScheme> authDigestSchemes =
+      const <String, OZAuthDigestScheme>{},
+  List<String>? acceptedWasmHashes = _defaultHarnessAcceptedWasmHashes,
   Future<OZTransactionResult> Function(
     FakePipelineKit kit,
     OZResolveContextRuleIds? resolveContextRuleIds,
@@ -384,9 +399,11 @@ Future<SingleSignerRun> runSingleSignerSubmit(
     config: OZSmartAccountConfig(
       rpcUrl: 'https://soroban-testnet.stellar.org',
       networkPassphrase: Network.TESTNET.networkPassphrase,
-      accountWasmHash: '0' * 64,
+      accountWasmHash: _defaultHarnessAccountWasmHash,
       webauthnVerifierAddress: harnessWebAuthnVerifier,
       webauthnProvider: provider,
+      authDigestSchemes: authDigestSchemes,
+      acceptedWasmHashes: acceptedWasmHashes,
     ),
     sorobanServer: server,
     deployer: deployer,
@@ -444,6 +461,9 @@ Future<MultiSignerRun> runMultiSignerSubmit(
   bool withWalletSigner = false,
   List<int> ruleIds = const <int>[0],
   List<XdrSCVal>? onChainRules,
+  Map<String, OZAuthDigestScheme> authDigestSchemes =
+      const <String, OZAuthDigestScheme>{},
+  List<String>? acceptedWasmHashes = _defaultHarnessAcceptedWasmHashes,
 }) async {
   final deployer = KeyPair.random();
   final ed25519 = RecordingEd25519Adapter();
@@ -459,8 +479,10 @@ Future<MultiSignerRun> runMultiSignerSubmit(
     config: OZSmartAccountConfig(
       rpcUrl: 'https://soroban-testnet.stellar.org',
       networkPassphrase: Network.TESTNET.networkPassphrase,
-      accountWasmHash: '0' * 64,
+      accountWasmHash: _defaultHarnessAccountWasmHash,
       webauthnVerifierAddress: harnessWebAuthnVerifier,
+      authDigestSchemes: authDigestSchemes,
+      acceptedWasmHashes: acceptedWasmHashes,
     ),
     sorobanServer: server,
     deployer: deployer,

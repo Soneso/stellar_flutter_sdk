@@ -73,6 +73,9 @@ void main() {
         webauthnProvider: provider,
         deployerKeypair: deployer,
         sorobanServer: sorobanServer,
+        authDigestSchemes: const <String, OZAuthDigestScheme>{
+          accountWasmHash: OZAuthDigestScheme.legacyConcat,
+        },
       ),
     );
   }

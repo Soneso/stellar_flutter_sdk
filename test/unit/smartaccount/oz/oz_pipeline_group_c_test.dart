@@ -249,7 +249,8 @@ _harness({
   final config = OZSmartAccountConfig(
     rpcUrl: 'https://soroban-testnet.stellar.org',
     networkPassphrase: Network.TESTNET.networkPassphrase,
-    accountWasmHash: '0' * 64,
+    accountWasmHash:
+        '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
     webauthnVerifierAddress: _contractA,
     webauthnProvider: provider,
     useUpgradedAuth: useUpgradedAuth,
@@ -320,7 +321,8 @@ FakePipelineKit _fundWalletKit({
     config: OZSmartAccountConfig(
       rpcUrl: 'https://soroban-testnet.stellar.org',
       networkPassphrase: Network.TESTNET.networkPassphrase,
-      accountWasmHash: '0' * 64,
+      accountWasmHash:
+          '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
       webauthnVerifierAddress: _contractA,
       useUpgradedAuth: useUpgradedAuth,
     ),
@@ -924,7 +926,9 @@ void main() {
       final soroban = MockSorobanServer();
       // _verifyContractExists makes a single getContractData call which
       // must succeed.
-      soroban.getContractDataResponses.add(LedgerEntry('', '', 0, null, null));
+      soroban.getContractDataResponses.add(
+        walletInstanceLedgerEntries(_contractA).entries!.single,
+      );
       final credentials = StubCredentialManager();
       credentials.inject(
         OZStoredCredential(
@@ -936,7 +940,8 @@ void main() {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
       );
       final kit = FakePipelineKit(
@@ -970,7 +975,8 @@ void main() {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
       );
       final kit = FakePipelineKit(
@@ -1000,13 +1006,18 @@ void main() {
       // mock confirms exists on-chain.
       final soroban = MockSorobanServer();
       // First call (derivation verify) returns a live entry.
-      soroban.getContractDataResponses.add(LedgerEntry('', '', 0, null, null));
+      soroban.getContractDataResponses.add(
+        walletInstanceLedgerEntries(_contractA).entries!.single,
+      );
       // End-of-cascade verify (also via _finalizeConnect) returns live.
-      soroban.getContractDataResponses.add(LedgerEntry('', '', 0, null, null));
+      soroban.getContractDataResponses.add(
+        walletInstanceLedgerEntries(_contractA).entries!.single,
+      );
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
       );
       final kit = FakePipelineKit(config: config, sorobanServer: soroban);
@@ -1024,8 +1035,12 @@ void main() {
       // third (end-of-cascade) returns live.
       final soroban = MockSorobanServer();
       soroban.getContractDataResponses.add(null); // derivation miss
-      soroban.getContractDataResponses.add(LedgerEntry('', '', 0, null, null));
-      soroban.getContractDataResponses.add(LedgerEntry('', '', 0, null, null));
+      soroban.getContractDataResponses.add(
+        walletInstanceLedgerEntries(_contractA).entries!.single,
+      );
+      soroban.getContractDataResponses.add(
+        walletInstanceLedgerEntries(_contractA).entries!.single,
+      );
 
       final indexer = buildIndexerHarness(
         responseBody: jsonEncode(<String, dynamic>{
@@ -1049,7 +1064,8 @@ void main() {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
       );
       final kit = FakePipelineKit(
@@ -1071,8 +1087,12 @@ void main() {
     test('connectWallet_indexerSingleCandidate_setsContractId', () async {
       final soroban = MockSorobanServer();
       soroban.getContractDataResponses.add(null);
-      soroban.getContractDataResponses.add(LedgerEntry('', '', 0, null, null));
-      soroban.getContractDataResponses.add(LedgerEntry('', '', 0, null, null));
+      soroban.getContractDataResponses.add(
+        walletInstanceLedgerEntries(_contractA).entries!.single,
+      );
+      soroban.getContractDataResponses.add(
+        walletInstanceLedgerEntries(_contractA).entries!.single,
+      );
       final indexer = buildIndexerHarness(
         responseBody: jsonEncode(<String, dynamic>{
           'credentialId': _credentialIdB64,
@@ -1095,7 +1115,8 @@ void main() {
         config: OZSmartAccountConfig(
           rpcUrl: 'https://soroban-testnet.stellar.org',
           networkPassphrase: Network.TESTNET.networkPassphrase,
-          accountWasmHash: '0' * 64,
+          accountWasmHash:
+              '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
           webauthnVerifierAddress: _contractA,
         ),
         sorobanServer: soroban,
@@ -1108,57 +1129,53 @@ void main() {
       expect(result, isA<OZConnectWalletConnected>());
     });
 
-    test(
-      'connectWallet_indexerMuxedCandidate_propagatesFormatException',
-      () async {
-        // The derivation lookup finds no entry; the candidate is rejected
-        // before its lookup with the FormatException of a malformed id.
-        final soroban = SorobanServer(
-          'https://rpc.test',
-          httpClient: dio.Dio()
-            ..httpClientAdapter = MockDioAdapter.json(
-              '{"jsonrpc":"2.0","id":1,"result":{"entries":[],"latestLedger":1}}',
-            ),
-        );
-        final indexer = buildIndexerHarness(
-          responseBody: jsonEncode(<String, dynamic>{
-            'credentialId': _credentialIdB64,
-            'contracts': <Map<String, dynamic>>[
-              <String, dynamic>{
-                'contract_id': sep23MuxedContract,
-                'context_rule_count': 1,
-                'external_signer_count': 1,
-                'delegated_signer_count': 0,
-                'native_signer_count': 0,
-                'first_seen_ledger': 1,
-                'last_seen_ledger': 100,
-                'context_rule_ids': <int>[1],
-              },
-            ],
-            'count': 1,
-          }),
-        );
-        final kit = FakePipelineKit(
-          config: OZSmartAccountConfig(
-            rpcUrl: 'https://soroban-testnet.stellar.org',
-            networkPassphrase: Network.TESTNET.networkPassphrase,
-            accountWasmHash: '0' * 64,
-            webauthnVerifierAddress: _contractA,
+    test('connectWallet_indexerMuxedCandidate_propagatesFormatException', () async {
+      // The derivation lookup finds no entry; the candidate is rejected
+      // before its lookup with the FormatException of a malformed id.
+      final soroban = SorobanServer(
+        'https://rpc.test',
+        httpClient: dio.Dio()
+          ..httpClientAdapter = MockDioAdapter.json(
+            '{"jsonrpc":"2.0","id":1,"result":{"entries":[],"latestLedger":1}}',
           ),
-          sorobanServer: soroban,
-          indexerClient: indexer.client,
-        );
-        final ops = OZWalletOperations(kit);
-        await expectLater(
-          ops.connectWallet(
-            options: const OZConnectWalletOptions(
-              credentialId: _credentialIdB64,
-            ),
-          ),
-          throwsA(isA<FormatException>()),
-        );
-      },
-    );
+      );
+      final indexer = buildIndexerHarness(
+        responseBody: jsonEncode(<String, dynamic>{
+          'credentialId': _credentialIdB64,
+          'contracts': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'contract_id': sep23MuxedContract,
+              'context_rule_count': 1,
+              'external_signer_count': 1,
+              'delegated_signer_count': 0,
+              'native_signer_count': 0,
+              'first_seen_ledger': 1,
+              'last_seen_ledger': 100,
+              'context_rule_ids': <int>[1],
+            },
+          ],
+          'count': 1,
+        }),
+      );
+      final kit = FakePipelineKit(
+        config: OZSmartAccountConfig(
+          rpcUrl: 'https://soroban-testnet.stellar.org',
+          networkPassphrase: Network.TESTNET.networkPassphrase,
+          accountWasmHash:
+              '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
+          webauthnVerifierAddress: _contractA,
+        ),
+        sorobanServer: soroban,
+        indexerClient: indexer.client,
+      );
+      final ops = OZWalletOperations(kit);
+      await expectLater(
+        ops.connectWallet(
+          options: const OZConnectWalletOptions(credentialId: _credentialIdB64),
+        ),
+        throwsA(isA<FormatException>()),
+      );
+    });
 
     test('connectWallet_indexerMultipleCandidates_returnsAmbiguous', () async {
       final soroban = MockSorobanServer();
@@ -1200,7 +1217,8 @@ void main() {
         config: OZSmartAccountConfig(
           rpcUrl: 'https://soroban-testnet.stellar.org',
           networkPassphrase: Network.TESTNET.networkPassphrase,
-          accountWasmHash: '0' * 64,
+          accountWasmHash:
+              '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
           webauthnVerifierAddress: _contractA,
         ),
         sorobanServer: soroban,
@@ -1815,7 +1833,8 @@ void main() {
           config: OZSmartAccountConfig(
             rpcUrl: 'https://soroban-testnet.stellar.org',
             networkPassphrase: Network.TESTNET.networkPassphrase,
-            accountWasmHash: '0' * 64,
+            accountWasmHash:
+                '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
             webauthnVerifierAddress: _contractA,
           ),
           sorobanServer: soroban,
@@ -1849,7 +1868,8 @@ void main() {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
         webauthnProvider: RecordingWebAuthnProvider(),
       );
@@ -1894,7 +1914,8 @@ void main() {
         config: OZSmartAccountConfig(
           rpcUrl: 'https://soroban-testnet.stellar.org',
           networkPassphrase: Network.TESTNET.networkPassphrase,
-          accountWasmHash: '0' * 64,
+          accountWasmHash:
+              '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
           webauthnVerifierAddress: _contractA,
         ),
         sorobanServer: soroban,
@@ -1973,7 +1994,8 @@ void main() {
           config: OZSmartAccountConfig(
             rpcUrl: 'https://soroban-testnet.stellar.org',
             networkPassphrase: Network.TESTNET.networkPassphrase,
-            accountWasmHash: '0' * 64,
+            accountWasmHash:
+                '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
             webauthnVerifierAddress: _contractA,
           ),
           sorobanServer: soroban,
@@ -2023,7 +2045,8 @@ void main() {
           config: OZSmartAccountConfig(
             rpcUrl: 'https://soroban-testnet.stellar.org',
             networkPassphrase: Network.TESTNET.networkPassphrase,
-            accountWasmHash: '0' * 64,
+            accountWasmHash:
+                '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
             webauthnVerifierAddress: _contractA,
           ),
           sorobanServer: soroban,
@@ -2307,7 +2330,8 @@ void main() {
         final config = OZSmartAccountConfig(
           rpcUrl: 'https://soroban-testnet.stellar.org',
           networkPassphrase: Network.TESTNET.networkPassphrase,
-          accountWasmHash: '0' * 64,
+          accountWasmHash:
+              '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
           webauthnVerifierAddress: _contractA,
           webauthnProvider: provider,
         );
@@ -2338,7 +2362,9 @@ void main() {
         ),
       );
       final soroban = MockSorobanServer();
-      soroban.getContractDataResponses.add(LedgerEntry('', '', 0, null, null));
+      soroban.getContractDataResponses.add(
+        walletInstanceLedgerEntries(_contractA).entries!.single,
+      );
       final kit = FakePipelineKit(
         sorobanServer: soroban,
         credentialManager: credentials,
@@ -2362,7 +2388,8 @@ void main() {
         final config = OZSmartAccountConfig(
           rpcUrl: 'https://soroban-testnet.stellar.org',
           networkPassphrase: Network.TESTNET.networkPassphrase,
-          accountWasmHash: '0' * 64,
+          accountWasmHash:
+              '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
           webauthnVerifierAddress: _contractA,
           webauthnProvider: provider,
         );
@@ -2398,7 +2425,8 @@ void main() {
           config: OZSmartAccountConfig(
             rpcUrl: 'https://soroban-testnet.stellar.org',
             networkPassphrase: Network.TESTNET.networkPassphrase,
-            accountWasmHash: '0' * 64,
+            accountWasmHash:
+                '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
             webauthnVerifierAddress: _contractA,
           ),
           sorobanServer: soroban,

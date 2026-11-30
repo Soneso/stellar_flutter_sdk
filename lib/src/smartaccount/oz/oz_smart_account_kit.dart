@@ -288,6 +288,44 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
     });
   }
 
+  /// Removes the stored session when it names this contract, and disconnects
+  /// the kit when it is connected to this contract. Any other connection and
+  /// any other session stay untouched. A failure to remove the stored session
+  /// is dropped, so the error that led here reaches the caller.
+  @internal
+  @override
+  Future<void> dropRefusedWallet(String contractId) async {
+    final bool cleared = await _withLock<bool>(() {
+      if (_contractId != contractId) {
+        return false;
+      }
+      _credentialId = null;
+      _contractId = null;
+      return true;
+    });
+    try {
+      await removeSessionIfFor(contractId);
+    } catch (_) {}
+    if (cleared) {
+      events.emit(
+        OZSmartAccountEventWalletDisconnected(contractId: contractId),
+      );
+    }
+  }
+
+  /// Removes the stored session when it names this contract.
+  @internal
+  @override
+  Future<void> removeSessionIfFor(String contractId) async {
+    // The comparison keeps the session of another wallet. A connect that saves
+    // its session between the read and the clear still loses it;
+    // smart-account-kit clears without a comparison.
+    final session = await _storage.getSession();
+    if (session?.contractId == contractId) {
+      await _storage.clearSession();
+    }
+  }
+
   /// Returns the connected contract address and, for a passkey connection,
   /// the credential ID, or throws [SmartAccountWalletNotConnected] when no
   /// wallet is connected. For a headless connection the returned
