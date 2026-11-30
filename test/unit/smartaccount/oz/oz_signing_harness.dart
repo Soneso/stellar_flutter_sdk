@@ -6,7 +6,9 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' as crypto;
+import 'package:flutter_test/flutter_test.dart' show Matcher, isA;
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_internal_pipeline_interfaces.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_validation.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 import 'oz_pipeline_fixtures.dart';
@@ -70,8 +72,9 @@ GetLedgerEntriesResponse harnessInstanceReadError() =>
       },
     });
 
-/// An auth entry of [address] with ADDRESS credentials whose root invocation
-/// is [functionName] on [target] with [args].
+/// An auth entry of [address] with [nonce] and ADDRESS credentials, or
+/// ADDRESS_V2 credentials when [addressV2] is set, whose root invocation is
+/// [functionName] on [target] with [args] and [subInvocations].
 XdrSorobanAuthorizationEntry harnessEntry({
   String address = harnessWallet,
   String target = harnessWallet,
@@ -79,19 +82,19 @@ XdrSorobanAuthorizationEntry harnessEntry({
   List<XdrSCVal> args = const <XdrSCVal>[],
   List<XdrSorobanAuthorizedInvocation> subInvocations =
       const <XdrSorobanAuthorizedInvocation>[],
+  int nonce = 7,
+  bool addressV2 = false,
 }) {
-  final scAddress = address.startsWith('C')
-      ? XdrSCAddress.forContractId(address)
-      : XdrSCAddress.forAccountId(address);
+  final credentials = XdrSorobanAddressCredentials(
+    XdrSCVal.forAddressStrKey(address).address!,
+    XdrInt64(BigInt.from(nonce)),
+    XdrUint32(0),
+    XdrSCVal.forVoid(),
+  );
   return XdrSorobanAuthorizationEntry(
-    XdrSorobanCredentials.forAddressCredentials(
-      XdrSorobanAddressCredentials(
-        scAddress,
-        XdrInt64(BigInt.from(7)),
-        XdrUint32(0),
-        XdrSCVal.forVoid(),
-      ),
-    ),
+    addressV2
+        ? XdrSorobanCredentials.forAddressV2Credentials(credentials)
+        : XdrSorobanCredentials.forAddressCredentials(credentials),
     XdrSorobanAuthorizedInvocation(
       XdrSorobanAuthorizedFunction.forInvokeContractArgs(
         XdrInvokeContractArgs(
@@ -112,6 +115,193 @@ Future<Uint8List> harnessPayload(XdrSorobanAuthorizationEntry entry) =>
       harnessExpiration,
       Network.TESTNET.networkPassphrase,
     );
+
+/// A contract other than [harnessWallet].
+const String harnessOtherContract =
+    'CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR';
+
+/// A SEP-23 muxed contract address.
+const String harnessMuxedContract =
+    'WA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJUAAAAAAAAAAAAAWWC';
+
+/// The refusal of a wallet mutation on a generic signing path.
+const String genericMutationRefusal =
+    'Refusing a smart-account mutation on a generic signing path. '
+    'Use the dedicated admin signing method.';
+
+/// The refusal of an admin root that differs from the host function.
+const String hostMismatchRefusal =
+    'The admin authorization root does not match the transaction host '
+    'function.';
+
+/// The refusal of a muxed contract as auth entry credential address.
+const String muxedCredentialRefusal =
+    'Auth entry credential address has an unsupported address type: '
+    'scAddressTypeMuxedContract';
+
+/// Matches a [SmartAccountInvalidInput] with code 7003 and [message], a
+/// string or a matcher.
+Matcher invalidInputWith(Object message) => isA<SmartAccountInvalidInput>()
+    .having((e) => e.code.code, 'code', 7003)
+    .having((e) => e.message, 'message', message);
+
+/// The arguments of an `add_signer` call that adds an account as Delegated
+/// signer to rule 0.
+List<XdrSCVal> harnessAddSignerArgs() => <XdrSCVal>[
+  XdrSCVal.forU32(0),
+  XdrSCVal.forVec(<XdrSCVal>[
+    XdrSCVal.forSymbol('Delegated'),
+    XdrSCVal.forAccountAddress(
+      'GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ',
+    ),
+  ]),
+];
+
+/// The Base64 XDR of each auth entry of the first operation of [envelope].
+List<String> txAuthBase64(XdrTransactionEnvelope envelope) => envelope
+    .v1!
+    .tx
+    .operations
+    .first
+    .body
+    .invokeHostFunctionOp!
+    .auth
+    .map((e) => e.toBase64EncodedXdrString())
+    .toList();
+
+/// The public method of a signing pipeline that a [GuardRefusalCase] calls:
+/// the contract call, the admin contract call and the execute call with
+/// [GuardRefusalCase.target], [GuardRefusalCase.functionName] and
+/// [GuardRefusalCase.args], or the submission of the host function that
+/// calls them.
+enum GuardedCall { contractCall, adminContractCall, executeAndSubmit, submit }
+
+/// A call whose simulated [entries] the signing preparation refuses with
+/// [message] before any signer is asked.
+typedef GuardRefusalCase = ({
+  String name,
+  GuardedCall call,
+  String target,
+  String functionName,
+  List<XdrSCVal> args,
+  List<XdrSorobanAuthorizationEntry> entries,
+  String message,
+});
+
+/// The host function that calls [functionName] on [target] with [args].
+XdrHostFunction harnessInvokeHostFunction(
+  String target,
+  String functionName,
+  List<XdrSCVal> args,
+) => XdrHostFunction.forInvokingContractWithArgs(
+  XdrInvokeContractArgs(XdrSCAddress.forContractId(target), functionName, args),
+);
+
+/// The refusal cases of both signing pipelines for the smart account
+/// [harnessWallet], each once with ADDRESS and once with ADDRESS_V2
+/// credentials.
+List<GuardRefusalCase> guardRefusalCases() => <GuardRefusalCase>[
+  for (final addressV2 in <bool>[false, true]) ..._guardRefusalCases(addressV2),
+];
+
+List<GuardRefusalCase> _guardRefusalCases(bool addressV2) {
+  final arm = addressV2 ? 'ADDRESS_V2' : 'ADDRESS';
+  final removePolicyArgs = <XdrSCVal>[XdrSCVal.forU32(0), XdrSCVal.forU32(1)];
+  final doWorkArgs = <XdrSCVal>[XdrSCVal.forU32(7)];
+  return <GuardRefusalCase>[
+    (
+      name: 'a generic call of add_signer on the smart account, $arm',
+      call: GuardedCall.contractCall,
+      target: harnessWallet,
+      functionName: 'add_signer',
+      args: harnessAddSignerArgs(),
+      entries: <XdrSorobanAuthorizationEntry>[
+        harnessEntry(
+          functionName: 'add_signer',
+          args: harnessAddSignerArgs(),
+          addressV2: addressV2,
+        ),
+      ],
+      message: genericMutationRefusal,
+    ),
+    (
+      name: 'a generic submit with a mutation below another contract, $arm',
+      call: GuardedCall.submit,
+      target: harnessOtherContract,
+      functionName: 'outer',
+      args: const <XdrSCVal>[],
+      entries: <XdrSorobanAuthorizationEntry>[
+        harnessEntry(
+          target: harnessOtherContract,
+          functionName: 'outer',
+          subInvocations: <XdrSorobanAuthorizedInvocation>[
+            XdrSorobanAuthorizedInvocation(
+              XdrSorobanAuthorizedFunction.forInvokeContractArgs(
+                XdrInvokeContractArgs(
+                  XdrSCAddress.forContractId(harnessWallet),
+                  'remove_policy',
+                  removePolicyArgs,
+                ),
+              ),
+              const <XdrSorobanAuthorizedInvocation>[],
+            ),
+          ],
+          addressV2: addressV2,
+        ),
+      ],
+      message: genericMutationRefusal,
+    ),
+    (
+      name: 'an admin call whose simulated root has another argument, $arm',
+      call: GuardedCall.adminContractCall,
+      target: harnessWallet,
+      functionName: 'remove_policy',
+      args: removePolicyArgs,
+      entries: <XdrSorobanAuthorizationEntry>[
+        harnessEntry(
+          functionName: 'remove_policy',
+          args: <XdrSCVal>[XdrSCVal.forU32(0), XdrSCVal.forU32(99)],
+          addressV2: addressV2,
+        ),
+      ],
+      message: hostMismatchRefusal,
+    ),
+    (
+      name: 'an execute call whose simulated root has another target, $arm',
+      call: GuardedCall.executeAndSubmit,
+      target: harnessOtherContract,
+      functionName: 'do_work',
+      args: doWorkArgs,
+      entries: <XdrSorobanAuthorizationEntry>[
+        harnessEntry(
+          functionName: 'execute',
+          args: <XdrSCVal>[
+            XdrSCVal.forContractAddress(harnessWallet),
+            XdrSCVal.forSymbol('do_work'),
+            XdrSCVal.forVec(doWorkArgs),
+          ],
+          addressV2: addressV2,
+        ),
+      ],
+      message: hostMismatchRefusal,
+    ),
+    (
+      name: 'a submit whose entry has a muxed contract as credential, $arm',
+      call: GuardedCall.submit,
+      target: harnessOtherContract,
+      functionName: 'noop',
+      args: const <XdrSCVal>[],
+      entries: <XdrSorobanAuthorizationEntry>[
+        harnessEntry(
+          address: harnessMuxedContract,
+          target: harnessOtherContract,
+          addressV2: addressV2,
+        ),
+      ],
+      message: muxedCredentialRefusal,
+    ),
+  ];
+}
 
 /// The on-chain value of a Default rule without signers and policies that
 /// is valid until [validUntil], or without expiry.
@@ -349,6 +539,8 @@ Future<SingleSignerRun> runSingleSignerSubmit(
   Map<String, OZAuthDigestScheme> authDigestSchemes =
       const <String, OZAuthDigestScheme>{},
   List<String>? acceptedWasmHashes = _defaultHarnessAcceptedWasmHashes,
+  XdrHostFunction? hostFunction,
+  OZMutationIntent mutationIntent = OZMutationIntent.generic,
   Future<OZTransactionResult> Function(
     FakePipelineKit kit,
     OZResolveContextRuleIds? resolveContextRuleIds,
@@ -415,11 +607,19 @@ Future<SingleSignerRun> runSingleSignerSubmit(
   final OZResolveContextRuleIds? resolver = onChainRules == null
       ? (_, __) async => ruleIds
       : null;
+  final resolvedHostFunction = hostFunction ?? _hostFunction();
   try {
     final result = call != null
         ? await call(kit, resolver)
+        : mutationIntent == OZMutationIntent.admin
+        ? await kit.transactionOperations.submitWithIntent(
+            hostFunction: resolvedHostFunction,
+            auth: const <XdrSorobanAuthorizationEntry>[],
+            resolveContextRuleIds: resolver,
+            mutationIntent: OZMutationIntent.admin,
+          )
         : await kit.transactionOperations.submit(
-            hostFunction: _hostFunction(),
+            hostFunction: resolvedHostFunction,
             auth: const <XdrSorobanAuthorizationEntry>[],
             resolveContextRuleIds: resolver,
           );
@@ -464,6 +664,8 @@ Future<MultiSignerRun> runMultiSignerSubmit(
   Map<String, OZAuthDigestScheme> authDigestSchemes =
       const <String, OZAuthDigestScheme>{},
   List<String>? acceptedWasmHashes = _defaultHarnessAcceptedWasmHashes,
+  XdrHostFunction? hostFunction,
+  OZMutationIntent mutationIntent = OZMutationIntent.generic,
 }) async {
   final deployer = KeyPair.random();
   final ed25519 = RecordingEd25519Adapter();
@@ -496,22 +698,30 @@ Future<MultiSignerRun> runMultiSignerSubmit(
   ruleManager.target = OZContextRuleManager(kit);
   kit.setMultiSignerManager(OZMultiSignerManager(kit));
 
+  final resolvedHostFunction = hostFunction ?? _hostFunction();
+  final selectedSigners = <OZSelectedSigner>[
+    if (withWalletSigner) OZSelectedSignerWallet(wallet.address),
+    if (withEd25519)
+      OZSelectedSignerEd25519(
+        verifierAddress: harnessEd25519Verifier,
+        publicKey: ed25519.publicKey,
+      ),
+  ];
+  final resolver = onChainRules == null ? (_, __) async => ruleIds : null;
+  final multiSigner = kit.multiSignerManager as OZMultiSignerManager;
   try {
-    final result = await (kit.multiSignerManager as OZMultiSignerManager)
-        .submitWithMultipleSigners(
-          hostFunction: _hostFunction(),
-          selectedSigners: <OZSelectedSigner>[
-            if (withWalletSigner) OZSelectedSignerWallet(wallet.address),
-            if (withEd25519)
-              OZSelectedSignerEd25519(
-                verifierAddress: harnessEd25519Verifier,
-                publicKey: ed25519.publicKey,
-              ),
-          ],
-          resolveContextRuleIds: onChainRules == null
-              ? (_, __) async => ruleIds
-              : null,
-        );
+    final result = mutationIntent == OZMutationIntent.admin
+        ? await multiSigner.submitWithMultipleSignersWithIntent(
+            hostFunction: resolvedHostFunction,
+            selectedSigners: selectedSigners,
+            resolveContextRuleIds: resolver,
+            mutationIntent: OZMutationIntent.admin,
+          )
+        : await multiSigner.submitWithMultipleSigners(
+            hostFunction: resolvedHostFunction,
+            selectedSigners: selectedSigners,
+            resolveContextRuleIds: resolver,
+          );
     return MultiSignerRun(server, ed25519, wallet, result, null);
   } catch (e) {
     return MultiSignerRun(server, ed25519, wallet, null, e);

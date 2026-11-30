@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart' as dio;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_validation.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 import 'mock_oz_multi_signer_manager.dart';
@@ -915,6 +916,7 @@ void main() {
         // Routing reached the multi-signer manager with the supplied signer and
         // did not divert to multiSignerContractCall or the other entry points.
         final call = multi.submitWithMultipleSignersCalls.single;
+        expect(call.mutationIntent, equals(OZMutationIntent.admin));
         expect(call.selectedSigners.single, isA<OZSelectedSignerEd25519>());
         expect(multi.multiSignerContractCallCalls, isEmpty);
 

@@ -2,10 +2,12 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_internal_pipeline_interfaces.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_validation.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 import 'mock_oz_multi_signer_manager.dart';
@@ -645,6 +647,7 @@ void main() {
         expect(h.multi.submitWithMultipleSignersCalls.length, 1);
         expect(h.txOps.submitCalls, isEmpty);
         final captured = h.multi.submitWithMultipleSignersCalls.first;
+        expect(captured.mutationIntent, equals(OZMutationIntent.admin));
         expect(captured.selectedSigners.length, 3);
         expect(captured.selectedSigners[0], isA<OZSelectedSignerPasskey>());
         expect(captured.selectedSigners[1], isA<OZSelectedSignerWallet>());
@@ -674,6 +677,7 @@ void main() {
 
         expect(h.multi.submitWithMultipleSignersCalls.length, 1);
         final captured = h.multi.submitWithMultipleSignersCalls.first;
+        expect(captured.mutationIntent, equals(OZMutationIntent.admin));
         expect(captured.selectedSigners.length, 2);
         expect(captured.selectedSigners[0], isA<OZSelectedSignerPasskey>());
         expect(captured.selectedSigners[1], isA<OZSelectedSignerWallet>());
@@ -720,6 +724,7 @@ void main() {
 
         expect(h.multi.submitWithMultipleSignersCalls.length, equals(1));
         final call = h.multi.submitWithMultipleSignersCalls.single;
+        expect(call.mutationIntent, equals(OZMutationIntent.admin));
         expect(call.selectedSigners.length, equals(1));
         expect(call.selectedSigners.single, isA<OZSelectedSignerEd25519>());
         final forwarded =
@@ -760,6 +765,7 @@ void main() {
 
         expect(h.multi.submitWithMultipleSignersCalls.length, equals(1));
         final call = h.multi.submitWithMultipleSignersCalls.single;
+        expect(call.mutationIntent, equals(OZMutationIntent.admin));
         expect(call.selectedSigners.length, equals(1));
         expect(call.selectedSigners.single, isA<OZSelectedSignerEd25519>());
       },
@@ -796,6 +802,7 @@ void main() {
 
         expect(h.multi.submitWithMultipleSignersCalls.length, equals(1));
         final call = h.multi.submitWithMultipleSignersCalls.single;
+        expect(call.mutationIntent, equals(OZMutationIntent.admin));
         expect(call.selectedSigners.length, equals(1));
         expect(call.selectedSigners.single, isA<OZSelectedSignerEd25519>());
         final forwarded =
@@ -843,8 +850,324 @@ void main() {
 
         // Exactly one delegation; on failure the manager does not retry.
         expect(h.multi.submitWithMultipleSignersCalls.length, 1);
+        expect(
+          h.multi.submitWithMultipleSignersCalls.single.mutationIntent,
+          equals(OZMutationIntent.admin),
+        );
       },
     );
+  });
+
+  group('manager submissions through the real pipelines', () {
+    /// Builds a real-pipeline kit whose [MockSorobanServer] echoes the
+    /// submitted host function as the smart account's simulated auth root,
+    /// exercising the guard and signing pipeline end to end.
+    Future<
+      ({
+        FakePipelineKit kit,
+        MockSorobanServer soroban,
+        OZSelectedSignerEd25519 ed25519Signer,
+        OZDelegatedSigner existingSigner,
+      })
+    >
+    buildRealPipelineHarness() async {
+      final soroban = MockSorobanServer();
+      final deployer = KeyPair.random();
+      final webauthn = RecordingWebAuthnProvider();
+
+      final credIdBytes = base64Url.decode(
+        base64Url.normalize(_credentialIdB64),
+      );
+      final passkeyPub = Uint8List(65)..[0] = 0x04;
+      for (var i = 1; i < 65; i++) {
+        passkeyPub[i] = i & 0xFF;
+      }
+
+      final derSig = Uint8List.fromList(<int>[
+        0x30,
+        0x44,
+        0x02,
+        0x20,
+        ...List<int>.generate(32, (i) => (i + 1) & 0xFF),
+        0x02,
+        0x20,
+        ...List<int>.generate(32, (i) => (i + 2) & 0xFF),
+      ]);
+      webauthn.authenticateResponses.add(
+        WebAuthnAuthenticationResult(
+          credentialId: credIdBytes,
+          authenticatorData: Uint8List.fromList(
+            List<int>.generate(37, (i) => (i + 3) & 0xFF),
+          ),
+          clientDataJSON: utf8.encode(
+            '{"type":"webauthn.get","challenge":"abc","origin":"https://test"}',
+          ),
+          signature: derSig,
+        ),
+      );
+      webauthn.registerResponses.add(
+        WebAuthnRegistrationResult(
+          credentialId: Uint8List.fromList(<int>[10, 11, 12, 13]),
+          publicKey: passkeyPub,
+          attestationObject: Uint8List.fromList(<int>[0xAA, 0xBB]),
+          transports: const <String>['internal'],
+          deviceType: 'multiDevice',
+          backedUp: true,
+        ),
+      );
+
+      final existingSigner = OZDelegatedSigner(_validAccountAddress);
+      final ruleScVal = XdrSCVal.forU32(0);
+      final parsedRule = OZParsedContextRule(
+        id: 0,
+        contextType: const OZContextRuleTypeDefault(),
+        name: 'default',
+        signers: <OZSmartAccountSigner>[existingSigner],
+        signerIds: const <int>[10],
+        policies: const <String>[_verifierA],
+        policyIds: const <int>[20],
+      );
+      final ruleManager = StubContextRuleManager()
+        ..rules = <OZParsedContextRule>[parsedRule]
+        ..resolved = const <int>[0]
+        ..contextRulesById = <int, XdrSCVal>{0: ruleScVal}
+        ..parsedContextRules = <XdrSCVal, OZParsedContextRule>{
+          ruleScVal: parsedRule,
+        };
+
+      final storedCred = OZStoredCredential(
+        credentialId: _credentialIdB64,
+        publicKey: passkeyPub,
+        contractId: _validContractId,
+      );
+      final credManager = StubCredentialManager()..inject(storedCred);
+      final storage = OZInMemoryStorageAdapter();
+      await storage.save(storedCred);
+
+      final extSigners = OZExternalSignerManager(
+        networkPassphrase: Network.TESTNET.networkPassphrase,
+      );
+      final edPub = extSigners.addEd25519FromRawKey(
+        secretKeyBytes: Uint8List.fromList(
+          List<int>.generate(32, (i) => i + 1),
+        ),
+        verifierAddress: _verifierA,
+      );
+      final ed25519Signer = OZSelectedSignerEd25519(
+        verifierAddress: _verifierA,
+        publicKey: edPub,
+      );
+
+      final kit = FakePipelineKit(
+        config: OZSmartAccountConfig(
+          rpcUrl: 'https://soroban-testnet.stellar.org',
+          networkPassphrase: Network.TESTNET.networkPassphrase,
+          accountWasmHash:
+              '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
+          webauthnVerifierAddress: _verifierA,
+          webauthnProvider: webauthn,
+        ),
+        sorobanServer: soroban,
+        deployer: deployer,
+        credentialManager: credManager,
+        contextRuleManager: ruleManager,
+        storage: storage,
+        externalSigners: extSigners,
+      );
+      kit.setMultiSignerManager(OZMultiSignerManager(kit));
+      kit.setConnected(
+        credentialId: _credentialIdB64,
+        contractId: _validContractId,
+      );
+
+      soroban.getAccountDefault = Account(deployer.accountId, BigInt.from(1));
+      soroban.latestLedgerDefault = GetLatestLedgerResponse(<String, dynamic>{})
+        ..sequence = 1000;
+      soroban.ledgerEntriesDefault = walletInstanceLedgerEntries(
+        _validContractId,
+        latestLedger: 1000,
+      );
+      soroban.simulateResponses.add(() {
+        final op =
+            soroban.simulateCalls.last.transaction.operations.first
+                as InvokeHostFunctionOperation;
+        final invoke = op.function.toXdr().invokeContract!;
+        final entry = XdrSorobanAuthorizationEntry(
+          XdrSorobanCredentials.forAddressCredentials(
+            XdrSorobanAddressCredentials(
+              Address.forContractId(_validContractId).toXdr(),
+              XdrInt64(BigInt.from(1)),
+              XdrUint32(0),
+              XdrSCVal.forVoid(),
+            ),
+          ),
+          XdrSorobanAuthorizedInvocation(
+            XdrSorobanAuthorizedFunction.forInvokeContractArgs(invoke),
+            const <XdrSorobanAuthorizedInvocation>[],
+          ),
+        );
+        return SimulateTransactionResponse(<String, dynamic>{})
+          ..results = <SimulateTransactionResult>[
+            SimulateTransactionResult('', <String>[
+              entry.toBase64EncodedXdrString(),
+            ]),
+          ]
+          ..minResourceFee = 1000;
+      });
+      soroban.simulateResponses.add(
+        SimulateTransactionResponse(<String, dynamic>{})
+          ..results = <SimulateTransactionResult>[]
+          ..minResourceFee = 1000,
+      );
+      soroban.sendDefault = SendTransactionResponse(<String, dynamic>{})
+        ..hash = 'txhash'
+        ..status = SendTransactionResponse.STATUS_PENDING;
+      final txSuccess = GetTransactionResponse(<String, dynamic>{})
+        ..status = GetTransactionResponse.STATUS_SUCCESS
+        ..ledger = 1001;
+      soroban.getTransactionDefault = txSuccess;
+      soroban.pollDefault = txSuccess;
+
+      return (
+        kit: kit,
+        soroban: soroban,
+        ed25519Signer: ed25519Signer,
+        existingSigner: existingSigner,
+      );
+    }
+
+    final passkeyPub = Uint8List(65)..[0] = 0x04;
+    final edKey = Uint8List.fromList(List<int>.generate(32, (i) => i + 5));
+    final methods =
+        <
+          String,
+          Future<OZTransactionResult> Function(
+            FakePipelineKit kit,
+            OZDelegatedSigner existingSigner,
+            List<OZSelectedSigner> selectedSigners,
+          )
+        >{
+          'addPasskey': (kit, _, selected) => OZSignerManager(kit).addPasskey(
+            contextRuleId: 0,
+            publicKey: passkeyPub,
+            credentialId: Uint8List.fromList(<int>[1, 2, 3]),
+            selectedSigners: selected,
+          ),
+          'addDelegated': (kit, _, selected) =>
+              OZSignerManager(kit).addDelegated(
+                contextRuleId: 0,
+                address: _validAccountAddress,
+                selectedSigners: selected,
+              ),
+          'addEd25519': (kit, _, selected) => OZSignerManager(kit).addEd25519(
+            contextRuleId: 0,
+            verifierAddress: _verifierA,
+            publicKey: edKey,
+            selectedSigners: selected,
+          ),
+          'addNewPasskeySigner': (kit, _, selected) async =>
+              (await OZSignerManager(kit).addNewPasskeySigner(
+                contextRuleId: 0,
+                userName: 'alice',
+                selectedSigners: selected,
+              )).transactionResult,
+          'removeSigner': (kit, _, selected) =>
+              OZSignerManager(kit).removeSigner(
+                contextRuleId: 0,
+                signerId: 10,
+                selectedSigners: selected,
+              ),
+          'removeSignerBySigner': (kit, existing, selected) =>
+              OZSignerManager(kit).removeSignerBySigner(
+                contextRuleId: 0,
+                signer: existing,
+                selectedSigners: selected,
+              ),
+          'addSimpleThreshold': (kit, _, selected) =>
+              OZPolicyManager(kit).addSimpleThreshold(
+                contextRuleId: 0,
+                policyAddress: _verifierA,
+                threshold: 1,
+                selectedSigners: selected,
+              ),
+          'addWeightedThreshold': (kit, existing, selected) =>
+              OZPolicyManager(kit).addWeightedThreshold(
+                contextRuleId: 0,
+                policyAddress: _verifierA,
+                signerWeights: <OZSmartAccountSigner, int>{existing: 1},
+                threshold: 1,
+                selectedSigners: selected,
+              ),
+          'addSpendingLimit': (kit, _, selected) =>
+              OZPolicyManager(kit).addSpendingLimit(
+                contextRuleId: 0,
+                policyAddress: _verifierA,
+                spendingLimit: '10',
+                periodLedgers: 100,
+                selectedSigners: selected,
+              ),
+          'addPolicy': (kit, _, selected) => OZPolicyManager(kit).addPolicy(
+            contextRuleId: 0,
+            policyAddress: _verifierA,
+            installParams: OZRawPolicyParams(XdrSCVal.forVoid()),
+            selectedSigners: selected,
+          ),
+          'removePolicy': (kit, _, selected) =>
+              OZPolicyManager(kit).removePolicy(
+                contextRuleId: 0,
+                policyId: 20,
+                selectedSigners: selected,
+              ),
+          'removePolicyByAddress': (kit, _, selected) =>
+              OZPolicyManager(kit).removePolicyByAddress(
+                contextRuleId: 0,
+                policyAddress: _verifierA,
+                selectedSigners: selected,
+              ),
+          'addContextRule': (kit, existing, selected) =>
+              OZContextRuleManager(kit).addContextRule(
+                contextType: const OZContextRuleTypeDefault(),
+                name: 'rule',
+                signers: <OZSmartAccountSigner>[existing],
+                selectedSigners: selected,
+              ),
+          'updateName': (kit, _, selected) => OZContextRuleManager(
+            kit,
+          ).updateName(id: 0, name: 'renamed', selectedSigners: selected),
+          'updateValidUntil': (kit, _, selected) =>
+              OZContextRuleManager(kit).updateValidUntil(
+                id: 0,
+                validUntil: 2000,
+                selectedSigners: selected,
+              ),
+          'removeContextRule': (kit, _, selected) => OZContextRuleManager(
+            kit,
+          ).removeContextRule(id: 0, selectedSigners: selected),
+        };
+
+    for (final entry in methods.entries) {
+      test('${entry.key} succeeds through single-signer pipeline', () async {
+        final h = await buildRealPipelineHarness();
+        final result = await entry.value(
+          h.kit,
+          h.existingSigner,
+          const <OZSelectedSigner>[],
+        );
+        expect(result.success, isTrue);
+        expect(h.soroban.sendCalls, hasLength(1));
+      });
+
+      test('${entry.key} succeeds through multi-signer pipeline', () async {
+        final h = await buildRealPipelineHarness();
+        final result = await entry.value(
+          h.kit,
+          h.existingSigner,
+          <OZSelectedSigner>[h.ed25519Signer],
+        );
+        expect(result.success, isTrue);
+        expect(h.soroban.sendCalls, hasLength(1));
+      });
+    }
   });
 }
 

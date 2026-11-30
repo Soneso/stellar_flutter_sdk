@@ -178,6 +178,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
       selectedSigners,
       forceMethod,
       resolveContextRuleIds,
+      mutationIntent: OZMutationIntent.admin,
     );
   }
 
@@ -684,6 +685,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
       selectedSigners,
       forceMethod,
       resolveContextRuleIds,
+      mutationIntent: OZMutationIntent.admin,
     );
   }
 
@@ -727,6 +729,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
       selectedSigners,
       forceMethod,
       resolveContextRuleIds,
+      mutationIntent: OZMutationIntent.admin,
     );
   }
 
@@ -762,6 +765,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
       selectedSigners,
       forceMethod,
       resolveContextRuleIds,
+      mutationIntent: OZMutationIntent.admin,
     );
   }
 

@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_internal_pipeline_interfaces.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_validation.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 import 'mock_oz_multi_signer_manager.dart';
@@ -125,6 +126,7 @@ void main() {
           signers: <OZSmartAccountSigner>[OZDelegatedSigner(_accountAddressA)],
         );
         expect(h.txOps.submitCalls.length, 1);
+        expect(h.txOps.submitCalls[0].mutationIntent, OZMutationIntent.admin);
         expect(
           h.txOps.submitCalls[0].hostFunction.invokeContract!.functionName,
           'add_context_rule',
@@ -155,6 +157,7 @@ void main() {
           credentialId: Uint8List.fromList(<int>[1, 2, 3]),
         );
         expect(h.txOps.submitCalls.length, 2);
+        expect(h.txOps.submitCalls[1].mutationIntent, OZMutationIntent.admin);
         expect(
           h.txOps.submitCalls[1].hostFunction.invokeContract!.functionName,
           'add_signer',
@@ -166,6 +169,7 @@ void main() {
           signer: newSigner,
         );
         expect(h.txOps.submitCalls.length, 3);
+        expect(h.txOps.submitCalls[2].mutationIntent, OZMutationIntent.admin);
         expect(
           h.txOps.submitCalls[2].hostFunction.invokeContract!.functionName,
           'remove_signer',
@@ -239,6 +243,10 @@ void main() {
         );
         expect(h.multi.submitWithMultipleSignersCalls.length, 1);
         expect(
+          h.multi.submitWithMultipleSignersCalls[0].mutationIntent,
+          OZMutationIntent.admin,
+        );
+        expect(
           h
               .multi
               .submitWithMultipleSignersCalls[0]
@@ -254,6 +262,7 @@ void main() {
           policyAddress: policyAddress,
         );
         expect(h.txOps.submitCalls.length, 1);
+        expect(h.txOps.submitCalls[0].mutationIntent, OZMutationIntent.admin);
         final args = h.txOps.submitCalls[0].hostFunction.invokeContract!.args;
         expect(args[0].u32?.uint32, 0);
         expect(args[1].u32?.uint32, 5);
@@ -316,6 +325,7 @@ void main() {
         );
         // Single-signer path uses txOps.submit, not the multi-signer manager.
         expect(h.txOps.submitCalls.length, 1);
+        expect(h.txOps.submitCalls[0].mutationIntent, OZMutationIntent.admin);
         expect(h.multi.submitWithMultipleSignersCalls, isEmpty);
         final invokeArgs = h.txOps.submitCalls[0].hostFunction.invokeContract!;
         expect(invokeArgs.functionName, 'add_signer');

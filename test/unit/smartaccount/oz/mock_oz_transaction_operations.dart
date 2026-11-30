@@ -6,6 +6,7 @@ import 'package:dio/dio.dart' as dio;
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_internal_pipeline_interfaces.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_smart_account_types.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_transaction_operations.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_validation.dart';
 import 'package:stellar_flutter_sdk/src/xdr/xdr.dart';
 
 /// Recording mock of [OZTransactionOperations] used by manager tests
@@ -72,6 +73,23 @@ class MockOZTransactionOperations extends OZTransactionOperations {
     OZSubmissionMethod? forceMethod,
     OZResolveContextRuleIds? resolveContextRuleIds,
     dio.CancelToken? cancelToken,
+  }) => submitWithIntent(
+    hostFunction: hostFunction,
+    auth: auth,
+    forceMethod: forceMethod,
+    resolveContextRuleIds: resolveContextRuleIds,
+    cancelToken: cancelToken,
+    mutationIntent: OZMutationIntent.generic,
+  );
+
+  @override
+  Future<OZTransactionResult> submitWithIntent({
+    required XdrHostFunction hostFunction,
+    required List<XdrSorobanAuthorizationEntry> auth,
+    OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
+    dio.CancelToken? cancelToken,
+    required OZMutationIntent mutationIntent,
   }) async {
     final invocation = SubmitInvocation(
       hostFunction: hostFunction,
@@ -79,6 +97,7 @@ class MockOZTransactionOperations extends OZTransactionOperations {
       forceMethod: forceMethod,
       resolveContextRuleIds: resolveContextRuleIds,
       cancelToken: cancelToken,
+      mutationIntent: mutationIntent,
     );
     submitCalls.add(invocation);
     final override = submitOverride?.call(invocation);
@@ -179,7 +198,7 @@ class MockOZTransactionOperations extends OZTransactionOperations {
   }
 }
 
-/// Captured invocation record for [submit].
+/// Captured invocation record for [submit] and [submitWithIntent].
 class SubmitInvocation {
   const SubmitInvocation({
     required this.hostFunction,
@@ -187,6 +206,7 @@ class SubmitInvocation {
     required this.forceMethod,
     required this.resolveContextRuleIds,
     required this.cancelToken,
+    required this.mutationIntent,
   });
 
   final XdrHostFunction hostFunction;
@@ -194,6 +214,7 @@ class SubmitInvocation {
   final OZSubmissionMethod? forceMethod;
   final OZResolveContextRuleIds? resolveContextRuleIds;
   final dio.CancelToken? cancelToken;
+  final OZMutationIntent mutationIntent;
 }
 
 /// Captured invocation record for [transfer].

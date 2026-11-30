@@ -5,6 +5,7 @@
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_validation.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 import 'mock_oz_multi_signer_manager.dart';
@@ -340,6 +341,10 @@ void main() {
           name: 'default-rule',
           signers: <OZSmartAccountSigner>[_delegated(_accountAddress)],
         );
+        expect(
+          h.txOps.submitCalls.single.mutationIntent,
+          OZMutationIntent.admin,
+        );
         final args =
             h.txOps.submitCalls.single.hostFunction.invokeContract!.args;
         expect(args[0].vec![0].sym, 'Default');
@@ -354,6 +359,7 @@ void main() {
         name: 'call',
         signers: <OZSmartAccountSigner>[_delegated(_accountAddress)],
       );
+      expect(h.txOps.submitCalls.single.mutationIntent, OZMutationIntent.admin);
       final args = h.txOps.submitCalls.single.hostFunction.invokeContract!.args;
       expect(args[0].vec![0].sym, 'CallContract');
       expect(args[0].vec![1].discriminant, XdrSCValType.SCV_ADDRESS);
@@ -403,6 +409,10 @@ void main() {
         final h = _buildHarness();
         final mgr = OZContextRuleManager(h.kit);
         await mgr.removeContextRule(id: 8);
+        expect(
+          h.txOps.submitCalls.single.mutationIntent,
+          OZMutationIntent.admin,
+        );
         final args =
             h.txOps.submitCalls.single.hostFunction.invokeContract!.args;
         expect(args.length, 1);
@@ -468,6 +478,7 @@ void main() {
       );
 
       expect(h.txOps.submitCalls, hasLength(1));
+      expect(h.txOps.submitCalls.single.mutationIntent, OZMutationIntent.admin);
     });
 
     test('addContextRule encodes typed policy params via toScVal', () async {
@@ -480,6 +491,10 @@ void main() {
         signers: <OZSmartAccountSigner>[OZDelegatedSigner(_accountAddress)],
         policies: <String, OZPolicyInstallParams>{_verifierContract: params},
       );
+      expect(
+        hTyped.txOps.submitCalls.single.mutationIntent,
+        OZMutationIntent.admin,
+      );
       final typedPolicies =
           hTyped.txOps.submitCalls.single.hostFunction.invokeContract!.args[4];
 
@@ -491,6 +506,10 @@ void main() {
         policies: <String, OZPolicyInstallParams>{
           _verifierContract: OZRawPolicyParams(params.toScVal()),
         },
+      );
+      expect(
+        hRaw.txOps.submitCalls.single.mutationIntent,
+        OZMutationIntent.admin,
       );
       final rawPolicies =
           hRaw.txOps.submitCalls.single.hostFunction.invokeContract!.args[4];
@@ -522,6 +541,10 @@ void main() {
       );
 
       expect(mockMulti.submitWithMultipleSignersCalls, hasLength(1));
+      expect(
+        mockMulti.submitWithMultipleSignersCalls.single.mutationIntent,
+        OZMutationIntent.admin,
+      );
     });
 
     test('removeContextRule_withSelectedSigners_routesToMultiSigner', () async {
@@ -540,6 +563,10 @@ void main() {
       );
 
       expect(mockMulti.submitWithMultipleSignersCalls, hasLength(1));
+      expect(
+        mockMulti.submitWithMultipleSignersCalls.single.mutationIntent,
+        OZMutationIntent.admin,
+      );
     });
   });
 

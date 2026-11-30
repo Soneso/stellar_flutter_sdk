@@ -205,6 +205,10 @@ class OZTransactionOperations {
   /// The optional [cancelToken] can be cancelled to abort an in-flight
   /// request. Cancellation surfaces as a [SmartAccountTransactionException] from any
   /// network step that observes the cancellation between awaits.
+  ///
+  /// Refuses an authorization entry of the smart account that calls a wallet
+  /// mutation function on it; use `adminContractCall` or
+  /// `multiSignerAdminContractCall` for such a call.
   Future<OZTransactionResult> transfer({
     required String tokenContract,
     required String recipient,
@@ -304,10 +308,75 @@ class OZTransactionOperations {
   /// optional [cancelToken] can be cancelled to abort an in-flight
   /// request; cancellation surfaces as a [SmartAccountTransactionException] from any
   /// network step that observes the cancellation between awaits.
+  ///
+  /// Refuses an authorization entry of the smart account that calls a wallet
+  /// mutation function on it; use `adminContractCall` or
+  /// `multiSignerAdminContractCall` for such a call.
   Future<OZTransactionResult> contractCall({
     required String target,
     required String targetFn,
     List<XdrSCVal> targetArgs = const <XdrSCVal>[],
+    OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
+    dio.CancelToken? cancelToken,
+  }) => _contractCallWithIntent(
+    target: target,
+    targetFn: targetFn,
+    targetArgs: targetArgs,
+    mutationIntent: OZMutationIntent.generic,
+    forceMethod: forceMethod,
+    resolveContextRuleIds: resolveContextRuleIds,
+    cancelToken: cancelToken,
+  );
+
+  /// Calls [targetFn] on [target] on the admin signing path.
+  ///
+  /// Each authorization entry of the smart account may carry one call that
+  /// changes the wallet (`execute`, `upgrade`, `add_policy`, `remove_policy`,
+  /// `add_signer`, `remove_signer`, `add_context_rule`,
+  /// `remove_context_rule`, `batch_add_signer`, `update_context_rule_name`,
+  /// `update_context_rule_valid_until`), as its root and equal to this call in
+  /// target, function and arguments. The generic call methods refuse such a
+  /// call on the smart account. An `upgrade` call needs a target hash from
+  /// [OZSmartAccountConfig.acceptedWasmHashes] and the smart account as
+  /// operator. A call that changes nothing on the wallet is signed as the
+  /// generic methods sign it.
+  ///
+  /// [target] is the target contract address (C-address). [targetFn] is the
+  /// function name. [targetArgs] is the pre-encoded list of arguments
+  /// (defaulting to an empty list). [forceMethod] optionally overrides the
+  /// auto-detected submission method. [resolveContextRuleIds] optionally
+  /// supplies a per-entry callback resolving the context rule IDs. The
+  /// optional [cancelToken] can be cancelled to abort an in-flight
+  /// request; cancellation surfaces as a [SmartAccountTransactionException]
+  /// from any network step that observes the cancellation between awaits.
+  ///
+  /// Throws [SmartAccountInvalidInput] (code 7003) when an authorization entry
+  /// of the smart account nests or repeats such a call, has such a call as its
+  /// root that differs from this call, or has an `upgrade` root without an
+  /// accepted 32-byte target hash or without the smart account as operator.
+  Future<OZTransactionResult> adminContractCall({
+    required String target,
+    required String targetFn,
+    List<XdrSCVal> targetArgs = const <XdrSCVal>[],
+    OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
+    dio.CancelToken? cancelToken,
+  }) => _contractCallWithIntent(
+    target: target,
+    targetFn: targetFn,
+    targetArgs: targetArgs,
+    mutationIntent: OZMutationIntent.admin,
+    forceMethod: forceMethod,
+    resolveContextRuleIds: resolveContextRuleIds,
+    cancelToken: cancelToken,
+  );
+
+  Future<OZTransactionResult> _contractCallWithIntent({
+    required String target,
+    required String targetFn,
+    required List<XdrSCVal> targetArgs,
+    required OZMutationIntent mutationIntent,
     OZSubmissionMethod? forceMethod,
     OZResolveContextRuleIds? resolveContextRuleIds,
     dio.CancelToken? cancelToken,
@@ -329,12 +398,13 @@ class OZTransactionOperations {
       invokeArgs,
     );
 
-    return submit(
+    return submitWithIntent(
       hostFunction: hostFunction,
       auth: const <XdrSorobanAuthorizationEntry>[],
       forceMethod: forceMethod,
       resolveContextRuleIds: resolveContextRuleIds,
       cancelToken: cancelToken,
+      mutationIntent: mutationIntent,
     );
   }
 
@@ -380,12 +450,13 @@ class OZTransactionOperations {
       invokeArgs,
     );
 
-    return submit(
+    return submitWithIntent(
       hostFunction: hostFunction,
       auth: const <XdrSorobanAuthorizationEntry>[],
       forceMethod: forceMethod,
       resolveContextRuleIds: resolveContextRuleIds,
       cancelToken: cancelToken,
+      mutationIntent: OZMutationIntent.admin,
     );
   }
 
@@ -410,6 +481,10 @@ class OZTransactionOperations {
   /// an External verifier, throw a [SmartAccountValidationException] before
   /// any passkey is asked.
   ///
+  /// Refuses an authorization entry of the smart account that calls a wallet
+  /// mutation function on it; use `adminContractCall` or
+  /// `multiSignerAdminContractCall` for such a call.
+  ///
   /// The deployer keypair signs the transaction for direct RPC submissions
   /// and for relayer Mode 2 (source-account auth present). It is not used
   /// for relayer Mode 1, which lets the relayer supply its own channel
@@ -427,8 +502,30 @@ class OZTransactionOperations {
     OZSubmissionMethod? forceMethod,
     OZResolveContextRuleIds? resolveContextRuleIds,
     dio.CancelToken? cancelToken,
+  }) => submitWithIntent(
+    hostFunction: hostFunction,
+    auth: auth,
+    forceMethod: forceMethod,
+    resolveContextRuleIds: resolveContextRuleIds,
+    cancelToken: cancelToken,
+    mutationIntent: OZMutationIntent.generic,
+  );
+
+  /// Submits [hostFunction] with the given [mutationIntent].
+  @internal
+  Future<OZTransactionResult> submitWithIntent({
+    required XdrHostFunction hostFunction,
+    required List<XdrSorobanAuthorizationEntry> auth,
+    OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
+    dio.CancelToken? cancelToken,
+    required OZMutationIntent mutationIntent,
   }) async {
     _checkCancellation(cancelToken);
+
+    // Snapshot before the first await so caller mutations cannot diverge from
+    // what the guard checks and what gets submitted.
+    final frozenHostFunction = ozCloneHostFunction(hostFunction);
 
     final connected = await _kit.requireConnected();
     final credentialId = connected.credentialId;
@@ -453,7 +550,7 @@ class OZTransactionOperations {
     _checkCancellation(cancelToken);
 
     final operation = InvokeHostFunctionOperation(
-      HostFunction.fromXdr(hostFunction),
+      HostFunction.fromXdr(frozenHostFunction),
       auth: _wrapAuthEntries(auth),
     );
 
@@ -475,6 +572,9 @@ class OZTransactionOperations {
       simulatedAuthEntries: simulatedAuthEntries,
       contractId: contractId,
       credentialId: credentialId,
+      adminHostFunction: mutationIntent == OZMutationIntent.admin
+          ? frozenHostFunction
+          : null,
       resolveContextRuleIds: resolveContextRuleIds,
       cancelToken: cancelToken,
     );
@@ -500,7 +600,7 @@ class OZTransactionOperations {
     // re-simulated transaction reflects the latest sequence number.
     final refreshedDeployer = await _fetchAccount(deployer.accountId);
     final signedOperation = InvokeHostFunctionOperation(
-      HostFunction.fromXdr(hostFunction),
+      HostFunction.fromXdr(frozenHostFunction),
       auth: _wrapAuthEntries(signedAuthEntries),
     );
     final signedTransaction = TransactionBuilder(refreshedDeployer)
@@ -520,7 +620,7 @@ class OZTransactionOperations {
 
     return _submitOrRelay(
       transaction: signedTransaction,
-      hostFunction: hostFunction,
+      hostFunction: frozenHostFunction,
       signedAuthEntries: signedAuthEntries,
       signer: deployer,
       useRelayer: useRelayer,
@@ -610,6 +710,7 @@ class OZTransactionOperations {
     required List<XdrSorobanAuthorizationEntry> simulatedAuthEntries,
     required String contractId,
     required String credentialId,
+    required XdrHostFunction? adminHostFunction,
     required OZResolveContextRuleIds? resolveContextRuleIds,
     required dio.CancelToken? cancelToken,
   }) async {
@@ -621,6 +722,7 @@ class OZTransactionOperations {
       _kit,
       contractId,
       simulatedAuthEntries,
+      adminHostFunction,
     );
     final expiration = signingState.expirationLedger;
 
@@ -713,7 +815,11 @@ class OZTransactionOperations {
 
       final List<int> resolvedContextRuleIds;
       if (resolveContextRuleIds != null) {
-        resolvedContextRuleIds = await resolveContextRuleIds(entry, entryIndex);
+        // Pass a copy so callback mutations cannot alter the signed entry.
+        resolvedContextRuleIds = await resolveContextRuleIds(
+          ozCloneAuthEntry(entry),
+          entryIndex,
+        );
       } else {
         resolvedContextRuleIds = await _kit.contextRuleManager
             .resolveContextRuleIdsForEntry(
@@ -1027,6 +1133,15 @@ class OZTransactionOperations {
 
     _checkCancellation(cancelToken);
 
+    // Check credential addresses and refuse wallet mutations before
+    // _convertAndSignAuthEntries signs with the temporary key.
+    await ozValidateSigningAuthEntries(
+      _kit.config,
+      connected.contractId,
+      simulatedAuthEntries,
+      null,
+    );
+
     final signedAuthEntries = await _convertAndSignAuthEntries(
       authEntries: simulatedAuthEntries,
       tempKeypair: tempKeypair,
@@ -1198,7 +1313,7 @@ class OZTransactionOperations {
               XdrSorobanCredentialsType.SOROBAN_CREDENTIALS_ADDRESS ||
           entry.credentials.discriminant ==
               XdrSorobanCredentialsType.SOROBAN_CREDENTIALS_ADDRESS_V2) {
-        final entryCopy = _cloneAuthEntry(entry);
+        final entryCopy = ozCloneAuthEntry(entry);
         final credentials = _innerAddressCredentialsXdr(entryCopy.credentials);
         if (credentials == null) {
           throw SmartAccountTransactionException.signingFailed(
@@ -1593,9 +1708,9 @@ class OZTransactionOperations {
     return account;
   }
 
-  /// Sets the Soroban transaction data and the auth entries of [simulation]
-  /// on [transaction] and adds its minimum resource fee to the transaction
-  /// fee, each only when the simulation holds it.
+  /// Sets the Soroban transaction data of [simulation] on [transaction] and
+  /// adds its minimum resource fee to the transaction fee, each only when the
+  /// simulation holds it.
   void _applySimulationToTransaction(
     Transaction transaction,
     SimulateTransactionResponse simulation,
@@ -1608,11 +1723,6 @@ class OZTransactionOperations {
     final minResourceFee = simulation.minResourceFee;
     if (minResourceFee != null) {
       transaction.addResourceFee(minResourceFee);
-    }
-
-    final sorobanAuth = simulation.getSorobanAuth();
-    if (sorobanAuth != null) {
-      transaction.setSorobanAuth(sorobanAuth);
     }
   }
 
@@ -1708,17 +1818,6 @@ class OZTransactionOperations {
       ..setRange(0, a.length, a)
       ..setRange(a.length, a.length + b.length, b);
     return out;
-  }
-
-  /// Round-trips an auth entry through XDR so the cloned copy can be safely
-  /// mutated without touching the original.
-  XdrSorobanAuthorizationEntry _cloneAuthEntry(
-    XdrSorobanAuthorizationEntry entry,
-  ) {
-    final stream = XdrDataOutputStream();
-    XdrSorobanAuthorizationEntry.encode(stream, entry);
-    final bytes = Uint8List.fromList(stream.bytes);
-    return XdrSorobanAuthorizationEntry.decode(XdrDataInputStream(bytes));
   }
 
   /// Round-trips a soroban authorized invocation through XDR so the source

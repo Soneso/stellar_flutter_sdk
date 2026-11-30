@@ -405,6 +405,9 @@ class OZExternalSignerManager {
   ///
   /// Throws [SmartAccountSignerNotFound] when no signer is available for [address]
   /// and [SmartAccountTransactionSigningFailed] when the signing operation fails.
+  ///
+  /// This method does not check whether the entry changes the smart account;
+  /// the signing pipelines of the kit make that check.
   Future<OZSignAuthEntryResult> signAuthEntry(
     String address,
     String authEntry,
@@ -576,6 +579,9 @@ class OZExternalSignerManager {
   ///
   /// Throws [SmartAccountInvalidInput] when no signing source is registered;
   /// [SmartAccountTransactionSigningFailed] when the adapter or in-memory keypair fails.
+  ///
+  /// This method does not check whether the entry changes the smart account;
+  /// the signing pipelines of the kit make that check.
   Future<Uint8List> signEd25519AuthDigest({
     required String verifierAddress,
     required Uint8List publicKey,

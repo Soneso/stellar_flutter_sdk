@@ -156,7 +156,7 @@ Future<OZSigningOperationState> _prepareWalletEntry(
   ({FakePipelineKit kit, MockSorobanServer soroban}) h,
 ) => ozPrepareSigningOperation(h.kit, _wallet, <XdrSorobanAuthorizationEntry>[
   _entry(_wallet),
-]);
+], null);
 
 void main() {
   group('scheme tables', () {
@@ -762,6 +762,7 @@ void main() {
                 XdrSorobanCredentialsType.SOROBAN_CREDENTIALS_ADDRESS_V2,
           ),
         ],
+        null,
       );
 
       expect(state.authDigestScheme, OZAuthDigestScheme.preimageV1);
@@ -787,6 +788,7 @@ void main() {
                 .SOROBAN_CREDENTIALS_ADDRESS_WITH_DELEGATES,
           ),
         ],
+        null,
       );
 
       expect(state.authDigestScheme, isNull);
@@ -804,6 +806,7 @@ void main() {
           h.kit,
           _wallet,
           <XdrSorobanAuthorizationEntry>[_entry(_account)],
+          null,
         ),
         throwsA(
           isA<SmartAccountTransactionSubmissionFailed>().having(
@@ -818,11 +821,15 @@ void main() {
 
     test('a refused added signer throws before any read', () async {
       final h = _kit();
+      final entry = _entryAddingContractDelegate();
       await expectLater(
         ozPrepareSigningOperation(
           h.kit,
           _wallet,
-          <XdrSorobanAuthorizationEntry>[_entryAddingContractDelegate()],
+          <XdrSorobanAuthorizationEntry>[entry],
+          XdrHostFunction.forInvokingContractWithArgs(
+            entry.rootInvocation.function.contractFn!,
+          ),
         ),
         throwsA(isA<SmartAccountInvalidAddress>()),
       );

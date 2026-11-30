@@ -144,6 +144,12 @@ void main() {
     timeout: _liveTimeout,
     _codeIdentity,
   );
+
+  test(
+    'admin call renames a rule after the generic call is refused',
+    timeout: _liveTimeout,
+    _adminCallRenamesRule,
+  );
 }
 
 // Cases
@@ -696,6 +702,70 @@ Future<void> _codeIdentity() async {
     expect(acceptingKit.contractId, equals(walletId));
   } finally {
     await acceptingKit.close();
+  }
+}
+
+Future<void> _adminCallRenamesRule() async {
+  final deployer = await _fundedAccount();
+  final kit = _kit(_v080, deployer);
+  try {
+    final publicKey = kit.externalSigners.addEd25519FromRawKey(
+      secretKeyBytes: _randomBytes(32),
+      verifierAddress: _ed25519Verifier,
+    );
+    final walletId = await _deployWallet(
+      deployer,
+      _v080,
+      <OZSmartAccountSigner>[OZExternalSigner(_ed25519Verifier, publicKey)],
+    );
+    await kit.walletOperations.connectToContract(walletId);
+
+    final rules = await kit.contextRuleManager.listContextRules();
+    expect(rules, isNotEmpty);
+    final ruleId = rules.first.id;
+    final args = <XdrSCVal>[
+      XdrSCVal.forU32(ruleId),
+      XdrSCVal.forString('Renamed'),
+    ];
+    final selectedSigners = <OZSelectedSigner>[
+      OZSelectedSignerEd25519(
+        verifierAddress: _ed25519Verifier,
+        publicKey: publicKey,
+      ),
+    ];
+
+    await expectLater(
+      () => kit.multiSignerManager.multiSignerContractCall(
+        target: walletId,
+        targetFn: 'update_context_rule_name',
+        targetArgs: args,
+        selectedSigners: selectedSigners,
+      ),
+      throwsA(
+        isA<SmartAccountInvalidInput>()
+            .having((e) => e.code.code, 'code', 7003)
+            .having(
+              (e) => e.message,
+              'message',
+              'Refusing a smart-account mutation on a generic signing path. '
+                  'Use the dedicated admin signing method.',
+            ),
+      ),
+    );
+
+    final renamed = await kit.multiSignerManager.multiSignerAdminContractCall(
+      target: walletId,
+      targetFn: 'update_context_rule_name',
+      targetArgs: args,
+      selectedSigners: selectedSigners,
+    );
+    _requireSuccess('admin-rename', _v080, walletId, renamed);
+
+    final updated = await kit.contextRuleManager.listContextRules();
+    final renamedRule = updated.singleWhere((rule) => rule.id == ruleId);
+    expect(renamedRule.name, equals('Renamed'));
+  } finally {
+    await kit.close();
   }
 }
 

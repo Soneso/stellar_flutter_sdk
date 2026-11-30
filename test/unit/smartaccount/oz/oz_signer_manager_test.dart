@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_internal_pipeline_interfaces.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_validation.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 import 'mock_oz_multi_signer_manager.dart';
@@ -108,6 +109,8 @@ void main() {
         await mgr.removeSigner(contextRuleId: 0, signerId: 20);
 
         expect(h.txOps.submitCalls.length, 2);
+        expect(h.txOps.submitCalls[0].mutationIntent, OZMutationIntent.admin);
+        expect(h.txOps.submitCalls[1].mutationIntent, OZMutationIntent.admin);
         final first = h.txOps.submitCalls[0].hostFunction.invokeContract!;
         final second = h.txOps.submitCalls[1].hostFunction.invokeContract!;
 
@@ -212,6 +215,10 @@ void main() {
         final h = _buildHarness();
         final mgr = OZSignerManager(h.kit);
         await mgr.addDelegated(contextRuleId: 0, address: _accountAddressA);
+        expect(
+          h.txOps.submitCalls.single.mutationIntent,
+          OZMutationIntent.admin,
+        );
         final args =
             h.txOps.submitCalls.single.hostFunction.invokeContract!.args;
         expect(args[1].vec![0].sym, 'Delegated');
@@ -228,6 +235,10 @@ void main() {
           contextRuleId: 0,
           verifierAddress: _verifierContract,
           publicKey: Uint8List(32),
+        );
+        expect(
+          h.txOps.submitCalls.single.mutationIntent,
+          OZMutationIntent.admin,
         );
         final args =
             h.txOps.submitCalls.single.hostFunction.invokeContract!.args;
@@ -250,6 +261,10 @@ void main() {
           publicKey: pk,
           credentialId: credentialId,
         );
+        expect(
+          h.txOps.submitCalls.single.mutationIntent,
+          OZMutationIntent.admin,
+        );
         final args =
             h.txOps.submitCalls.single.hostFunction.invokeContract!.args;
         expect(args[1].vec![0].sym, 'External');
@@ -264,6 +279,10 @@ void main() {
         final h = _buildHarness();
         final mgr = OZSignerManager(h.kit);
         await mgr.removeSigner(contextRuleId: 9, signerId: 13);
+        expect(
+          h.txOps.submitCalls.single.mutationIntent,
+          OZMutationIntent.admin,
+        );
         final args =
             h.txOps.submitCalls.single.hostFunction.invokeContract!.args;
         expect(args.length, 2);
@@ -392,8 +411,11 @@ void main() {
           }
           final calls = h.txOps.submitCalls;
           if (calls.length != 1 ||
-              !identical(calls.single.resolveContextRuleIds, callback)) {
-            failures.add('${row.key}: submit did not receive the callback');
+              !identical(calls.single.resolveContextRuleIds, callback) ||
+              calls.single.mutationIntent != OZMutationIntent.admin) {
+            failures.add(
+              '${row.key}: submit did not receive the callback and admin intent',
+            );
           }
         }
         expect(
@@ -721,6 +743,7 @@ void main() {
       expect(result.transactionResult.success, isTrue);
       // Verify a CredentialCreated event was emitted.
       expect(txOps.submitCalls, hasLength(1));
+      expect(txOps.submitCalls.single.mutationIntent, OZMutationIntent.admin);
       expect(txOps.submitCalls.single.resolveContextRuleIds, same(callback));
     });
   });
@@ -824,6 +847,10 @@ void main() {
 
       expect(result.success, isTrue);
       expect(mockMulti.submitWithMultipleSignersCalls, hasLength(1));
+      expect(
+        mockMulti.submitWithMultipleSignersCalls.single.mutationIntent,
+        OZMutationIntent.admin,
+      );
     });
 
     test('addDelegated_withSelectedSigners_routesToMultiSigner', () async {
@@ -843,6 +870,10 @@ void main() {
       );
 
       expect(mockMulti.submitWithMultipleSignersCalls, hasLength(1));
+      expect(
+        mockMulti.submitWithMultipleSignersCalls.single.mutationIntent,
+        OZMutationIntent.admin,
+      );
     });
 
     test('addEd25519_withSelectedSigners_routesToMultiSigner', () async {
@@ -863,6 +894,10 @@ void main() {
       );
 
       expect(mockMulti.submitWithMultipleSignersCalls, hasLength(1));
+      expect(
+        mockMulti.submitWithMultipleSignersCalls.single.mutationIntent,
+        OZMutationIntent.admin,
+      );
     });
 
     test(
@@ -881,6 +916,10 @@ void main() {
           signerId: 1,
           selectedSigners: <OZSelectedSigner>[const OZSelectedSignerPasskey()],
           resolveContextRuleIds: callback,
+        );
+        expect(
+          mockMulti.submitWithMultipleSignersCalls.single.mutationIntent,
+          OZMutationIntent.admin,
         );
         expect(
           mockMulti.submitWithMultipleSignersCalls.single.resolveContextRuleIds,

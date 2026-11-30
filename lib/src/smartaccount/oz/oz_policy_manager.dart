@@ -450,6 +450,7 @@ class OZPolicyManager {
       selectedSigners,
       forceMethod,
       resolveContextRuleIds,
+      mutationIntent: OZMutationIntent.admin,
     );
   }
 
@@ -565,6 +566,7 @@ class OZPolicyManager {
       selectedSigners,
       forceMethod,
       resolveContextRuleIds,
+      mutationIntent: OZMutationIntent.admin,
     );
   }
 

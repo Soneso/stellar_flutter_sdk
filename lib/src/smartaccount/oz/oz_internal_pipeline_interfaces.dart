@@ -19,6 +19,7 @@ import 'oz_smart_account_events.dart';
 import 'oz_smart_account_types.dart';
 import 'oz_storage_adapter.dart';
 import 'oz_transaction_operations.dart';
+import 'oz_validation.dart';
 
 // Internal interfaces shared by the operations classes. Not re-exported by
 // the public barrel; imported privately by the operations layer and accessible
@@ -103,6 +104,16 @@ abstract class OZMultiSignerManagerInterface {
     required List<OZSelectedSigner> selectedSigners,
     OZSubmissionMethod? forceMethod,
     OZResolveContextRuleIds? resolveContextRuleIds,
+  });
+
+  /// Submits [hostFunction] under [selectedSigners] with the given
+  /// [mutationIntent].
+  Future<OZTransactionResult> submitWithMultipleSignersWithIntent({
+    required XdrHostFunction hostFunction,
+    required List<OZSelectedSigner> selectedSigners,
+    OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
+    required OZMutationIntent mutationIntent,
   });
 }
 

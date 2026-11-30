@@ -32,8 +32,20 @@ SimulateTransactionResponse _simResponseWithAuthEntry({
   required XdrSorobanAuthorizationEntry entry,
   int? minResourceFee,
 }) {
-  final entryXdr = entry.toBase64EncodedXdrString();
-  final result = SimulateTransactionResult('', <String>[entryXdr]);
+  return _simResponseWithAuthEntries(
+    entries: <XdrSorobanAuthorizationEntry>[entry],
+    minResourceFee: minResourceFee,
+  );
+}
+
+SimulateTransactionResponse _simResponseWithAuthEntries({
+  required List<XdrSorobanAuthorizationEntry> entries,
+  int? minResourceFee,
+}) {
+  final result = SimulateTransactionResult(
+    '',
+    entries.map((e) => e.toBase64EncodedXdrString()).toList(),
+  );
   final r = SimulateTransactionResponse(<String, dynamic>{});
   r.results = <SimulateTransactionResult>[result];
   r.minResourceFee = minResourceFee;
@@ -1408,6 +1420,602 @@ void main() {
         );
       },
     );
+  });
+
+  group('OZMultiSignerManager - wallet mutation guard and submitted auth entries', () {
+    const walletSignerAccount =
+        'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7';
+    final removePolicyArgs = <XdrSCVal>[XdrSCVal.forU32(0), XdrSCVal.forU32(1)];
+    final OZResolveContextRuleIds ruleZero = (_, __) async => <int>[0];
+
+    Future<
+      ({
+        FakePipelineKit kit,
+        MockSorobanServer soroban,
+        RecordingWebAuthnProvider provider,
+        RecordingEd25519Adapter ed25519,
+        _AlwaysSignWallet wallet,
+        KeyPair deployer,
+        OZSelectedSigner selectedSigner,
+      })
+    >
+    signerKindHarness(String signerKind) async {
+      final h = await _harness();
+      final ed25519 = RecordingEd25519Adapter();
+      final wallet = _AlwaysSignWallet(walletSignerAccount);
+      h.kit.setExternalSigners(
+        OZExternalSignerManager(
+          networkPassphrase: Network.TESTNET.networkPassphrase,
+          walletAdapter: wallet,
+          ed25519Adapter: ed25519,
+        ),
+      );
+      final OZSelectedSigner selected;
+      switch (signerKind) {
+        case 'passkey':
+          selected = OZSelectedSignerPasskey(keyData: _passkeyKeyData());
+        case 'ed25519':
+          selected = OZSelectedSignerEd25519(
+            verifierAddress: harnessEd25519Verifier,
+            publicKey: ed25519.publicKey,
+          );
+        case 'wallet':
+          selected = OZSelectedSignerWallet(walletSignerAccount);
+        default:
+          throw StateError('Unknown signerKind: $signerKind');
+      }
+      return (
+        kit: h.kit,
+        soroban: h.soroban,
+        provider: h.provider,
+        ed25519: ed25519,
+        wallet: wallet,
+        deployer: h.deployer,
+        selectedSigner: selected,
+      );
+    }
+
+    for (final signerKind in <String>['passkey', 'ed25519', 'wallet']) {
+      for (final c in guardRefusalCases()) {
+        test(
+          '${c.name}: refused before the $signerKind signer is asked',
+          () async {
+            final h = await signerKindHarness(signerKind);
+            h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
+            h.soroban.simulateResponses.add(
+              _simResponseWithAuthEntries(
+                entries: c.entries,
+                minResourceFee: 100,
+              ),
+            );
+            // A call the preparation lets through reaches the signer and the
+            // send.
+            h.soroban.ledgerEntriesResponses.add(
+              walletInstanceLedgerEntries(_contractA, latestLedger: 1000),
+            );
+            if (signerKind == 'passkey') {
+              h.provider.authenticateResponses.add(_fakeAuthResult());
+            }
+            h.soroban.getAccountResponses.add(
+              _deployerAccount(h.deployer, seq: 2),
+            );
+            h.soroban.simulateResponses.add(
+              _simResponseEmpty(minResourceFee: 120),
+            );
+            h.soroban.sendResponses.add(_sendPending(hash: 'unexpected-send'));
+            h.soroban.pollResponses.add(_txSuccess());
+
+            final manager = OZMultiSignerManager(h.kit);
+            final selectedSigners = <OZSelectedSigner>[h.selectedSigner];
+            await expectLater(
+              () => switch (c.call) {
+                GuardedCall.contractCall => manager.multiSignerContractCall(
+                  target: c.target,
+                  targetFn: c.functionName,
+                  targetArgs: c.args,
+                  selectedSigners: selectedSigners,
+                  resolveContextRuleIds: ruleZero,
+                ),
+                GuardedCall.adminContractCall =>
+                  manager.multiSignerAdminContractCall(
+                    target: c.target,
+                    targetFn: c.functionName,
+                    targetArgs: c.args,
+                    selectedSigners: selectedSigners,
+                    resolveContextRuleIds: ruleZero,
+                  ),
+                GuardedCall.executeAndSubmit =>
+                  manager.multiSignerExecuteAndSubmit(
+                    target: c.target,
+                    targetFn: c.functionName,
+                    targetArgs: c.args,
+                    selectedSigners: selectedSigners,
+                    resolveContextRuleIds: ruleZero,
+                  ),
+                GuardedCall.submit => manager.submitWithMultipleSigners(
+                  hostFunction: harnessInvokeHostFunction(
+                    c.target,
+                    c.functionName,
+                    c.args,
+                  ),
+                  selectedSigners: selectedSigners,
+                  resolveContextRuleIds: ruleZero,
+                ),
+              },
+              throwsA(invalidInputWith(c.message)),
+            );
+            expect(h.provider.authenticateCalls, isEmpty);
+            expect(h.ed25519.digests, isEmpty);
+            expect(h.wallet.signedPreimages, isEmpty);
+            expect(h.soroban.ledgerEntriesCalls, isEmpty);
+            expect(h.soroban.simulateCalls, hasLength(1));
+            expect(h.soroban.sendCalls, isEmpty);
+          },
+        );
+      }
+
+      test(
+        'multiSignerAdminContractCall signs and submits a matching root mutation with $signerKind signer',
+        () async {
+          final h = await signerKindHarness(signerKind);
+          final args = harnessAddSignerArgs();
+          h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
+          h.soroban.simulateResponses.add(
+            _simResponseWithAuthEntry(
+              entry: harnessEntry(
+                address: _contractA,
+                target: _contractA,
+                functionName: 'add_signer',
+                args: args,
+              ),
+              minResourceFee: 100,
+            ),
+          );
+          h.soroban.ledgerEntriesResponses.add(
+            walletInstanceLedgerEntries(_contractA, latestLedger: 1000),
+          );
+          if (signerKind == 'passkey') {
+            h.provider.authenticateResponses.add(_fakeAuthResult());
+          }
+          h.soroban.getAccountResponses.add(
+            _deployerAccount(h.deployer, seq: 2),
+          );
+          h.soroban.simulateResponses.add(
+            _simResponseEmpty(minResourceFee: 120),
+          );
+          h.soroban.sendResponses.add(_sendPending(hash: 'admin-$signerKind'));
+          h.soroban.pollResponses.add(_txSuccess());
+
+          final result = await OZMultiSignerManager(h.kit)
+              .multiSignerAdminContractCall(
+                target: _contractA,
+                targetFn: 'add_signer',
+                targetArgs: args,
+                selectedSigners: <OZSelectedSigner>[h.selectedSigner],
+                resolveContextRuleIds: ruleZero,
+              );
+
+          expect(result.success, isTrue);
+          expect(h.soroban.sendCalls, hasLength(1));
+          switch (signerKind) {
+            case 'passkey':
+              expect(h.provider.authenticateCalls, hasLength(1));
+            case 'ed25519':
+              expect(h.ed25519.digests, hasLength(1));
+            case 'wallet':
+              expect(h.wallet.signedPreimages, hasLength(1));
+          }
+        },
+      );
+    }
+
+    test(
+      'a refused smart-account entry after a foreign wallet-signer entry asks no signer at all',
+      () async {
+        final h = await signerKindHarness('ed25519');
+        final foreignEntry = harnessEntry(
+          address: walletSignerAccount,
+          target: _contractB,
+        );
+        final refusedSmartAccountEntry = harnessEntry(
+          functionName: 'remove_policy',
+          args: <XdrSCVal>[XdrSCVal.forU32(0), XdrSCVal.forU32(1)],
+        );
+        h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
+        h.soroban.simulateResponses.add(
+          _simResponseWithAuthEntries(
+            entries: <XdrSorobanAuthorizationEntry>[
+              foreignEntry,
+              refusedSmartAccountEntry,
+            ],
+            minResourceFee: 100,
+          ),
+        );
+
+        await expectLater(
+          () => OZMultiSignerManager(h.kit).submitWithMultipleSigners(
+            hostFunction: harnessInvokeHostFunction(
+              _contractB,
+              'noop',
+              const <XdrSCVal>[],
+            ),
+            selectedSigners: <OZSelectedSigner>[
+              OZSelectedSignerWallet(walletSignerAccount),
+              h.selectedSigner,
+            ],
+            resolveContextRuleIds: ruleZero,
+          ),
+          throwsA(invalidInputWith(genericMutationRefusal)),
+        );
+        expect(h.wallet.signedPreimages, isEmpty);
+        expect(h.ed25519.digests, isEmpty);
+        expect(h.soroban.ledgerEntriesCalls, isEmpty);
+        expect(h.soroban.simulateCalls, hasLength(1));
+        expect(h.soroban.sendCalls, isEmpty);
+      },
+    );
+
+    for (final (name, entries)
+        in <(String, List<XdrSorobanAuthorizationEntry>)>[
+          (
+            'a non-mutation entry and a matching root',
+            <XdrSorobanAuthorizationEntry>[
+              harnessEntry(target: _contractB, nonce: 1),
+              harnessEntry(
+                functionName: 'remove_policy',
+                args: removePolicyArgs,
+                nonce: 2,
+              ),
+            ],
+          ),
+          (
+            'two matching roots with different nonces',
+            <XdrSorobanAuthorizationEntry>[
+              harnessEntry(
+                functionName: 'remove_policy',
+                args: removePolicyArgs,
+                nonce: 10,
+              ),
+              harnessEntry(
+                functionName: 'remove_policy',
+                args: removePolicyArgs,
+                nonce: 20,
+              ),
+            ],
+          ),
+        ]) {
+      test(
+        'multiSignerAdminContractCall signs both smart-account entries: $name',
+        () async {
+          final h = await signerKindHarness('ed25519');
+          h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
+          h.soroban.simulateResponses.add(
+            _simResponseWithAuthEntries(entries: entries, minResourceFee: 100),
+          );
+          h.soroban.ledgerEntriesResponses.add(
+            walletInstanceLedgerEntries(_contractA, latestLedger: 1000),
+          );
+          h.soroban.getAccountResponses.add(
+            _deployerAccount(h.deployer, seq: 2),
+          );
+          h.soroban.simulateResponses.add(
+            _simResponseEmpty(minResourceFee: 120),
+          );
+          h.soroban.sendResponses.add(_sendPending(hash: 'multi-two-entries'));
+          h.soroban.pollResponses.add(_txSuccess());
+
+          final result = await OZMultiSignerManager(h.kit)
+              .multiSignerAdminContractCall(
+                target: _contractA,
+                targetFn: 'remove_policy',
+                targetArgs: removePolicyArgs,
+                selectedSigners: <OZSelectedSigner>[h.selectedSigner],
+                resolveContextRuleIds: ruleZero,
+              );
+          expect(result.success, isTrue);
+          expect(h.ed25519.digests, hasLength(2));
+          expect(h.soroban.sendCalls, hasLength(1));
+        },
+      );
+    }
+
+    test(
+      'submitWithMultipleSigners passes a source-account entry beside a smart-account entry through unchanged',
+      () async {
+        final h = await signerKindHarness('ed25519');
+        final sourceEntry = XdrSorobanAuthorizationEntry(
+          XdrSorobanCredentials.forSourceAccount(),
+          XdrSorobanAuthorizedInvocation(
+            XdrSorobanAuthorizedFunction.forInvokeContractArgs(
+              XdrInvokeContractArgs(
+                Address.forContractId(_contractB).toXdr(),
+                'noop',
+                const <XdrSCVal>[],
+              ),
+            ),
+            const <XdrSorobanAuthorizedInvocation>[],
+          ),
+        );
+        final sourceXdr = sourceEntry.toBase64EncodedXdrString();
+        h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
+        h.soroban.simulateResponses.add(
+          _simResponseWithAuthEntries(
+            entries: <XdrSorobanAuthorizationEntry>[
+              sourceEntry,
+              harnessEntry(target: _contractB),
+            ],
+            minResourceFee: 100,
+          ),
+        );
+        h.soroban.ledgerEntriesResponses.add(
+          walletInstanceLedgerEntries(_contractA, latestLedger: 1000),
+        );
+        h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
+        h.soroban.simulateResponses.add(_simResponseEmpty(minResourceFee: 120));
+        h.soroban.sendResponses.add(
+          _sendPending(hash: 'multi-source-passthrough'),
+        );
+        h.soroban.pollResponses.add(_txSuccess());
+
+        final result = await OZMultiSignerManager(h.kit)
+            .submitWithMultipleSigners(
+              hostFunction: harnessInvokeHostFunction(
+                _contractB,
+                'noop',
+                const <XdrSCVal>[],
+              ),
+              selectedSigners: <OZSelectedSigner>[h.selectedSigner],
+              resolveContextRuleIds: ruleZero,
+            );
+        expect(result.success, isTrue);
+        final sentAuth = txAuthBase64(
+          h.soroban.sendCalls.single.toEnvelopeXdr(),
+        );
+        expect(sentAuth, hasLength(2));
+        expect(sentAuth[0], equals(sourceXdr));
+      },
+    );
+
+    test(
+      'multiSignerExecuteAndSubmit signs and submits a matching root execute',
+      () async {
+        final h = await signerKindHarness('ed25519');
+        final executeArgs = <XdrSCVal>[
+          XdrSCVal.forAddress(Address.forContractId(_contractB).toXdr()),
+          XdrSCVal.forSymbol('do_work'),
+          XdrSCVal.forVec(<XdrSCVal>[XdrSCVal.forU32(7)]),
+        ];
+        h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
+        h.soroban.simulateResponses.add(
+          _simResponseWithAuthEntry(
+            entry: harnessEntry(functionName: 'execute', args: executeArgs),
+            minResourceFee: 100,
+          ),
+        );
+        h.soroban.ledgerEntriesResponses.add(
+          walletInstanceLedgerEntries(_contractA, latestLedger: 1000),
+        );
+        h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
+        h.soroban.simulateResponses.add(_simResponseEmpty(minResourceFee: 120));
+        h.soroban.sendResponses.add(_sendPending(hash: 'multi-execute-ok'));
+        h.soroban.pollResponses.add(_txSuccess());
+
+        final result = await OZMultiSignerManager(h.kit)
+            .multiSignerExecuteAndSubmit(
+              target: _contractB,
+              targetFn: 'do_work',
+              targetArgs: <XdrSCVal>[XdrSCVal.forU32(7)],
+              selectedSigners: <OZSelectedSigner>[h.selectedSigner],
+              resolveContextRuleIds: ruleZero,
+            );
+        expect(result.success, isTrue);
+        expect(h.soroban.sendCalls, hasLength(1));
+      },
+    );
+
+    test('resolveContextRuleIds mutating the entry it receives does not alter '
+        'the signed or submitted entry', () async {
+      final h = await signerKindHarness('ed25519');
+      final simulatedEntry = harnessEntry(
+        target: _contractB,
+        functionName: 'transfer',
+        args: <XdrSCVal>[XdrSCVal.forU32(42)],
+        nonce: 888,
+      );
+      final expectedCredAddrXdr = simulatedEntry.credentials.address!.address
+          .toBase64EncodedXdrString();
+      final expectedRootXdr = simulatedEntry.rootInvocation
+          .toBase64EncodedXdrString();
+
+      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
+      h.soroban.simulateResponses.add(
+        _simResponseWithAuthEntry(entry: simulatedEntry, minResourceFee: 100),
+      );
+      h.soroban.ledgerEntriesResponses.add(
+        walletInstanceLedgerEntries(_contractA, latestLedger: 5000),
+      );
+      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
+      h.soroban.simulateResponses.add(_simResponseEmpty(minResourceFee: 120));
+      h.soroban.sendResponses.add(_sendPending(hash: 'resolver-copy-multi'));
+      h.soroban.pollResponses.add(_txSuccess());
+
+      final result = await OZMultiSignerManager(h.kit)
+          .submitWithMultipleSigners(
+            hostFunction: XdrHostFunction.forInvokingContractWithArgs(
+              XdrInvokeContractArgs(
+                Address.forContractId(_contractB).toXdr(),
+                'transfer',
+                <XdrSCVal>[XdrSCVal.forU32(42)],
+              ),
+            ),
+            selectedSigners: <OZSelectedSigner>[h.selectedSigner],
+            resolveContextRuleIds: (entry, _) async {
+              entry.rootInvocation.function.contractFn!.args[0] =
+                  XdrSCVal.forU32(9999);
+              return <int>[0];
+            },
+          );
+
+      expect(result.success, isTrue);
+      final submittedEntry = h.soroban.sendCalls.single
+          .toEnvelopeXdr()
+          .v1!
+          .tx
+          .operations
+          .first
+          .body
+          .invokeHostFunctionOp!
+          .auth
+          .single;
+      final creds = submittedEntry.credentials.address!;
+      expect(
+        creds.address.toBase64EncodedXdrString(),
+        equals(expectedCredAddrXdr),
+      );
+      expect(creds.nonce.int64, equals(BigInt.from(888)));
+      expect(
+        submittedEntry.rootInvocation.toBase64EncodedXdrString(),
+        equals(expectedRootXdr),
+      );
+      expect(
+        creds.signatureExpirationLedger.uint32,
+        equals(5000 + h.kit.config.signatureExpirationLedgers),
+      );
+      expect(creds.signature.discriminant, isNot(XdrSCValType.SCV_VOID));
+      final payload = await OZSmartAccountAuth.buildAuthPayloadHash(
+        simulatedEntry,
+        5000 + h.kit.config.signatureExpirationLedgers,
+        Network.TESTNET.networkPassphrase,
+      );
+      expect(
+        h.ed25519.digests.single,
+        equals(IndependentAuthDigest.legacyDigest(payload, <int>[0])),
+        reason: 'The Ed25519 signer signs the digest of the simulated entry',
+      );
+    });
+
+    test('resolveContextRuleIds mutating the caller hostFunction argument list '
+        'does not alter the submitted operation', () async {
+      final h = await signerKindHarness('ed25519');
+      final mutableArgs = <XdrSCVal>[XdrSCVal.forU32(10)];
+      final hostFunction = XdrHostFunction.forInvokingContractWithArgs(
+        XdrInvokeContractArgs(
+          Address.forContractId(_contractB).toXdr(),
+          'transfer',
+          mutableArgs,
+        ),
+      );
+      final originalHostFnXdr = hostFunction.toBase64EncodedXdrString();
+
+      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
+      h.soroban.simulateResponses.add(
+        _simResponseWithAuthEntry(
+          entry: harnessEntry(
+            target: _contractB,
+            functionName: 'transfer',
+            args: <XdrSCVal>[XdrSCVal.forU32(10)],
+          ),
+          minResourceFee: 100,
+        ),
+      );
+      h.soroban.ledgerEntriesResponses.add(
+        walletInstanceLedgerEntries(_contractA, latestLedger: 1000),
+      );
+      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
+      h.soroban.simulateResponses.add(_simResponseEmpty(minResourceFee: 120));
+      h.soroban.sendResponses.add(_sendPending(hash: 'host-freeze-multi'));
+      h.soroban.pollResponses.add(_txSuccess());
+
+      final result = await OZMultiSignerManager(h.kit)
+          .submitWithMultipleSigners(
+            hostFunction: hostFunction,
+            selectedSigners: <OZSelectedSigner>[h.selectedSigner],
+            resolveContextRuleIds: (_, __) async {
+              mutableArgs[0] = XdrSCVal.forU32(999);
+              mutableArgs.add(XdrSCVal.forU32(1000));
+              return <int>[0];
+            },
+          );
+
+      expect(result.success, isTrue);
+      final submittedHostFn = h.soroban.sendCalls.single
+          .toEnvelopeXdr()
+          .v1!
+          .tx
+          .operations
+          .first
+          .body
+          .invokeHostFunctionOp!
+          .function;
+      expect(
+        submittedHostFn.toBase64EncodedXdrString(),
+        equals(originalHostFnXdr),
+      );
+    });
+
+    for (final reSimKind in <String>['another entry', 'no entries']) {
+      test(
+        'submitWithMultipleSigners keeps signed auth entries when re-simulation returns $reSimKind',
+        () async {
+          final h = await _harness();
+          h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
+          h.soroban.simulateResponses.add(
+            _simResponseWithAuthEntry(
+              entry: _makeAddressCredsEntry(_contractA),
+              minResourceFee: 100,
+            ),
+          );
+          h.soroban.ledgerEntriesResponses.add(
+            walletInstanceLedgerEntries(_contractA, latestLedger: 1000),
+          );
+          h.provider.authenticateResponses.add(_fakeAuthResult());
+          h.soroban.getAccountResponses.add(
+            _deployerAccount(h.deployer, seq: 2),
+          );
+
+          late List<String> signedAuthXdr;
+          final reSimResponse = reSimKind == 'another entry'
+              ? _simResponseWithAuthEntry(
+                  entry: _makeAddressCredsEntry(_contractB),
+                  minResourceFee: 200,
+                )
+              : _simResponseWithAuthEntries(
+                  entries: const <XdrSorobanAuthorizationEntry>[],
+                  minResourceFee: 200,
+                );
+          h.soroban.simulateResponses.add(() {
+            signedAuthXdr = txAuthBase64(
+              h.soroban.simulateCalls.last.transaction.toEnvelopeXdr(),
+            );
+            return reSimResponse;
+          });
+          h.soroban.sendResponses.add(_sendPending(hash: 'signed-auth-multi'));
+          h.soroban.pollResponses.add(_txSuccess());
+
+          final result = await OZMultiSignerManager(h.kit)
+              .submitWithMultipleSigners(
+                hostFunction: XdrHostFunction.forInvokingContractWithArgs(
+                  XdrInvokeContractArgs(
+                    Address.forContractId(_contractB).toXdr(),
+                    'vote',
+                    const <XdrSCVal>[],
+                  ),
+                ),
+                selectedSigners: <OZSelectedSigner>[
+                  OZSelectedSignerPasskey(keyData: _passkeyKeyData()),
+                ],
+              );
+
+          expect(result.success, isTrue);
+          expect(h.soroban.sendCalls, hasLength(1));
+          expect(signedAuthXdr, hasLength(1));
+          expect(
+            txAuthBase64(h.soroban.sendCalls.single.toEnvelopeXdr()),
+            equals(signedAuthXdr),
+          );
+        },
+      );
+    }
   });
 }
 
