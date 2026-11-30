@@ -1415,24 +1415,29 @@ When the smart account contract rejects a call in simulation, `SmartAccountTrans
 ### Handling pattern
 
 ```dart
-// From your app: kit (OZSmartAccountKit)
-try {
-  final res = await kit.policyManager.addSimpleThreshold(
-    contextRuleId: 0,
-    policyAddress: 'CAZJ3UVRY3R3S5C5BH32GMYBRSN23N75ZEEXEOLXOUUAHDFIMVP4AXUC',
-    threshold: 2,
-  );
-  if (!res.success) print('submit failed: ${res.error}');
-} on SmartAccountTransactionSimulationFailed catch (e) {
-  print('simulation failed: $e'); // message carries the contract error code when one is reported
-} on SmartAccountInvalidInput catch (e) {
-  print('client-side validation: ${e.message}');
-} on SmartAccountWalletNotConnected {
-  print('call connectWallet() first');
+import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+
+Future<void> addThreshold(OZSmartAccountKit kit) async {
+  try {
+    final res = await kit.policyManager.addSimpleThreshold(
+      contextRuleId: 0,
+      policyAddress: 'CAZJ3UVRY3R3S5C5BH32GMYBRSN23N75ZEEXEOLXOUUAHDFIMVP4AXUC',
+      threshold: 2,
+    );
+    if (!res.success) print('submit failed: ${res.error}');
+  } on SmartAccountTransactionSimulationFailed catch (e) {
+    print('simulation failed: $e'); // message carries the contract error code when one is reported
+  } on SmartAccountInvalidInput catch (e) {
+    print('client-side validation: ${e.message}');
+  } on SmartAccountWalletNotConnected {
+    print('call connectWallet() first');
+  } on SmartAccountWalletCodeNotAccepted catch (e) {
+    print('wallet runs code ${e.actualWasmHash ?? 'none'} that the app does not accept');
+  }
 }
 ```
 
-`SmartAccountTransactionSimulationFailed`, `SmartAccountTransactionSubmissionFailed`, `SmartAccountInvalidInput`, `SmartAccountInvalidAddress`, `SmartAccountInvalidAmount`, and `SmartAccountWalletNotConnected` are concrete exception subtypes (not factory methods). Catch the sealed bases `SmartAccountTransactionException` / `SmartAccountValidationException` / `SmartAccountWalletException` for broader handling.
+`SmartAccountTransactionSimulationFailed`, `SmartAccountTransactionSubmissionFailed`, `SmartAccountInvalidInput`, `SmartAccountInvalidAddress`, `SmartAccountInvalidAmount`, `SmartAccountWalletNotConnected`, and `SmartAccountWalletCodeNotAccepted` are concrete exception subtypes (not factory methods). The signing step throws `SmartAccountWalletCodeNotAccepted` when the wallet runs code that is not in `acceptedWasmHashes`: see [Accepted account builds](./smart_accounts.md#accepted-account-builds). Catch the sealed bases `SmartAccountTransactionException` / `SmartAccountValidationException` / `SmartAccountWalletException` for broader handling.
 
 ### BigInt for i128
 

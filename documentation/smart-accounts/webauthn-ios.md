@@ -29,6 +29,8 @@ final config = OZSmartAccountConfig(
 );
 ```
 
+The hash in `accountWasmHash` needs a digest scheme, from the built-in table or from `authDigestSchemes`: see [Accepted account builds](README.md#accepted-account-builds).
+
 ## Step 2: `PlatformWebAuthnProvider` parameters
 
 | Parameter | Type | Default | Description |

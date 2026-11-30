@@ -192,6 +192,8 @@ if (result.success) {
 await kit.disconnect();
 ```
 
+The hash in `accountWasmHash` needs a digest scheme, from the built-in table or from `authDigestSchemes`: see [Accepted account builds](#accepted-account-builds).
+
 The example above wires the mobile adapters (`PlatformWebAuthnProvider` + `OZPlatformStorageAdapter`). On web, swap them for the browser equivalents (`BrowserWebAuthnProvider` + `OZIndexedDBStorageAdapter`); see [Sub-pages](#sub-pages) for per-platform setup.
 
 ### Reconnecting to an Existing Wallet
@@ -240,6 +242,8 @@ switch (result) {
 }
 ```
 
+A connect throws `SmartAccountWalletCodeNotAccepted` before the kit connects when the wallet runs code that is not in [`acceptedWasmHashes`](#accepted-account-builds), and removes the stored session of that wallet. A session restore does not throw for such a wallet: it clears the stored session, so Phase 1 returns `null` and Phase 2 goes on to the WebAuthn prompt.
+
 Force fresh authentication when needed (e.g., before sensitive
 operations):
 
@@ -276,6 +280,8 @@ final headless =
 // Emits OZSmartAccountEventHeadlessConnected; afterwards
 // kit.isHeadless == true and kit.credentialId == null.
 ```
+
+`connectToContract` throws `SmartAccountWalletCodeNotAccepted` before the kit connects when the contract runs code that is not in [`acceptedWasmHashes`](#accepted-account-builds).
 
 ### Retrying Failed Deployments
 
@@ -452,7 +458,8 @@ the rest have defaults. The constructor validates inputs and throws
 | `externalWallet` | `OZExternalWalletAdapter?` | `null` | Wallet adapter (e.g., Freighter, Lobstr) backing the adapter custody model for `OZSelectedSignerWallet` signers. The kit injects it into `kit.externalSigners`. |
 | `externalEd25519Adapter` | `OZExternalEd25519SignerAdapter?` | `null` | Ed25519 adapter (hardware wallet, HSM, remote signing service) backing the adapter custody model for `OZSelectedSignerEd25519` signers. The kit injects it into `kit.externalSigners`. |
 | `maxContextRuleScanId` | `int` | `50` | Upper bound on the context-rule IDs scanned when listing rules without an explicit scan limit. Must be `>= 0`. |
-| `authDigestSchemes` | `Map<String, OZAuthDigestScheme>` | `{}` | Account WASM hashes (64 hex characters) mapped to the digest their `__check_auth` checks. Built in, the stellar-accounts 0.8.0 build `c514d35e...` maps to `OZAuthDigestScheme.preimageV1`; an entry here takes precedence, and every other hash signs `OZAuthDigestScheme.legacyConcat`. See [Uploading your own WASM](#uploading-your-own-wasm). |
+| `authDigestSchemes` | `Map<String, OZAuthDigestScheme>` | `{}` | Account WASM hashes (64 hex characters) mapped to the digest their `__check_auth` checks. An entry here takes precedence over the built-in table, and every accepted hash needs a scheme from one of them: see [Accepted account builds](#accepted-account-builds). |
+| `acceptedWasmHashes` | `List<String>?` | `null` (`accountWasmHash` alone) | The account builds the kit connects to, as WASM hashes (64 hex characters, any case). A list must contain `accountWasmHash`. See [Accepted account builds](#accepted-account-builds). |
 
 ### Builder Pattern
 
@@ -472,6 +479,59 @@ final config = OZSmartAccountConfig.builder(
     .storage(myStorageAdapter)
     .externalWallet(myExternalWallet)
     .build();
+```
+
+### Accepted account builds
+
+A smart account is a contract, and the WASM hash of its instance names the code it runs. The kit signs with the digest scheme of that code and trusts its `__check_auth`, so an app pins the builds it knows. A connect to an existing wallet that runs other code is refused before the kit connects, and no signer is asked for such a wallet.
+
+`acceptedWasmHashes` lists the accepted builds as WASM hashes (64 hex characters, any case). By default it holds `accountWasmHash` alone, the build the kit deploys. To connect to wallets of more builds, list every hash, `accountWasmHash` included:
+
+```dart
+import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+
+// Deploys stellar-accounts 0.8.0 wallets and connects to existing
+// stellar-accounts 0.7.3 wallets.
+final config = OZSmartAccountConfig(
+  rpcUrl: 'https://soroban-testnet.stellar.org',
+  networkPassphrase: Network.TESTNET.networkPassphrase,
+  accountWasmHash:
+      'c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1',
+  webauthnVerifierAddress:
+      'CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY',
+  acceptedWasmHashes: const <String>[
+    'c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1',
+    '203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f',
+  ],
+);
+```
+
+Every accepted hash needs a digest scheme, `accountWasmHash` included. The built-in table holds three builds:
+
+| Build | WASM hash | Digest scheme |
+|---|---|---|
+| stellar-contracts 1e513890 | `1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a` | `OZAuthDigestScheme.legacyConcat` |
+| stellar-accounts 0.7.3 | `203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f` | `OZAuthDigestScheme.legacyConcat` |
+| stellar-accounts 0.8.0 | `c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1` | `OZAuthDigestScheme.preimageV1` |
+
+Map an own build in `authDigestSchemes` to the scheme its `__check_auth` checks. With a wrong scheme the signers sign, and then the contract rejects the authorization. No hash signs with a default scheme: the config throws `SmartAccountInvalidConfig` at construction for an accepted hash without one.
+
+A refused wallet throws `SmartAccountWalletCodeNotAccepted` (code 2005). Do not retry it: show the user that the wallet runs code the app does not know. If you upgraded the wallets on purpose, add the hash from `actualWasmHash` to `acceptedWasmHashes`, and map an own build in `authDigestSchemes`. A connect with the passkey prompt needs a kit whose config also sets `webauthnProvider`. With such a kit, the connect handles the error like this:
+
+```dart
+import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+
+Future<void> connect(OZSmartAccountKit kit) async {
+  try {
+    await kit.walletOperations.connectWallet(
+      options: const OZConnectWalletOptions(prompt: true),
+    );
+  } on SmartAccountWalletCodeNotAccepted catch (e) {
+    // A retry meets the same code, so tell the user.
+    print('Wallet ${e.contractId} runs ${e.actualWasmHash ?? 'no WASM code'}, '
+        'which this app does not accept.');
+  }
+}
 ```
 
 ## Testnet contract addresses
@@ -504,7 +564,7 @@ stellar contract upload \
   --wasm target/wasm32v1-none/release/multisig_account_example.wasm
 ```
 
-The command prints a hex string. Use it as `accountWasmHash` in your `OZSmartAccountConfig`. A stellar-accounts 0.8 build whose hash is not `c514d35e...` also needs that hash mapped to `OZAuthDigestScheme.preimageV1` in `authDigestSchemes`, or the contract rejects every authorization after the signers have signed.
+The command prints a hex string. Use it as `accountWasmHash` in your `OZSmartAccountConfig`. Unless the hash is in the built-in table, map it in `authDigestSchemes` to the digest scheme its build checks: see [Accepted account builds](#accepted-account-builds).
 
 ## How wallet deployment works
 
