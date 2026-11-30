@@ -6,6 +6,7 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart' as dio;
+import 'package:flutter_test/flutter_test.dart' show Matcher, isA;
 import 'package:stellar_flutter_sdk/src/account.dart';
 import 'package:stellar_flutter_sdk/src/key_pair.dart';
 import 'package:stellar_flutter_sdk/src/network.dart';
@@ -791,6 +792,33 @@ Object ledgerEntryDataDecodeError(String entryXdr) {
     return e;
   }
   throw StateError('$entryXdr decodes as ledger entry data');
+}
+
+/// Matches the error a connect throws when the instance entry [entryXdr] of
+/// [contractId] does not decode: a [SmartAccountTransactionSubmissionFailed]
+/// with the lookup message, whose cause is the decoder's own error.
+Matcher instanceEntryDecodeFailed(String contractId, String entryXdr) {
+  final decodeError = ledgerEntryDataDecodeError(entryXdr);
+  return isA<SmartAccountTransactionSubmissionFailed>()
+      .having(
+        (e) => e.code,
+        'code',
+        SmartAccountErrorCode.transactionSubmissionFailed,
+      )
+      .having(
+        (e) => e.message,
+        'message',
+        'Transaction submission failed: '
+            'Contract lookup failed for $contractId: '
+            'failed to decode the instance entry',
+      )
+      .having(
+        (e) => e.cause,
+        'cause',
+        isA<Object>()
+            .having((c) => c.runtimeType, 'type', decodeError.runtimeType)
+            .having((c) => '$c', 'text', '$decodeError'),
+      );
 }
 
 /// The answer to the instance read a signing operation makes for the wallet

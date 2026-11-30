@@ -417,7 +417,8 @@ class OZWalletOperations {
   ///
   /// Throws [SmartAccountWalletCodeNotAccepted] if the deployed account runs
   /// code that is not in `acceptedWasmHashes`; checked when funding waits for
-  /// the deployed instance.
+  /// the deployed instance. Throws [SmartAccountTransactionSubmissionFailed]
+  /// if that instance entry cannot be decoded.
   Future<OZCreateWalletResult> createWallet({
     String userName = 'Smart Account User',
     bool autoSubmit = false,
@@ -651,7 +652,9 @@ class OZWalletOperations {
   /// Throws [SmartAccountWalletCodeNotAccepted] if the smart account runs code
   /// that is not in `acceptedWasmHashes`, or no WASM code. A session restore
   /// does not throw in that case: it clears the stored session and continues
-  /// as for a wallet that is not on-chain.
+  /// as for a wallet that is not on-chain. Throws
+  /// [SmartAccountTransactionSubmissionFailed] if the instance entry cannot be
+  /// decoded; a session restore propagates it and keeps the stored session.
   Future<OZConnectWalletResult?> connectWallet({
     OZConnectWalletOptions options = const OZConnectWalletOptions(),
     dio.CancelToken? cancelToken,
@@ -829,7 +832,8 @@ class OZWalletOperations {
   /// C-address, and [SmartAccountWalletException.notFound] when no contract
   /// exists at [contractId]. Throws [SmartAccountWalletCodeNotAccepted] if the
   /// smart account runs code that is not in `acceptedWasmHashes`, or no WASM
-  /// code.
+  /// code. Throws [SmartAccountTransactionSubmissionFailed] if the instance
+  /// entry cannot be decoded.
   Future<OZConnectToContractResult> connectToContract(
     String contractId, {
     dio.CancelToken? cancelToken,
@@ -1089,7 +1093,8 @@ class OZWalletOperations {
   ///
   /// Throws [SmartAccountWalletCodeNotAccepted] if the deployed account runs
   /// code that is not in `acceptedWasmHashes`; checked when funding waits for
-  /// the deployed instance.
+  /// the deployed instance. Throws [SmartAccountTransactionSubmissionFailed]
+  /// if that instance entry cannot be decoded.
   Future<OZDeployPendingResult> deployPendingCredential({
     required String credentialId,
     bool autoSubmit = true,
@@ -1496,13 +1501,23 @@ class OZWalletOperations {
 
   /// Checks the code of the instance entry. On a refusal it disconnects the
   /// kit from the contract and removes its stored session. A decode failure
-  /// propagates: it says nothing about the code.
+  /// throws [SmartAccountTransactionSubmissionFailed] with the decoder error as
+  /// cause without disconnecting or removing a stored session: it says nothing
+  /// about the code.
   Future<void> _requireAcceptedWalletCode(
     String contractId,
     LedgerEntry instanceEntry,
   ) async {
-    final executable =
-        instanceEntry.ledgerEntryDataXdr.contractData?.val.instance?.executable;
+    final XdrLedgerEntryData data;
+    try {
+      data = instanceEntry.ledgerEntryDataXdr;
+    } catch (e) {
+      throw SmartAccountTransactionException.submissionFailed(
+        'Contract lookup failed for $contractId: failed to decode the instance entry',
+        cause: e,
+      );
+    }
+    final executable = data.contractData?.val.instance?.executable;
     try {
       ozCheckAcceptedWalletCode(_kit.config, contractId, executable);
     } on SmartAccountWalletCodeNotAccepted {

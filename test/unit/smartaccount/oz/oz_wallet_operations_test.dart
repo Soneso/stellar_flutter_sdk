@@ -871,10 +871,9 @@ void main() {
     );
 
     test(
-      'validSession_undecodableInstanceEntry_propagatesErrorAndKeepsSession',
+      'validSession_undecodableInstanceEntry_throwsSubmissionFailedAndKeepsSession',
       () async {
         const undecodableEntry = 'AAAAYw==';
-        final decodeError = ledgerEntryDataDecodeError(undecodableEntry);
         final storage = OZInMemoryStorageAdapter();
         final now = DateTime.now().millisecondsSinceEpoch;
         await storage.saveSession(
@@ -895,20 +894,21 @@ void main() {
         );
 
         final kit = FakePipelineKit(storage: storage, sorobanServer: mock);
+        final events = <OZSmartAccountEvent>[];
+        kit.events.addListener(events.add);
         final ops = OZWalletOperations(kit);
 
         await expectLater(
           () => ops.connectWallet(),
-          throwsA(
-            allOf(
-              isNot(isA<SmartAccountWalletException>()),
-              isA<Object>()
-                  .having((e) => e.runtimeType, 'type', decodeError.runtimeType)
-                  .having((e) => '$e', 'text', '$decodeError'),
-            ),
-          ),
+          throwsA(instanceEntryDecodeFailed(_contractA, undecodableEntry)),
         );
         expect((await storage.getSession())?.contractId, equals(_contractA));
+        expect(kit.isConnected, isFalse);
+        expect(kit.contractId, isNull);
+        expect(kit.credentialId, isNull);
+        expect(kit.droppedRefusedWallets, isEmpty);
+        expect(kit.removedSessionForCalls, isEmpty);
+        expect(events, isEmpty);
       },
     );
 
@@ -1079,6 +1079,124 @@ void main() {
         throwsA(isA<SmartAccountWalletNotFound>()),
       );
     });
+
+    test(
+      'storedCredential_explicitCredentialId_undecodableInstanceEntry_throwsSubmissionFailedWithoutConnecting',
+      () async {
+        const undecodableEntry = 'AAAAYw==';
+        final credentials = StubCredentialManager();
+        final pk = _bytes(65);
+        pk[0] = 0x04;
+        await credentials.createPendingCredential(
+          credentialId: _credentialId,
+          publicKey: pk,
+          contractId: _contractA,
+        );
+
+        final storage = OZInMemoryStorageAdapter();
+        final now = DateTime.now().millisecondsSinceEpoch;
+        await storage.saveSession(
+          OZStoredSession(
+            credentialId: _credentialId,
+            contractId: _contractA,
+            connectedAt: now,
+            expiresAt: now + 60000,
+          ),
+        );
+
+        final mock = MockSorobanServer()
+          ..getContractDataResponses.add(
+            rawWalletInstanceLedgerEntries(
+              _contractA,
+              undecodableEntry,
+            ).entries!.single,
+          );
+
+        final kit = FakePipelineKit(
+          config: _configWithoutProvider(),
+          storage: storage,
+          sorobanServer: mock,
+          credentialManager: credentials,
+        );
+        final events = <OZSmartAccountEvent>[];
+        kit.events.addListener(events.add);
+        final ops = OZWalletOperations(kit);
+
+        await expectLater(
+          () => ops.connectWallet(
+            options: const OZConnectWalletOptions(credentialId: _credentialId),
+          ),
+          throwsA(instanceEntryDecodeFailed(_contractA, undecodableEntry)),
+        );
+        expect(kit.isConnected, isFalse);
+        expect(kit.contractId, isNull);
+        expect(kit.credentialId, isNull);
+        expect((await storage.getSession())?.contractId, equals(_contractA));
+        expect(credentials.deletedCredentialIds, isEmpty);
+        expect(kit.droppedRefusedWallets, isEmpty);
+        expect(events, isEmpty);
+      },
+    );
+
+    test(
+      'storedCredential_prompt_undecodableInstanceEntry_throwsSubmissionFailedWithoutConnecting',
+      () async {
+        const undecodableEntry = 'AAA=';
+        final credentials = StubCredentialManager();
+        final pk = _bytes(65);
+        pk[0] = 0x04;
+        await credentials.createPendingCredential(
+          credentialId: _credentialId,
+          publicKey: pk,
+          contractId: _contractA,
+        );
+
+        final provider = RecordingWebAuthnProvider();
+        final credIdBytes = base64Url.decode(
+          base64Url.normalize(_credentialId),
+        );
+        // The connect reads only the credential ID of the assertion.
+        provider.authenticateResponses.add(
+          WebAuthnAuthenticationResult(
+            credentialId: credIdBytes,
+            authenticatorData: Uint8List(0),
+            clientDataJSON: Uint8List(0),
+            signature: Uint8List(0),
+          ),
+        );
+
+        final mock = MockSorobanServer()
+          ..getContractDataResponses.add(
+            rawWalletInstanceLedgerEntries(
+              _contractA,
+              undecodableEntry,
+            ).entries!.single,
+          );
+
+        final kit = FakePipelineKit(
+          config: _configWithoutProvider().copyWith(webauthnProvider: provider),
+          sorobanServer: mock,
+          credentialManager: credentials,
+        );
+        final events = <OZSmartAccountEvent>[];
+        kit.events.addListener(events.add);
+        final ops = OZWalletOperations(kit);
+
+        await expectLater(
+          () => ops.connectWallet(
+            options: const OZConnectWalletOptions(prompt: true),
+          ),
+          throwsA(instanceEntryDecodeFailed(_contractA, undecodableEntry)),
+        );
+        expect(await kit.getStorage().getSession(), isNull);
+        expect(kit.isConnected, isFalse);
+        expect(kit.contractId, isNull);
+        expect(kit.credentialId, isNull);
+        expect(credentials.deletedCredentialIds, isEmpty);
+        expect(kit.droppedRefusedWallets, isEmpty);
+        expect(events, isEmpty);
+      },
+    );
   });
 
   // -------------------------------------------------------------------------

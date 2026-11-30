@@ -583,10 +583,9 @@ void main() {
       );
 
       test(
-        'undecodable instance entry on A propagates error and keeps connection and session',
+        'undecodable instance entry on A throws submissionFailed and keeps connection and session',
         () async {
           const undecodableEntry = 'AAAAYw==';
-          final decodeError = ledgerEntryDataDecodeError(undecodableEntry);
           final soroban = MockSorobanServer()
             ..getContractDataResponses.add(
               rawWalletInstanceLedgerEntries(
@@ -601,25 +600,68 @@ void main() {
             credentialId: 'cred-1',
             contractId: _contractA,
           );
+          final events = <OZSmartAccountEvent>[];
+          kit.events.addListener(events.add);
           await expectLater(
             () => kit.walletOperations.connectToContract(_contractA),
-            throwsA(
-              allOf(
-                isNot(isA<SmartAccountWalletException>()),
-                isA<Object>()
-                    .having(
-                      (e) => e.runtimeType,
-                      'type',
-                      decodeError.runtimeType,
-                    )
-                    .having((e) => '$e', 'text', '$decodeError'),
-              ),
-            ),
+            throwsA(instanceEntryDecodeFailed(_contractA, undecodableEntry)),
           );
           expect(kit.isConnected, isTrue);
           expect(kit.contractId, equals(_contractA));
+          expect(kit.credentialId, equals('cred-1'));
+          expect(kit.isHeadless, isFalse);
           expect((await storage.getSession())?.contractId, equals(_contractA));
+          expect(events, isEmpty);
           await kit.close();
+        },
+      );
+
+      test(
+        'fresh kit: undecodable instance entry on A throws submissionFailed without connecting or removing session',
+        () async {
+          // Each input makes the decoder throw a different error type.
+          for (final (input, undecodableEntry, decoderError)
+              in <(String, String, Matcher)>[
+                (
+                  'unknown XDR discriminant',
+                  'AAAAYw==',
+                  allOf(isA<Exception>(), isNot(isA<FormatException>())),
+                ),
+                ('truncated XDR', 'AAA=', isA<RangeError>()),
+                ('invalid Base64', 'not-base64!', isA<FormatException>()),
+              ]) {
+            expect(
+              ledgerEntryDataDecodeError(undecodableEntry),
+              decoderError,
+              reason: input,
+            );
+            final soroban = MockSorobanServer()
+              ..getContractDataResponses.add(
+                rawWalletInstanceLedgerEntries(
+                  _contractA,
+                  undecodableEntry,
+                ).entries!.single,
+              );
+            final storage = OZInMemoryStorageAdapter();
+            await storage.saveSession(sessionFor(_contractA));
+            final kit = buildRealKit(soroban, storage);
+            final events = <OZSmartAccountEvent>[];
+            kit.events.addListener(events.add);
+            await expectLater(
+              () => kit.walletOperations.connectToContract(_contractA),
+              throwsA(instanceEntryDecodeFailed(_contractA, undecodableEntry)),
+              reason: input,
+            );
+            expect(kit.isConnected, isFalse);
+            expect(kit.contractId, isNull);
+            expect(kit.credentialId, isNull);
+            expect(
+              (await storage.getSession())?.contractId,
+              equals(_contractA),
+            );
+            expect(events, isEmpty, reason: input);
+            await kit.close();
+          }
         },
       );
 
