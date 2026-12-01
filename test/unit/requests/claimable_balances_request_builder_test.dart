@@ -389,7 +389,10 @@ void main() {
     final issuer = 'GBVOL67TMUQBGL4TZYNMY3ZQ5WGQYFPFD5VJRWXR72VA33VFNL225PL5';
     final claimant = 'GCDNJUBQSX7AJWLJACMJ7I4BC3Z47BQUTMHEICZLE6MU4KQBRYG5JY6B';
     final balanceRecord = {
+      'paging_token': '123-balance',
       '_links': {
+        'transactions': {'href': '/balance/transactions'},
+        'operations': {'href': '/balance/operations'},
         'self': {'href': 'x'},
       },
       'id': balanceId,

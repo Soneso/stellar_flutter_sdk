@@ -13,11 +13,11 @@ abstract class TrustlineAuthorizationResponse extends EffectResponse {
   /// The account that created the trustline
   String trustor;
 
-  /// The type of asset being trusted ('native', 'credit_alphanum4', or 'credit_alphanum12')
+  /// The type of asset being trusted ('credit_alphanum4' or 'credit_alphanum12')
   String assetType;
 
-  /// Asset code (e.g., 'USD', 'EUR'), null for native XLM
-  String? assetCode;
+  /// Asset code (e.g., 'USD', 'EUR')
+  String assetCode;
 
   /// Creates a [TrustlineAuthorizationResponse] with trustor, asset details and effect details.
   TrustlineAuthorizationResponse(
@@ -467,14 +467,14 @@ class TrustLineFlagsUpdatedEffectResponse extends EffectResponse {
   /// The account that holds the trustline
   String trustor;
 
-  /// The type of asset ('native', 'credit_alphanum4', or 'credit_alphanum12')
+  /// The type of asset ('credit_alphanum4' or 'credit_alphanum12')
   String assetType;
 
-  /// Asset code (e.g., 'USD', 'EUR'), null for native XLM
-  String? assetCode;
+  /// Asset code (e.g., 'USD', 'EUR')
+  String assetCode;
 
-  /// Asset issuer account ID, null for native XLM
-  String? assetIssuer;
+  /// Asset issuer account ID
+  String assetIssuer;
 
   /// Whether the trustline is fully authorized to hold and receive the asset
   bool? authorizedFlag;

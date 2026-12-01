@@ -170,7 +170,7 @@ class OperationsRequestBuilder extends RequestBuilder {
   ///   print('Operation type: ${operation.type}');
   /// }
   /// // Get next page
-  /// if (page.links.next != null) {
+  /// if (page.records.isNotEmpty) {
   ///   final nextPage = await sdk.operations.forAccount('account_id').cursor(page.records.last.pagingToken).execute();
   /// }
   /// ```

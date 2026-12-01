@@ -123,7 +123,10 @@ void main() {
       expect(page.records[0], isA<CreateAccountOperationResponse>());
       expect(page.records[1], isA<PaymentOperationResponse>());
       expect(page.links, isNotNull);
-      expect(page.links!.next, isNotNull);
+      expect(
+        page.links!.next.href,
+        'https://horizon-testnet.stellar.org/operations?cursor=next',
+      );
     });
 
     test('forAccount sets correct path segments', () {

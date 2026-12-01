@@ -17,9 +17,11 @@ import 'response.dart';
 /// - [pagingToken]: Cursor for pagination
 /// - [prevHash]: Hash of the previous ledger
 /// - [successfulTransactionCount]: Number of successful transactions in this ledger
-/// - [failedTransactionCount]: Number of failed transactions in this ledger
+/// - [failedTransactionCount]: Number of failed transactions, or null when
+///   Horizon has no stored count
 /// - [operationCount]: Total number of operations in successful transactions
-/// - [txSetOperationCount]: Total number of operations in the transaction set
+/// - [txSetOperationCount]: Operations in the transaction set, or null when
+///   Horizon has no stored count
 /// - [closedAt]: ISO 8601 timestamp when this ledger closed
 /// - [totalCoins]: Total XLM in circulation (in lumens)
 /// - [feePool]: Total XLM available in the fee pool (in lumens)
@@ -62,14 +64,14 @@ class LedgerResponse extends Response {
   /// Number of successful transactions in this ledger
   int successfulTransactionCount;
 
-  /// Number of failed transactions in this ledger
-  int failedTransactionCount;
+  /// Number of failed transactions, or null when Horizon has no stored count.
+  int? failedTransactionCount;
 
   /// Total number of operations in successful transactions
   int operationCount;
 
-  /// Total number of operations in the transaction set
-  int txSetOperationCount;
+  /// Operations in the transaction set, or null when Horizon has no stored count.
+  int? txSetOperationCount;
 
   /// ISO 8601 timestamp when this ledger closed
   String closedAt;
@@ -110,9 +112,11 @@ class LedgerResponse extends Response {
   /// - [pagingToken] Cursor for pagination
   /// - [prevHash] Hash of the previous ledger
   /// - [successfulTransactionCount] Number of successful transactions
-  /// - [failedTransactionCount] Number of failed transactions
+  /// - [failedTransactionCount] Number of failed transactions, or null when
+  ///   Horizon has no stored count
   /// - [operationCount] Total number of operations in successful transactions
-  /// - [txSetOperationCount] Total number of operations in the transaction set
+  /// - [txSetOperationCount] Operations in the transaction set, or null when
+  ///   Horizon has no stored count
   /// - [closedAt] ISO 8601 timestamp when ledger closed
   /// - [totalCoins] Total XLM in circulation
   /// - [feePool] Total XLM in the fee pool
@@ -152,9 +156,9 @@ class LedgerResponse extends Response {
           json['paging_token'],
           json['prev_hash'],
           convertInt(json['successful_transaction_count'])!,
-          convertInt(json['failed_transaction_count'])!,
+          convertInt(json['failed_transaction_count']),
           convertInt(json['operation_count'])!,
-          convertInt(json['tx_set_operation_count'])!,
+          convertInt(json['tx_set_operation_count']),
           json['closed_at'],
           json['total_coins'],
           json['fee_pool'],

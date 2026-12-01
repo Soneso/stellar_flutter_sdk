@@ -337,10 +337,13 @@ class Balance {
   /// Returns the Asset object for this balance.
   ///
   /// Converts the balance's asset type, code, and issuer fields into an Asset instance.
-  /// Returns AssetTypeNative for native XLM, or a credit asset for other asset types.
-  Asset get asset {
+  /// Returns [AssetTypeNative] for native XLM, a credit asset for a trustline,
+  /// or null for liquidity pool shares, which are identified by [liquidityPoolId].
+  Asset? get asset {
     if (assetType == Asset.TYPE_NATIVE) {
       return AssetTypeNative();
+    } else if (assetType == Asset.TYPE_POOL_SHARE) {
+      return null;
     } else {
       return Asset.createNonNativeAsset(assetCode!, assetIssuer!);
     }
@@ -401,7 +404,8 @@ class Signer {
   /// - [sponsor]: Optional sponsor account ID
   Signer(this.key, this.type, this.weight, this.sponsor);
 
-  String? get accountId => key;
+  /// The signer [key], whose format depends on [type].
+  String get accountId => key;
 
   factory Signer.fromJson(Map<String, dynamic> json) => Signer(
     json['key'],

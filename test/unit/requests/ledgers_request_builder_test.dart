@@ -128,7 +128,10 @@ void main() {
       expect(page.records[0].sequence, equals(12345));
       expect(page.records[1].sequence, equals(12346));
       expect(page.links, isNotNull);
-      expect(page.links!.next, isNotNull);
+      expect(
+        page.links!.next.href,
+        'https://horizon-testnet.stellar.org/ledgers?cursor=next',
+      );
     });
 
     test('basic builder creates correct URI', () {

@@ -49,10 +49,10 @@ class SetTrustlineFlagsOperationResponse extends OperationResponse {
   String assetType;
 
   /// Code of the asset
-  String? assetCode;
+  String assetCode;
 
   /// Issuer account ID of the asset (source account)
-  String? assetIssuer;
+  String assetIssuer;
 
   /// Human-readable names of flags being cleared
   List<String>? clearFlags;

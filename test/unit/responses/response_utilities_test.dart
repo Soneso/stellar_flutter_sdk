@@ -194,27 +194,17 @@ void main() {
       expect(pageLinks.self, equals(self));
     });
 
-    test('creates page links with null next', () {
-      final prev = Link('https://example.com/prev', false);
-      final self = Link('https://example.com/self', false);
+    for (final missing in ['next', 'prev']) {
+      test('fromJson rejects missing $missing', () {
+        final json = {
+          'next': {'href': 'https://example.com/next'},
+          'prev': {'href': 'https://example.com/prev'},
+          'self': {'href': 'https://example.com/self'},
+        }..remove(missing);
 
-      final pageLinks = PageLinks(null, prev, self);
-
-      expect(pageLinks.next, isNull);
-      expect(pageLinks.prev, equals(prev));
-      expect(pageLinks.self, equals(self));
-    });
-
-    test('creates page links with null prev', () {
-      final next = Link('https://example.com/next', false);
-      final self = Link('https://example.com/self', false);
-
-      final pageLinks = PageLinks(next, null, self);
-
-      expect(pageLinks.next, equals(next));
-      expect(pageLinks.prev, isNull);
-      expect(pageLinks.self, equals(self));
-    });
+        expect(() => PageLinks.fromJson(json), throwsA(isA<TypeError>()));
+      });
+    }
 
     test('fromJson creates page links correctly', () {
       final json = {
@@ -225,24 +215,23 @@ void main() {
 
       final pageLinks = PageLinks.fromJson(json);
 
-      expect(pageLinks.next, isNotNull);
-      expect(pageLinks.next!.href, equals('https://example.com/next'));
-      expect(pageLinks.prev, isNotNull);
-      expect(pageLinks.prev!.href, equals('https://example.com/prev'));
+      expect(pageLinks.next.href, equals('https://example.com/next'));
+      expect(pageLinks.prev.href, equals('https://example.com/prev'));
       expect(pageLinks.self.href, equals('https://example.com/self'));
     });
 
-    test('fromJson handles null next and prev', () {
-      final json = {
-        'self': {'href': 'https://example.com/self', 'templated': false},
-      };
+    for (final name in ['next', 'prev']) {
+      test('fromJson rejects null $name', () {
+        final json = <String, dynamic>{
+          'next': {'href': 'https://example.com/next'},
+          'prev': {'href': 'https://example.com/prev'},
+          'self': {'href': 'https://example.com/self'},
+        };
+        json[name] = null;
 
-      final pageLinks = PageLinks.fromJson(json);
-
-      expect(pageLinks.next, isNull);
-      expect(pageLinks.prev, isNull);
-      expect(pageLinks.self.href, equals('https://example.com/self'));
-    });
+        expect(() => PageLinks.fromJson(json), throwsA(isA<TypeError>()));
+      });
+    }
   });
 
   group('TypeToken', () {

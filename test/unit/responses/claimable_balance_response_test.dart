@@ -1,6 +1,26 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
+void _expectRequiredField(
+  Map<String, dynamic> json,
+  String key,
+  Object? Function(Map<String, dynamic>) fromJson,
+) {
+  for (final includeNull in [false, true]) {
+    final invalid = Map<String, dynamic>.from(json);
+    if (includeNull) {
+      invalid[key] = null;
+    } else {
+      invalid.remove(key);
+    }
+    expect(
+      () => fromJson(invalid),
+      throwsA(isA<TypeError>()),
+      reason: '$key must reject ${includeNull ? "null" : "a missing value"}',
+    );
+  }
+}
+
 void main() {
   group('ClaimableBalanceResponse', () {
     test('parses JSON with all fields correctly', () {
@@ -11,6 +31,7 @@ void main() {
             'USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5',
         'amount': '10.0000000',
         'sponsor': 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5',
+        'paging_token': '1234567-balance',
         'last_modified_ledger': 1234567,
         'last_modified_time': '2023-08-15T10:30:45Z',
         'claimants': [
@@ -21,6 +42,14 @@ void main() {
           },
         ],
         '_links': {
+          'transactions': {
+            'href': '/balance/transactions{?cursor}',
+            'templated': true,
+          },
+          'operations': {
+            'href': '/balance/operations{?cursor}',
+            'templated': true,
+          },
           'self': {
             'href':
                 'https://horizon.stellar.org/claimable_balances/00000000929b20b72e5890ab51c24f1cc46fa01c4f318d8d33367d24dd614cfdf5491072',
@@ -44,19 +73,43 @@ void main() {
       );
       expect(response.lastModifiedLedger, equals(1234567));
       expect(response.lastModifiedTime, equals('2023-08-15T10:30:45Z'));
+      expect(response.pagingToken, '1234567-balance');
+      expect(response.links.self.href, isNotEmpty);
+      expect(
+        response.links.transactions.href,
+        '/balance/transactions{?cursor}',
+      );
+      expect(response.links.transactions.templated, isTrue);
+      expect(response.links.operations.href, '/balance/operations{?cursor}');
+      expect(response.links.operations.templated, isTrue);
+      expect(response.flags.clawbackEnabled, isTrue);
+      expect(response.asset, isA<AssetTypeCreditAlphaNum4>());
+      expect(response.claimants.single.predicate.unconditional, isTrue);
+      expect(
+        response.claimants.single.predicate.beforeAbsoluteTimeEpoch,
+        isNull,
+      );
+      _expectRequiredField(
+        json,
+        'paging_token',
+        ClaimableBalanceResponse.fromJson,
+      );
     });
 
     test('parses asset field correctly', () {
       final json = {
+        'paging_token': '123-balance',
         'id': 'test-id',
         'asset':
             'USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5',
         'amount': '100.0',
-        'sponsor': null,
+        'sponsor': 'GSPONSOR',
         'last_modified_ledger': 123,
         'last_modified_time': '2023-08-15T10:30:45Z',
         'claimants': [],
         '_links': {
+          'transactions': {'href': '/balance/transactions'},
+          'operations': {'href': '/balance/operations'},
           'self': {'href': 'https://example.com'},
         },
         'flags': {'clawback_enabled': false},
@@ -74,14 +127,17 @@ void main() {
 
     test('parses native asset correctly', () {
       final json = {
+        'paging_token': '123-balance',
         'id': 'test-id',
         'asset': 'native',
         'amount': '50.0',
-        'sponsor': null,
+        'sponsor': 'GSPONSOR',
         'last_modified_ledger': 123,
         'last_modified_time': '2023-08-15T10:30:45Z',
         'claimants': [],
         '_links': {
+          'transactions': {'href': '/balance/transactions'},
+          'operations': {'href': '/balance/operations'},
           'self': {'href': 'https://example.com'},
         },
         'flags': {'clawback_enabled': false},
@@ -92,32 +148,58 @@ void main() {
       expect(response.asset, isA<AssetTypeNative>());
     });
 
-    test('handles null sponsor field', () {
+    test('rejects missing sponsor', () {
       final json = {
+        'paging_token': '123-balance',
         'id': 'test-id',
         'asset': 'native',
         'amount': '25.0',
-        'sponsor': null,
         'last_modified_ledger': 456,
         'last_modified_time': '2023-08-15T10:30:45Z',
         'claimants': [],
         '_links': {
+          'transactions': {'href': '/balance/transactions'},
+          'operations': {'href': '/balance/operations'},
           'self': {'href': 'https://example.com'},
         },
         'flags': {'clawback_enabled': false},
       };
 
-      final response = ClaimableBalanceResponse.fromJson(json);
+      expect(
+        () => ClaimableBalanceResponse.fromJson(json),
+        throwsA(isA<TypeError>()),
+      );
+    });
 
-      expect(response.sponsor, isNull);
+    test('rejects null sponsor', () {
+      final json = <String, dynamic>{
+        'id': 'balance',
+        'asset': 'native',
+        'amount': '1.0000000',
+        'sponsor': null,
+        'paging_token': '123-balance',
+        'last_modified_ledger': 123,
+        'claimants': [],
+        'flags': {'clawback_enabled': false},
+        '_links': {
+          'self': {'href': '/balance'},
+          'transactions': {'href': '/balance/transactions'},
+          'operations': {'href': '/balance/operations'},
+        },
+      };
+      expect(
+        () => ClaimableBalanceResponse.fromJson(json),
+        throwsA(isA<TypeError>()),
+      );
     });
 
     test('parses multiple claimants correctly', () {
       final json = {
+        'paging_token': '123-balance',
         'id': 'test-id',
         'asset': 'native',
         'amount': '10.0',
-        'sponsor': null,
+        'sponsor': 'GSPONSOR',
         'last_modified_ledger': 123,
         'last_modified_time': '2023-08-15T10:30:45Z',
         'claimants': [
@@ -133,6 +215,8 @@ void main() {
           },
         ],
         '_links': {
+          'transactions': {'href': '/balance/transactions'},
+          'operations': {'href': '/balance/operations'},
           'self': {'href': 'https://example.com'},
         },
         'flags': {'clawback_enabled': false},
@@ -153,14 +237,17 @@ void main() {
 
     test('parses links correctly', () {
       final json = {
+        'paging_token': '123-balance',
         'id': 'test-id',
         'asset': 'native',
         'amount': '10.0',
-        'sponsor': null,
+        'sponsor': 'GSPONSOR',
         'last_modified_ledger': 123,
         'last_modified_time': '2023-08-15T10:30:45Z',
         'claimants': [],
         '_links': {
+          'transactions': {'href': '/balance/transactions'},
+          'operations': {'href': '/balance/operations'},
           'self': {
             'href': 'https://horizon.stellar.org/claimable_balances/test-id',
           },
@@ -170,23 +257,25 @@ void main() {
 
       final response = ClaimableBalanceResponse.fromJson(json);
 
-      expect(response.links.self, isNotNull);
       expect(
-        response.links.self!.href,
+        response.links.self.href,
         equals('https://horizon.stellar.org/claimable_balances/test-id'),
       );
     });
 
     test('parses flags correctly', () {
       final json = {
+        'paging_token': '123-balance',
         'id': 'test-id',
         'asset': 'native',
         'amount': '10.0',
-        'sponsor': null,
+        'sponsor': 'GSPONSOR',
         'last_modified_ledger': 123,
         'last_modified_time': '2023-08-15T10:30:45Z',
         'claimants': [],
         '_links': {
+          'transactions': {'href': '/balance/transactions'},
+          'operations': {'href': '/balance/operations'},
           'self': {'href': 'https://example.com'},
         },
         'flags': {'clawback_enabled': true},
@@ -225,6 +314,143 @@ void main() {
   });
 
   group('ClaimantPredicateResponse', () {
+    group('Horizon absolute predicate epochs', () {
+      final absolute = {
+        'abs_before': '2023-11-14T22:13:20Z',
+        'abs_before_epoch': '1700000000',
+      };
+      final nested = {
+        'and': [
+          absolute,
+          {
+            'or': [
+              {'not': absolute},
+              {'rel_before': '60'},
+            ],
+          },
+        ],
+      };
+      void expectAbsolute(ClaimantPredicateResponse predicate) {
+        expect(predicate.beforeAbsoluteTime, '2023-11-14T22:13:20Z');
+        expect(predicate.beforeAbsoluteTimeEpoch, '1700000000');
+        expect(predicate.beforeRelativeTime, isNull);
+        expect(predicate.unconditional, isNull);
+        expect(predicate.and, isNull);
+        expect(predicate.or, isNull);
+        expect(predicate.not, isNull);
+      }
+
+      void expectNested(ClaimantPredicateResponse predicate) {
+        expectAbsolute(predicate.and![0]);
+        expectAbsolute(predicate.and![1].or![0].not!);
+        expect(predicate.and![1].or![1].beforeRelativeTime, '60');
+        expect(predicate.and![1].or![1].beforeAbsoluteTimeEpoch, isNull);
+      }
+
+      for (final resource in ['balance', 'operation', 'effect']) {
+        for (final isNested in [false, true]) {
+          test(
+            '$resource preserves ${isNested ? 'nested' : 'direct'} epoch',
+            () {
+              final predicate = isNested ? nested : absolute;
+              final claimant = {
+                'destination': 'claimant',
+                'predicate': predicate,
+              };
+              final ClaimantPredicateResponse parsed;
+              if (resource == 'balance') {
+                final balance = ClaimableBalanceResponse.fromJson({
+                  'id': 'balance',
+                  'asset': 'native',
+                  'amount': '1.0000000',
+                  'sponsor': 'sponsor',
+                  'last_modified_ledger': 123,
+                  'last_modified_time': null,
+                  'paging_token': '123-balance',
+                  'claimants': [claimant],
+                  'flags': {'clawback_enabled': false},
+                  '_links': {
+                    'self': {'href': '/balance'},
+                    'operations': {'href': '/operations'},
+                    'transactions': {'href': '/transactions'},
+                  },
+                });
+                parsed = balance.claimants.single.predicate;
+              } else if (resource == 'operation') {
+                final operation =
+                    OperationResponse.fromJson({
+                          'id': '1',
+                          'paging_token': '1',
+                          'source_account': 'source',
+                          'type_i': 14,
+                          'type': 'create_claimable_balance',
+                          'transaction_successful': true,
+                          'created_at': '2023-11-14T22:13:20Z',
+                          'transaction_hash': 'hash',
+                          'asset': 'native',
+                          'amount': '1.0000000',
+                          'claimants': [claimant],
+                          '_links': {
+                            for (final name in [
+                              'self',
+                              'effects',
+                              'precedes',
+                              'succeeds',
+                              'transaction',
+                            ])
+                              name: {'href': '/$name'},
+                          },
+                        })
+                        as CreateClaimableBalanceOperationResponse;
+                parsed = operation.claimants.single.predicate;
+              } else {
+                final effect =
+                    EffectResponse.fromJson({
+                          'id': '1',
+                          'paging_token': '1',
+                          'account': 'claimant',
+                          'type_i': 51,
+                          'type': 'claimable_balance_claimant_created',
+                          'created_at': '2023-11-14T22:13:20Z',
+                          'balance_id': 'balance',
+                          'asset': 'native',
+                          'amount': '1.0000000',
+                          'predicate': predicate,
+                          '_links': {
+                            for (final name in [
+                              'operation',
+                              'precedes',
+                              'succeeds',
+                            ])
+                              name: {'href': '/$name'},
+                          },
+                        })
+                        as ClaimableBalanceClaimantCreatedEffectResponse;
+                parsed = effect.predicate;
+              }
+              if (isNested) {
+                expectNested(parsed);
+              } else {
+                expectAbsolute(parsed);
+              }
+            },
+          );
+        }
+      }
+      test('relative and unconditional predicates omit the epoch', () {
+        for (final json in [
+          {'rel_before': '60'},
+          {'unconditional': true},
+          {'abs_before_epoch': null},
+        ]) {
+          expect(
+            ClaimantPredicateResponse.fromJson(json).beforeAbsoluteTimeEpoch,
+            isNull,
+          );
+        }
+      });
+    });
+
     test('parses unconditional predicate', () {
       final json = {'unconditional': true};
 
@@ -331,8 +557,25 @@ void main() {
   });
 
   group('ClaimableBalanceResponseLinks', () {
+    for (final name in ['self', 'transactions', 'operations']) {
+      test('rejects missing and null $name', () {
+        final json = <String, dynamic>{
+          'self': {'href': '/balance'},
+          'transactions': {'href': '/balance/transactions'},
+          'operations': {'href': '/balance/operations'},
+        };
+        _expectRequiredField(
+          json,
+          name,
+          ClaimableBalanceResponseLinks.fromJson,
+        );
+      });
+    }
+
     test('parses links with self', () {
       final json = {
+        'transactions': {'href': '/balance/transactions'},
+        'operations': {'href': '/balance/operations'},
         'self': {
           'href': 'https://horizon.stellar.org/claimable_balances/test-id',
         },
@@ -340,19 +583,10 @@ void main() {
 
       final links = ClaimableBalanceResponseLinks.fromJson(json);
 
-      expect(links.self, isNotNull);
       expect(
-        links.self!.href,
+        links.self.href,
         equals('https://horizon.stellar.org/claimable_balances/test-id'),
       );
-    });
-
-    test('handles null self link', () {
-      final json = {'self': null};
-
-      final links = ClaimableBalanceResponseLinks.fromJson(json);
-
-      expect(links.self, isNull);
     });
   });
 }
