@@ -23,8 +23,6 @@ void main() {
         'counter_offer_id': '12345',
         'counter_amount': '250.0000000',
         'counter_asset_type': 'native',
-        'counter_asset_code': null,
-        'counter_asset_issuer': null,
         'trade_type': 'orderbook',
         'base_liquidity_pool_id': null,
         'counter_liquidity_pool_id': null,
@@ -65,6 +63,10 @@ void main() {
       expect(response.counterOfferId, equals('12345'));
       expect(response.counterAmount, equals('250.0000000'));
       expect(response.tradeType, equals('orderbook'));
+      expect(response.baseAsset, isA<AssetTypeCreditAlphaNum4>());
+      expect(response.counterAsset, isA<AssetTypeNative>());
+      expect(response.counterAssetCode, isNull);
+      expect(response.counterAssetIssuer, isNull);
     });
 
     test('parses liquidity pool trade JSON correctly', () {
@@ -78,8 +80,6 @@ void main() {
         'base_offer_id': null,
         'base_amount': '50.0000000',
         'base_asset_type': 'native',
-        'base_asset_code': null,
-        'base_asset_issuer': null,
         'counter_account': null,
         'counter_offer_id': null,
         'counter_amount': '100.0000000',
@@ -120,6 +120,10 @@ void main() {
       expect(response.liquidityPoolFeeBp, equals(30));
       expect(response.baseAccount, isNull);
       expect(response.counterAccount, isNull);
+      expect(response.baseAsset, isA<AssetTypeNative>());
+      expect(response.baseAssetCode, isNull);
+      expect(response.baseAssetIssuer, isNull);
+      expect(response.counterAsset, isA<AssetTypeCreditAlphaNum4>());
     });
 
     test('parses base asset correctly', () {
@@ -140,8 +144,6 @@ void main() {
         'counter_offer_id': '456',
         'counter_amount': '200.0',
         'counter_asset_type': 'native',
-        'counter_asset_code': null,
-        'counter_asset_issuer': null,
         'trade_type': 'orderbook',
         'base_liquidity_pool_id': null,
         'counter_liquidity_pool_id': null,
@@ -176,8 +178,6 @@ void main() {
         'base_offer_id': '123',
         'base_amount': '100.0',
         'base_asset_type': 'native',
-        'base_asset_code': null,
-        'base_asset_issuer': null,
         'counter_account': 'GDEF',
         'counter_offer_id': '456',
         'counter_amount': '200.0',
@@ -218,14 +218,10 @@ void main() {
         'base_offer_id': '123',
         'base_amount': '100.0',
         'base_asset_type': 'native',
-        'base_asset_code': null,
-        'base_asset_issuer': null,
         'counter_account': 'GDEF',
         'counter_offer_id': '456',
         'counter_amount': '200.0',
         'counter_asset_type': 'native',
-        'counter_asset_code': null,
-        'counter_asset_issuer': null,
         'trade_type': 'orderbook',
         'base_liquidity_pool_id': null,
         'counter_liquidity_pool_id': null,
@@ -255,14 +251,10 @@ void main() {
         'base_offer_id': null,
         'base_amount': '100.0',
         'base_asset_type': 'native',
-        'base_asset_code': null,
-        'base_asset_issuer': null,
         'counter_account': null,
         'counter_offer_id': null,
         'counter_amount': '200.0',
         'counter_asset_type': 'native',
-        'counter_asset_code': null,
-        'counter_asset_issuer': null,
         'trade_type': 'liquidity_pool',
         'base_liquidity_pool_id': 'pool-id',
         'counter_liquidity_pool_id': null,
@@ -292,14 +284,10 @@ void main() {
         'base_offer_id': '123',
         'base_amount': '100.0',
         'base_asset_type': 'native',
-        'base_asset_code': null,
-        'base_asset_issuer': null,
         'counter_account': 'GDEF',
         'counter_offer_id': '456',
         'counter_amount': '200.0',
         'counter_asset_type': 'native',
-        'counter_asset_code': null,
-        'counter_asset_issuer': null,
         'trade_type': 'orderbook',
         'base_liquidity_pool_id': null,
         'counter_liquidity_pool_id': null,
@@ -339,14 +327,10 @@ void main() {
         'base_offer_id': '123',
         'base_amount': '100.0',
         'base_asset_type': 'native',
-        'base_asset_code': null,
-        'base_asset_issuer': null,
         'counter_account': 'GDEF',
         'counter_offer_id': '456',
         'counter_amount': '200.0',
         'counter_asset_type': 'native',
-        'counter_asset_code': null,
-        'counter_asset_issuer': null,
         'trade_type': 'orderbook',
         'base_liquidity_pool_id': null,
         'counter_liquidity_pool_id': null,

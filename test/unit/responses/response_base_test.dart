@@ -2,8 +2,11 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 class TestResponse extends Response {}
@@ -157,14 +160,12 @@ void main() {
 
       final pageLinks = PageLinks.fromJson(json);
 
-      expect(pageLinks.next, isNotNull);
       expect(
-        pageLinks.next!.href,
+        pageLinks.next.href,
         equals('https://horizon.stellar.org/transactions?cursor=next'),
       );
-      expect(pageLinks.prev, isNotNull);
       expect(
-        pageLinks.prev!.href,
+        pageLinks.prev.href,
         equals('https://horizon.stellar.org/transactions?cursor=prev'),
       );
       expect(
@@ -173,9 +174,8 @@ void main() {
       );
     });
 
-    test('PageLinks fromJson with null next link', () {
+    test('PageLinks fromJson rejects missing next link', () {
       final json = {
-        'next': null,
         'prev': {
           'href': 'https://horizon.stellar.org/payments?cursor=prev',
           'templated': false,
@@ -186,31 +186,22 @@ void main() {
         },
       };
 
-      final pageLinks = PageLinks.fromJson(json);
-
-      expect(pageLinks.next, isNull);
-      expect(pageLinks.prev, isNotNull);
-      expect(pageLinks.self, isNotNull);
+      expect(() => PageLinks.fromJson(json), throwsA(isA<TypeError>()));
     });
 
-    test('PageLinks fromJson with null prev link', () {
+    test('PageLinks fromJson rejects missing prev link', () {
       final json = {
         'next': {
           'href': 'https://horizon.stellar.org/offers?cursor=next',
           'templated': false,
         },
-        'prev': null,
         'self': {
           'href': 'https://horizon.stellar.org/offers',
           'templated': false,
         },
       };
 
-      final pageLinks = PageLinks.fromJson(json);
-
-      expect(pageLinks.next, isNotNull);
-      expect(pageLinks.prev, isNull);
-      expect(pageLinks.self, isNotNull);
+      expect(() => PageLinks.fromJson(json), throwsA(isA<TypeError>()));
     });
 
     test('PageLinks fromJson with templated links', () {
@@ -231,8 +222,8 @@ void main() {
 
       final pageLinks = PageLinks.fromJson(json);
 
-      expect(pageLinks.next!.templated, equals(true));
-      expect(pageLinks.prev!.templated, equals(true));
+      expect(pageLinks.next.templated, equals(true));
+      expect(pageLinks.prev.templated, equals(true));
       expect(pageLinks.self.templated, equals(false));
     });
   });
@@ -398,8 +389,8 @@ void main() {
             'href': 'https://horizon.stellar.org/transactions',
             'templated': false,
           },
-          'next': null,
-          'prev': null,
+          'next': {'href': '/transactions?cursor=next'},
+          'prev': {'href': '/transactions?cursor=prev'},
         },
       };
 
@@ -429,6 +420,8 @@ void main() {
       final json = {
         '_embedded': {'records': []},
         '_links': {
+          'next': {'href': '/page/next'},
+          'prev': {'href': '/page/prev'},
           'self': {
             'href': 'https://horizon.stellar.org/ledgers',
             'templated': false,
@@ -450,6 +443,8 @@ void main() {
       final json = {
         '_embedded': {'records': []},
         '_links': {
+          'next': {'href': '/page/next'},
+          'prev': {'href': '/page/prev'},
           'self': {
             'href': 'https://horizon.stellar.org/offers',
             'templated': false,
@@ -514,14 +509,25 @@ void main() {
       );
     });
 
-    test('ResponseConverter fromJson for AccountDataResponse', () {
-      final json = {'value': 'dGVzdA=='};
-
-      final response = ResponseConverter.fromJson<AccountDataResponse>(json);
-
-      expect(response, isA<AccountDataResponse>());
-      expect(response.value, equals('dGVzdA=='));
-    });
+    for (final fields in [
+      <String, dynamic>{},
+      {'sponsor': null},
+      {'sponsor': 'sponsor-account'},
+    ]) {
+      test('AccountDataResponse sponsor $fields', () {
+        final json = {'value': 'dGVzdA==', ...fields};
+        final response = ResponseConverter.fromJson<AccountDataResponse>(json);
+        expect(response.value, 'dGVzdA==');
+        expect(response.decodedString, 'test');
+        expect(response.decodedStringOrNull, 'test');
+        expect(response.decodedValue, [116, 101, 115, 116]);
+        expect(response.sponsor, fields['sponsor']);
+        expect(response.toJson(), {
+          'value': 'dGVzdA==',
+          if (fields['sponsor'] != null) 'sponsor': fields['sponsor'],
+        });
+      });
+    }
 
     test('ResponseConverter fromJson for ChallengeResponse', () {
       final json = {
@@ -541,20 +547,85 @@ void main() {
   });
 
   group('Page Navigation Deep Testing', () {
-    test('Page getNextPage returns null when next link is null', () async {
-      final page = Page<AccountResponse>(
+    test('Page getNextPage requests next href once and parses the page', () async {
+      const nextHref = 'https://horizon.stellar.org/offers?cursor=next';
+      const prevHref = 'https://horizon.stellar.org/offers?cursor=prev';
+      final page = Page<OfferResponse>(
         [],
         PageLinks(
-          null,
-          null,
-          Link('https://horizon.stellar.org/accounts', false),
+          Link(nextHref, false),
+          Link(prevHref, false),
+          Link('https://horizon.stellar.org/offers', false),
         ),
-        TypeToken<Page<AccountResponse>>(),
+        TypeToken<Page<OfferResponse>>(),
       );
+      final requests = <Uri>[];
+      final client = MockClient((request) async {
+        requests.add(request.url);
+        return http.Response(
+          jsonEncode({
+            '_embedded': {
+              'records': [
+                {
+                  'id': '123',
+                  'paging_token': '123',
+                  'seller':
+                      'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7',
+                  'selling': {
+                    'asset_type': 'credit_alphanum4',
+                    'asset_code': 'USD',
+                    'asset_issuer':
+                        'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5',
+                  },
+                  'buying': {'asset_type': 'native'},
+                  'amount': '10.0000000',
+                  'price': '2.0000000',
+                  'price_r': {'n': 2, 'd': 1},
+                  'last_modified_ledger': 456,
+                  'last_modified_time': '2023-08-15T10:30:45Z',
+                  '_links': {
+                    'self': {'href': '/offers/123'},
+                    'offer_maker': {'href': '/accounts/seller'},
+                  },
+                },
+              ],
+            },
+            '_links': {
+              'self': {'href': nextHref},
+              'next': {'href': 'https://horizon.stellar.org/offers?cursor=123'},
+              'prev': {'href': prevHref},
+            },
+          }),
+          200,
+        );
+      });
+      addTearDown(client.close);
 
-      final nextPage = await page.getNextPage(http.Client());
+      final nextPage = await page.getNextPage(client);
 
+      expect(requests, [Uri.parse(nextHref)]);
+      expect(nextPage, isA<Page<OfferResponse>>());
+      expect(nextPage!.records.single.id, '123');
+      expect(nextPage.records.single.amount, '10.0000000');
+      expect(nextPage.links!.self.href, nextHref);
+      expect(
+        nextPage.links!.next.href,
+        'https://horizon.stellar.org/offers?cursor=123',
+      );
+    });
+
+    test('Page getNextPage returns null without links', () async {
+      final page = Page<PathResponse>(
+        [],
+        null,
+        TypeToken<Page<PathResponse>>(),
+      );
+      final client = MockClient(
+        (_) async => throw StateError('Unexpected request'),
+      );
+      final nextPage = await page.getNextPage(client);
       expect(nextPage, isNull);
+      client.close();
     });
 
     test('Page with empty records', () {
@@ -562,15 +633,21 @@ void main() {
         [],
         PageLinks(
           Link('https://horizon.stellar.org/transactions?cursor=next', false),
-          null,
+          Link('https://horizon.stellar.org/transactions?cursor=prev', false),
           Link('https://horizon.stellar.org/transactions', false),
         ),
         TypeToken<Page<TransactionResponse>>(),
       );
 
       expect(page.records, isEmpty);
-      expect(page.links?.next, isNotNull);
-      expect(page.links?.prev, isNull);
+      expect(
+        page.links!.next.href,
+        'https://horizon.stellar.org/transactions?cursor=next',
+      );
+      expect(
+        page.links!.prev.href,
+        'https://horizon.stellar.org/transactions?cursor=prev',
+      );
     });
 
     test('Page construction with records and all links', () {
@@ -586,9 +663,15 @@ void main() {
       );
 
       expect(page.records.length, equals(3));
-      expect(page.links?.next, isNotNull);
-      expect(page.links?.prev, isNotNull);
-      expect(page.links?.self, isNotNull);
+      expect(
+        page.links!.next.href,
+        'https://horizon.stellar.org/accounts?cursor=next',
+      );
+      expect(
+        page.links!.prev.href,
+        'https://horizon.stellar.org/accounts?cursor=prev',
+      );
+      expect(page.links!.self.href, 'https://horizon.stellar.org/accounts');
     });
 
     test('Page construction with many records', () {
@@ -638,8 +721,8 @@ void main() {
         page.links?.self.href,
         equals('https://horizon.stellar.org/effects'),
       );
-      expect(page.links?.next?.href, contains('cursor=next'));
-      expect(page.links?.prev?.href, contains('cursor=prev'));
+      expect(page.links?.next.href, contains('cursor=next'));
+      expect(page.links?.prev.href, contains('cursor=prev'));
     });
 
     test('Page fromJson with null links', () {
@@ -657,6 +740,8 @@ void main() {
       final json = {
         '_embedded': {'records': []},
         '_links': {
+          'next': {'href': '/page/next'},
+          'prev': {'href': '/page/prev'},
           'self': {
             'href': 'https://horizon.stellar.org/ledgers',
             'templated': false,
@@ -720,11 +805,11 @@ void main() {
         pageLinks.self.href,
         equals('https://horizon.stellar.org/accounts'),
       );
-      expect(pageLinks.next?.href, contains('cursor=next'));
-      expect(pageLinks.prev?.href, contains('cursor=prev'));
+      expect(pageLinks.next.href, contains('cursor=next'));
+      expect(pageLinks.prev.href, contains('cursor=prev'));
     });
 
-    test('PageLinks fromJson with only self link', () {
+    test('PageLinks fromJson rejects missing navigation links', () {
       final json = {
         'self': {
           'href': 'https://horizon.stellar.org/transactions',
@@ -732,18 +817,12 @@ void main() {
         },
       };
 
-      final pageLinks = PageLinks.fromJson(json);
-
-      expect(
-        pageLinks.self.href,
-        equals('https://horizon.stellar.org/transactions'),
-      );
-      expect(pageLinks.next, isNull);
-      expect(pageLinks.prev, isNull);
+      expect(() => PageLinks.fromJson(json), throwsA(isA<TypeError>()));
     });
 
     test('PageLinks fromJson with templated links', () {
       final json = {
+        'prev': {'href': '/accounts?cursor=prev'},
         'self': {
           'href': 'https://horizon.stellar.org/accounts{?cursor}',
           'templated': true,
@@ -758,7 +837,7 @@ void main() {
 
       expect(pageLinks.self.templated, equals(true));
       expect(pageLinks.self.href, contains('{?cursor}'));
-      expect(pageLinks.next?.templated, equals(false));
+      expect(pageLinks.next.templated, equals(false));
     });
   });
 

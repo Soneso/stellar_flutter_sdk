@@ -115,8 +115,7 @@ void main() {
     TransactionResponse txResponse = await sdk.transactions.transaction(
       response.hash!,
     );
-    Memo? memo = txResponse.memo;
-    expect(memo, isNotNull);
+    Memo memo = txResponse.memo;
     expect(memo is MemoText, true);
     expect((memo as MemoText).text, "Payment for invoice #1234");
   });

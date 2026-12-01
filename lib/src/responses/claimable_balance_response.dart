@@ -76,10 +76,9 @@ class ClaimableBalanceResponse extends Response {
 
   /// The account sponsoring the base reserve for this claimable balance.
   ///
-  /// Claimable balances require a base reserve. If sponsored, this field
-  /// contains the account ID of the sponsor. Otherwise, it is null and the
-  /// reserve is paid by the source account that created the balance.
-  String? sponsor;
+  /// Every claimable balance has a sponsor, including when its creator pays
+  /// the reserve.
+  String sponsor;
 
   /// The ledger sequence number when this claimable balance was last modified.
   int lastModifiedLedger;
@@ -101,6 +100,9 @@ class ClaimableBalanceResponse extends Response {
   /// Flags indicating the properties of this claimable balance.
   ClaimableBalanceFlags flags;
 
+  /// Per-record cursor, sent by Horizon for each claimable balance.
+  String pagingToken;
+
   /// Creates a ClaimableBalanceResponse from Horizon API data.
   ///
   /// This constructor is typically called internally when deserializing
@@ -116,8 +118,10 @@ class ClaimableBalanceResponse extends Response {
     this.claimants,
     this.links,
     this.flags,
+    this.pagingToken,
   );
 
+  /// Creates a claimable balance response from Horizon API JSON.
   factory ClaimableBalanceResponse.fromJson(Map<String, dynamic> json) =>
       ClaimableBalanceResponse(
         json['id'],
@@ -131,6 +135,7 @@ class ClaimableBalanceResponse extends Response {
         ),
         ClaimableBalanceResponseLinks.fromJson(json['_links']),
         ClaimableBalanceFlags.fromJson(json['flags']),
+        json['paging_token'],
       );
 }
 
@@ -338,6 +343,10 @@ class ClaimantPredicateResponse {
   /// Example: "86400" means can claim within 24 hours of creation.
   String? beforeRelativeTime;
 
+  /// Unix timestamp as a decimal string, sent for absolute-time predicates.
+  /// The string keeps int64 epochs exact on every platform.
+  String? beforeAbsoluteTimeEpoch;
+
   /// Creates a ClaimantPredicateResponse instance.
   ///
   /// Parameters:
@@ -347,15 +356,18 @@ class ClaimantPredicateResponse {
   /// - [not]: Inverted predicate
   /// - [beforeAbsoluteTime]: Absolute deadline (ISO 8601 timestamp)
   /// - [beforeRelativeTime]: Relative deadline in seconds
+  /// - [beforeAbsoluteTimeEpoch]: Absolute deadline as Unix seconds
   ClaimantPredicateResponse(
     this.unconditional,
     this.and,
     this.or,
     this.not,
     this.beforeAbsoluteTime,
-    this.beforeRelativeTime,
-  );
+    this.beforeRelativeTime, [
+    this.beforeAbsoluteTimeEpoch,
+  ]);
 
+  /// Creates a claimant predicate response from Horizon API JSON.
   factory ClaimantPredicateResponse.fromJson(Map<String, dynamic> json) =>
       ClaimantPredicateResponse(
         json['unconditional'],
@@ -374,6 +386,7 @@ class ClaimantPredicateResponse {
             : ClaimantPredicateResponse.fromJson(json['not']),
         json['abs_before'],
         json['rel_before'],
+        json['abs_before_epoch'],
       );
 }
 
@@ -386,9 +399,7 @@ class ClaimantPredicateResponse {
 /// Example:
 /// ```dart
 /// // Access the self link
-/// if (claimableBalance.links.self != null) {
-///   print('Claimable balance URL: ${claimableBalance.links.self!.href}');
-/// }
+/// print('Claimable balance URL: ${claimableBalance.links.self.href}');
 /// ```
 ///
 /// See also:
@@ -399,17 +410,28 @@ class ClaimableBalanceResponseLinks {
   ///
   /// This link points to the Horizon API endpoint for retrieving the full
   /// details of this claimable balance.
-  Link? self;
+  Link self;
+
+  /// Transactions affecting this balance, sent by Horizon for each balance.
+  Link transactions;
+
+  /// Operations affecting this balance, sent by Horizon for each balance.
+  Link operations;
 
   /// Creates a ClaimableBalanceResponseLinks instance.
   ///
   /// Parameters:
   /// - [self]: Link to this claimable balance resource
-  ClaimableBalanceResponseLinks(this.self);
+  /// - [transactions]: Link to transactions affecting the balance
+  /// - [operations]: Link to operations affecting the balance
+  ClaimableBalanceResponseLinks(this.self, this.transactions, this.operations);
 
+  /// Creates claimable balance response links from Horizon API JSON.
   factory ClaimableBalanceResponseLinks.fromJson(Map<String, dynamic> json) {
     return ClaimableBalanceResponseLinks(
-      json['self'] == null ? null : Link.fromJson(json['self']),
+      Link.fromJson(json['self']),
+      Link.fromJson(json['transactions']),
+      Link.fromJson(json['operations']),
     );
   }
 }

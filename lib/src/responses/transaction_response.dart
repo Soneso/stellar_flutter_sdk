@@ -22,9 +22,7 @@ import 'response.dart';
 /// print('Fee charged: ${tx.feeCharged}');
 /// print('Operation count: ${tx.operationCount}');
 ///
-/// if (tx.memo != null) {
-///   print('Memo: ${tx.memo}');
-/// }
+/// print('Memo: ${tx.memo}');
 ///
 /// // Check if it's a fee bump transaction
 /// if (tx.feeBumpTransaction != null) {
@@ -181,7 +179,8 @@ class TransactionResponse extends Response {
     this.preconditions,
   );
 
-  Memo? get memo => _memo;
+  /// The transaction memo, including [MemoNone] when no memo is attached.
+  Memo get memo => _memo;
 
   /// Constructs a TransactionResponse from JSON returned by Horizon API.
   factory TransactionResponse.fromJson(Map<String, dynamic> json) {
@@ -194,8 +193,14 @@ class TransactionResponse extends Response {
       convertInt(json['ledger'])!,
       json['created_at'],
       json['source_account'],
-      json['source_account_muxed'],
-      json['source_account_muxed_id'],
+      // Horizon's account_muxed keys take precedence even when explicitly null.
+      // Keep source_account_muxed keys for caller-built JSON; Horizon sends account_muxed.
+      json.containsKey('account_muxed')
+          ? json['account_muxed']
+          : json['source_account_muxed'],
+      json.containsKey('account_muxed_id')
+          ? json['account_muxed_id']
+          : json['source_account_muxed_id'],
       json['fee_account'],
       json['fee_account_muxed'],
       json['fee_account_muxed_id'],
@@ -320,7 +325,8 @@ class InnerTransaction {
 /// See also:
 /// - [TransactionPreconditionsResponse] for all precondition types
 class PreconditionsTimeBoundsResponse {
-  String? minTime;
+  /// Minimum Unix timestamp in seconds, or "0" when there is no lower bound.
+  String minTime;
   String? maxTime;
 
   /// Creates a PreconditionsTimeBoundsResponse from Horizon API data.
@@ -329,7 +335,7 @@ class PreconditionsTimeBoundsResponse {
   /// from Horizon API endpoints.
   ///
   /// Parameters:
-  /// - [minTime] Minimum time for transaction validity
+  /// - [minTime] Minimum time for transaction validity, or "0" when there is no lower bound
   /// - [maxTime] Maximum time for transaction validity
   PreconditionsTimeBoundsResponse(this.minTime, this.maxTime);
 
@@ -459,21 +465,34 @@ class TransactionPreconditionsResponse {
 /// - effects: All effects produced by this transaction's operations
 /// - ledger: The ledger that includes this transaction
 /// - operations: All operations contained in this transaction
-/// - precedes: The transaction that precedes this one in the ledger
+/// - precedes: Transactions after this cursor in ascending order
 /// - self: This transaction's details endpoint
-/// - succeeds: The transaction that succeeds this one in the ledger
+/// - succeeds: Transactions before this cursor in descending order
 ///
 /// See also:
 /// - [TransactionResponse] for the parent transaction details
 /// - [Link] for link structure details
 class TransactionResponseLinks {
-  Link? account;
-  Link? effects;
-  Link? ledger;
-  Link? operations;
-  Link? precedes;
-  Link? self;
-  Link? succeeds;
+  /// Link to the source account.
+  Link account;
+
+  /// Link to effects produced by this transaction.
+  Link effects;
+
+  /// Link to the ledger containing this transaction.
+  Link ledger;
+
+  /// Link to operations in this transaction.
+  Link operations;
+
+  /// Link to transactions after this cursor in ascending order.
+  Link precedes;
+
+  /// Link to this transaction.
+  Link self;
+
+  /// Link to transactions before this cursor in descending order.
+  Link succeeds;
 
   /// Creates a TransactionResponseLinks from Horizon API data.
   ///
@@ -485,9 +504,9 @@ class TransactionResponseLinks {
   /// - [effects] Link to effects produced by this transaction
   /// - [ledger] Link to ledger containing this transaction
   /// - [operations] Link to operations in this transaction
-  /// - [precedes] Link to preceding transaction
+  /// - [precedes] Link to transactions after this cursor in ascending order
   /// - [self] Link to this transaction's details
-  /// - [succeeds] Link to succeeding transaction
+  /// - [succeeds] Link to transactions before this cursor in descending order
   TransactionResponseLinks(
     this.account,
     this.effects,
@@ -501,12 +520,12 @@ class TransactionResponseLinks {
   /// Constructs TransactionResponseLinks from JSON returned by Horizon API.
   factory TransactionResponseLinks.fromJson(Map<String, dynamic> json) =>
       TransactionResponseLinks(
-        json['account'] == null ? null : Link.fromJson(json['account']),
-        json['effects'] == null ? null : Link.fromJson(json['effects']),
-        json['ledger'] == null ? null : Link.fromJson(json['ledger']),
-        json['operations'] == null ? null : Link.fromJson(json['operations']),
-        json['precedes'] == null ? null : Link.fromJson(json['precedes']),
-        json['self'] == null ? null : Link.fromJson(json['self']),
-        json['succeeds'] == null ? null : Link.fromJson(json['succeeds']),
+        Link.fromJson(json['account']),
+        Link.fromJson(json['effects']),
+        Link.fromJson(json['ledger']),
+        Link.fromJson(json['operations']),
+        Link.fromJson(json['precedes']),
+        Link.fromJson(json['self']),
+        Link.fromJson(json['succeeds']),
       );
 }

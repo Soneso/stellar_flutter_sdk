@@ -98,8 +98,9 @@ class OfferResponse extends Response {
   /// Ledger sequence number when this offer was last modified.
   int lastModifiedLedger;
 
-  /// Timestamp when this offer was last modified.
-  String lastModifiedTime;
+  /// ISO 8601 modification time, or null when Horizon's history does not hold
+  /// the modification ledger.
+  String? lastModifiedTime;
 
   /// Hypermedia links to related resources.
   OfferResponseLinks links;
@@ -120,7 +121,8 @@ class OfferResponse extends Response {
   /// - [priceR] Price as rational number
   /// - [sponsor] Account sponsoring the offer's reserve
   /// - [lastModifiedLedger] Ledger sequence when last modified
-  /// - [lastModifiedTime] Timestamp when last modified
+  /// - [lastModifiedTime] Modification time, or null when Horizon's history
+  ///   does not hold the modification ledger
   /// - [links] Hypermedia links to related resources
   OfferResponse(
     this.id,

@@ -201,24 +201,24 @@ class TradeResponse extends Response {
   /// The base asset as an Asset object.
   ///
   /// Convenience getter that constructs an Asset from the base
-  /// asset type, code, and issuer fields.
+  /// asset type, code, and issuer fields. Native XLM has no code or issuer.
   Asset get baseAsset {
     return Asset.create(
       this.baseAssetType,
-      this.baseAssetCode!,
-      this.baseAssetIssuer!,
+      this.baseAssetCode,
+      this.baseAssetIssuer,
     );
   }
 
   /// The counter asset as an Asset object.
   ///
   /// Convenience getter that constructs an Asset from the counter
-  /// asset type, code, and issuer fields.
+  /// asset type, code, and issuer fields. Native XLM has no code or issuer.
   Asset get counterAsset {
     return Asset.create(
       this.counterAssetType,
-      this.counterAssetCode!,
-      this.counterAssetIssuer!,
+      this.counterAssetCode,
+      this.counterAssetIssuer,
     );
   }
 

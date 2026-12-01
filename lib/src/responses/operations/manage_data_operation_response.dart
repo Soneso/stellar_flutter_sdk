@@ -14,7 +14,7 @@ import '../transaction_response.dart';
 ///
 /// Fields:
 /// - [name] The key name of the data entry
-/// - [value] The base64-encoded value (empty string to delete the entry)
+/// - [value] The base64-encoded value, or an empty string for a deleted entry
 ///
 /// Example:
 /// ```dart
@@ -37,8 +37,8 @@ class ManageDataOperationResponse extends OperationResponse {
   /// The key name of the data entry
   String name;
 
-  /// The base64-encoded value (null to delete the entry)
-  String? value;
+  /// The base64-encoded value, or an empty string for a deleted entry
+  String value;
 
   /// Creates a ManageDataOperationResponse from Horizon API operation data.
   ///
@@ -47,7 +47,7 @@ class ManageDataOperationResponse extends OperationResponse {
   ///
   /// Parameters:
   /// - [name] The key name of the data entry
-  /// - [value] The base64-encoded value
+  /// - [value] The base64-encoded value, or an empty string for a deleted entry
   /// - [links] Hypermedia links to related resources
   /// - [id] Unique operation identifier
   /// - [pagingToken] Pagination cursor

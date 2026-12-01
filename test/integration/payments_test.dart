@@ -228,6 +228,18 @@ void main() {
 
       response = await sdk.submitTransaction(transaction);
       assert(response.success);
+      final expectedSource = MuxedAccount(
+        accountAId,
+        accountA.muxedAccountMed25519Id,
+      ).accountId;
+      expect(
+        response.successfulTransaction!.sourceAccountMuxed,
+        expectedSource,
+      );
+      expect(
+        response.successfulTransaction!.sourceAccountMuxedId,
+        '89829382193812',
+      );
       String? transactionHash = response.hash;
       print(response.hash);
 
@@ -260,10 +272,16 @@ void main() {
           .execute();
       for (TransactionResponse transaction in transactions.records) {
         if (transaction.hash == transactionHash) {
+          expect(transaction.sourceAccountMuxed, expectedSource);
+          expect(transaction.sourceAccountMuxedId, '89829382193812');
           found = true;
         }
       }
       assert(found);
+
+      final queried = await sdk.transactions.transaction(transactionHash!);
+      expect(queried.sourceAccountMuxed, expectedSource);
+      expect(queried.sourceAccountMuxedId, '89829382193812');
 
       // test operation & effects responses can be parsed
       var operationsPage = await sdk.operations

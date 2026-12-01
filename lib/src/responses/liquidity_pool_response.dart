@@ -19,6 +19,9 @@ import 'trade_response.dart';
 /// - [totalTrustlines]: Number of accounts holding pool shares
 /// - [totalShares]: Total outstanding pool share tokens
 /// - [reserves]: Current balances of each asset in the pool
+/// - [lastModifiedLedger]: Last modification ledger
+/// - [lastModifiedTime]: Modification time, or null when Horizon's history
+///   does not hold the modification ledger
 ///
 /// Returned by:
 /// - `sdk.liquidityPools.liquidityPool(poolId)` - Get specific pool
@@ -65,6 +68,13 @@ class LiquidityPoolResponse extends Response {
   String pagingToken;
   LiquidityPoolResponseLinks links;
 
+  /// Last modification ledger, sent by Horizon for each liquidity pool.
+  int lastModifiedLedger;
+
+  /// ISO 8601 modification time, or null when Horizon's history does not hold
+  /// the modification ledger. Horizon sends this field for every pool.
+  String? lastModifiedTime;
+
   /// Creates a LiquidityPoolResponse from Horizon API data.
   ///
   /// This constructor is typically called internally when deserializing JSON responses
@@ -79,6 +89,9 @@ class LiquidityPoolResponse extends Response {
   /// - [reserves] Current balances of each asset in the pool
   /// - [pagingToken] Cursor for pagination
   /// - [links] Hypermedia links to related resources
+  /// - [lastModifiedLedger] Last modification ledger
+  /// - [lastModifiedTime] Modification time, or null when Horizon's history
+  ///   does not hold the modification ledger
   LiquidityPoolResponse({
     required this.poolId,
     required this.fee,
@@ -88,6 +101,8 @@ class LiquidityPoolResponse extends Response {
     required this.reserves,
     required this.pagingToken,
     required this.links,
+    required this.lastModifiedLedger,
+    this.lastModifiedTime,
   });
 
   /// Creates a liquidity pool response from Horizon API JSON.
@@ -113,6 +128,8 @@ class LiquidityPoolResponse extends Response {
         links: json['_links'] == null
             ? throw Exception("links are null in horizon response")
             : LiquidityPoolResponseLinks.fromJson(json['_links']),
+        lastModifiedLedger: convertInt(json['last_modified_ledger'])!,
+        lastModifiedTime: json['last_modified_time'],
       );
 }
 
