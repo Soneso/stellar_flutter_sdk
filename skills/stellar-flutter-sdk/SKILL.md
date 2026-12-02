@@ -78,7 +78,7 @@ for (Signer signer in account.signers) {
 ### Assets
 
 ```dart
-// From your app: asset (Asset, for example balance.asset, operation.asset or offer.selling)
+// From your app: asset (Asset, for example balance.asset when not null, operation.asset or offer.selling)
 Asset xlm = Asset.NATIVE; // Returns AssetTypeNative instance
 
 // 1-4 char code -> AssetTypeCreditAlphaNum4; 5-12 char -> AssetTypeCreditAlphaNum12
@@ -94,7 +94,7 @@ if (asset is AssetTypeCreditAlphaNum) {
   String issuer = (asset as AssetTypeCreditAlphaNum).issuerId;
 }
 
-// BETTER for printing/logging: use canonical form (works for ALL asset types)
+// BETTER for printing/logging: use canonical form (native and credit assets; throws for a pool share asset)
 String display = Asset.canonicalForm(asset); // "native" for XLM, "USDC:GISSUER..." for custom
 print('Asset: $display');
 ```
