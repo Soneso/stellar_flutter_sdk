@@ -105,6 +105,7 @@ try {
 `ExtrasResultCodes` contains:
 - `transactionResultCode` -- transaction-level code (e.g., `tx_failed`, `tx_bad_seq`)
 - `operationsResultCodes` -- per-operation codes (e.g., `op_underfunded`, `op_no_trust`)
+- `innerTransactionResultCode` -- inner transaction code (`String?`), set for a fee bump failure that carries an inner result
 
 When `transactionResultCode` is `tx_failed`, individual operations report their own codes in `operationsResultCodes`.
 

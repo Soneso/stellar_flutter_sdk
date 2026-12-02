@@ -99,7 +99,7 @@ TransactionResponse tx = await sdk.transactions.transaction(txHash);
 print('Fee charged: ${tx.feeCharged}');
 print('Successful: ${tx.successful}');
 // WRONG: tx.memoType -- TransactionResponse does NOT have memoType
-// CORRECT: tx.memo returns a Memo? object (MemoText, MemoHash, etc.)
+// CORRECT: tx.memo returns a Memo object (MemoNone when the transaction has no memo)
 
 // Query transactions for an account
 Page<TransactionResponse> txs = await sdk.transactions
@@ -113,8 +113,8 @@ for (var tx in txs.records) {
   print('Transaction: ${tx.hash}');
   
   // Check memo type and extract value
-  Memo? memo = tx.memo;
-  if (memo != null && memo is! MemoNone) {
+  Memo memo = tx.memo;
+  if (memo is! MemoNone) {
     if (memo is MemoText) {
       // memo.text throws a FormatException for bytes that are not valid UTF-8
       print('  Memo (text): ${XdrUtf8.tryDecode(memo.bytes) ?? memo.bytes}');
