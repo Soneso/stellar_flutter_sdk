@@ -781,7 +781,7 @@ SEP-41 token transfer from the connected smart account to `recipient`. The decim
 
 **Returns:** An `OZTransactionResult` carrying the submission outcome.
 
-**Throws:** `SmartAccountWalletNotConnected`; `SmartAccountValidationException.invalidAddress` for malformed recipients; `SmartAccountValidationException.invalidInput` for self-transfer or invalid amount; `SmartAccountInvalidInput` (7003) when the simulated token call holds a wallet change, see [`adminContractCall`](#admincontractcall); downstream `SmartAccountTransactionException`, `WebAuthnException`, `SmartAccountCredentialException`.
+**Throws:** `SmartAccountWalletNotConnected`; `SmartAccountValidationException.invalidAddress` for malformed recipients; `SmartAccountValidationException.invalidInput` for self-transfer; `SmartAccountInvalidAmount` (7002) for an invalid amount; `SmartAccountInvalidInput` (7003) when the simulated token call holds a wallet change, see [`adminContractCall`](#admincontractcall); downstream `SmartAccountTransactionException`, `WebAuthnException`, `SmartAccountCredentialException`.
 
 #### fetchTokenDecimals
 

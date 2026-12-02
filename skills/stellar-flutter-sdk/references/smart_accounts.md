@@ -748,7 +748,7 @@ if (result.success) {
 }
 ```
 
-`transfer` throws `SmartAccountWalletNotConnected` when no wallet is connected, `SmartAccountValidationException` for a bad recipient or amount (`SmartAccountInvalidAddress` / `SmartAccountInvalidInput`), `SmartAccountTransactionException` for simulation/submission failures, and `WebAuthnException` for biometric cancellation. It also throws `SmartAccountInvalidInput` (7003) when the simulated token call holds a wallet change; see [adminContractCall](#admincontractcall).
+`transfer` throws `SmartAccountWalletNotConnected` when no wallet is connected, `SmartAccountValidationException` for a bad recipient (`SmartAccountInvalidAddress`, or `SmartAccountInvalidInput` for the smart account itself) or a bad amount (`SmartAccountInvalidAmount`), `SmartAccountTransactionException` for simulation/submission failures, and `WebAuthnException` for biometric cancellation. It also throws `SmartAccountInvalidInput` (7003) when the simulated token call holds a wallet change; see [adminContractCall](#admincontractcall).
 
 ### contractCall
 
