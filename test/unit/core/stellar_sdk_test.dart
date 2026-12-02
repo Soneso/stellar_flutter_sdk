@@ -390,6 +390,12 @@ void main() {
             'memo_type': 'none',
             'signatures': [],
             '_links': {
+              'account': {'href': '/transactions/account'},
+              'effects': {'href': '/transactions/effects'},
+              'ledger': {'href': '/transactions/ledger'},
+              'operations': {'href': '/transactions/operations'},
+              'precedes': {'href': '/transactions/precedes'},
+              'succeeds': {'href': '/transactions/succeeds'},
               'self': {'href': '/transactions/abc123def456'},
             },
           };
@@ -595,6 +601,12 @@ void main() {
             'memo_type': 'none',
             'signatures': [],
             '_links': {
+              'account': {'href': '/transactions/account'},
+              'effects': {'href': '/transactions/effects'},
+              'ledger': {'href': '/transactions/ledger'},
+              'operations': {'href': '/transactions/operations'},
+              'precedes': {'href': '/transactions/precedes'},
+              'succeeds': {'href': '/transactions/succeeds'},
               'self': {'href': '/transactions/feebump123'},
             },
           };
@@ -872,6 +884,12 @@ void main() {
             'memo_type': 'none',
             'signatures': [],
             '_links': {
+              'account': {'href': '/transactions/account'},
+              'effects': {'href': '/transactions/effects'},
+              'ledger': {'href': '/transactions/ledger'},
+              'operations': {'href': '/transactions/operations'},
+              'precedes': {'href': '/transactions/precedes'},
+              'succeeds': {'href': '/transactions/succeeds'},
               'self': {'href': '/transactions/xdr123'},
             },
           };

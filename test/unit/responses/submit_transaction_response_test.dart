@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
@@ -79,7 +82,173 @@ SubmitTransactionResponse _failedResponseWithResultXdr(String resultXdr) =>
       null,
     );
 
+void _expectRequiredField(
+  Map<String, dynamic> json,
+  String key,
+  Object? Function(Map<String, dynamic>) fromJson,
+) {
+  for (final includeNull in [false, true]) {
+    final invalid = Map<String, dynamic>.from(json);
+    if (includeNull) {
+      invalid[key] = null;
+    } else {
+      invalid.remove(key);
+    }
+    expect(
+      () => fromJson(invalid),
+      throwsA(isA<TypeError>()),
+      reason: '$key must reject ${includeNull ? "null" : "a missing value"}',
+    );
+  }
+}
+
 void main() {
+  group('Horizon submission diagnostics', () {
+    for (final optionalFields in ['present', 'absent', 'null']) {
+      test('failed fee bump diagnostics $optionalFields', () async {
+        final extras = <String, dynamic>{
+          'envelope_xdr': 'envelope',
+          'result_xdr': 'result',
+          'result_codes': <String, dynamic>{
+            'transaction': 'tx_fee_bump_inner_failed',
+            'operations': ['op_underfunded'],
+            if (optionalFields != 'absent')
+              'inner_transaction': optionalFields == 'present'
+                  ? 'tx_failed'
+                  : null,
+          },
+          if (optionalFields != 'absent')
+            'diagnostic_events': optionalFields == 'present'
+                ? ['event-one', 'event-two']
+                : null,
+        };
+        final body = <String, dynamic>{
+          'type': 'transaction_failed',
+          'title': 'Transaction Failed',
+          'status': 400,
+          if (optionalFields != 'absent')
+            'detail': optionalFields == 'present' ? 'Failure details' : null,
+          'extras': extras,
+        };
+        final sdk = StellarSDK('https://horizon.test');
+        final client = MockClient(
+          (request) async => http.Response(jsonEncode(body), 400),
+        );
+        sdk.httpClient = client;
+        addTearDown(client.close);
+        final response = await sdk.submitTransactionEnvelopeXdrBase64(
+          'envelope',
+          skipMemoRequiredCheck: true,
+        );
+        expect(response.success, isFalse);
+        expect(response.type, 'transaction_failed');
+        expect(response.title, 'Transaction Failed');
+        expect(response.status, 400);
+        expect(
+          response.detail,
+          optionalFields == 'present' ? 'Failure details' : null,
+        );
+        expect(response.envelopeXdr, 'envelope');
+        expect(response.resultXdr, 'result');
+        expect(response.extras!.strMetaXdr, isNull);
+        expect(response.extras!.strFeeMetaXdr, isNull);
+        expect(
+          response.extras!.resultCodes!.transactionResultCode,
+          'tx_fee_bump_inner_failed',
+        );
+        expect(response.extras!.resultCodes!.operationsResultCodes, [
+          'op_underfunded',
+        ]);
+        expect(
+          response.extras!.resultCodes!.innerTransactionResultCode,
+          optionalFields == 'present' ? 'tx_failed' : null,
+        );
+        expect(
+          response.extras!.diagnosticEvents,
+          optionalFields == 'present' ? ['event-one', 'event-two'] : null,
+        );
+        expect(response.extras!.invalidField, isNull);
+        expect(response.extras!.reason, isNull);
+      });
+    }
+
+    test('optional problem fields and extras tolerate explicit null', () {
+      final response = SubmitTransactionResponse.fromJson({
+        'type': null,
+        'title': null,
+        'status': null,
+        'detail': null,
+        'extras': {
+          'envelope_xdr': null,
+          'result_xdr': null,
+          'invalid_field': null,
+          'reason': null,
+        },
+      });
+      expect(response.type, isNull);
+      expect(response.title, isNull);
+      expect(response.status, isNull);
+      expect(response.detail, isNull);
+      expect(response.envelopeXdr, isNull);
+      expect(response.resultXdr, isNull);
+      expect(response.extras!.invalidField, isNull);
+      expect(response.extras!.reason, isNull);
+    });
+  });
+
+  group('Horizon synchronous malformed submissions', () {
+    for (final malformed in [true, false]) {
+      test(
+        malformed
+            ? 'malformed envelope omits result XDR'
+            : 'invalid UTF-8 omits envelope and result XDR',
+        () async {
+          final body = {
+            'type': malformed ? 'transaction_malformed' : 'bad_request',
+            'title': malformed ? 'Transaction Malformed' : 'Bad Request',
+            'status': 400,
+            'detail': 'The request cannot be decoded.',
+            'extras': malformed
+                ? {'envelope_xdr': 'not-base64'}
+                : {'invalid_field': 'tx', 'reason': 'invalid value'},
+          };
+          final sdk = StellarSDK('https://horizon.test');
+          final client = MockClient((request) async {
+            expect(request.method, 'POST');
+            expect(request.url.path, '/transactions');
+            return http.Response(jsonEncode(body), 400);
+          });
+          sdk.httpClient = client;
+          addTearDown(client.close);
+          final response = await sdk.submitTransactionEnvelopeXdrBase64(
+            'not-base64',
+            skipMemoRequiredCheck: true,
+          );
+          expect(response.success, isFalse);
+          expect(response.hash, isNull);
+          expect(response.ledger, isNull);
+          expect(response.successfulTransaction, isNull);
+          expect(response.envelopeXdr, malformed ? 'not-base64' : null);
+          expect(response.resultXdr, isNull);
+          expect(response.resultMetaXdr, isNull);
+          expect(response.feeMetaXdr, isNull);
+          expect(response.extras!.envelopeXdr, malformed ? 'not-base64' : null);
+          expect(response.extras!.resultXdr, isNull);
+          expect(response.extras!.strMetaXdr, isNull);
+          expect(response.extras!.strFeeMetaXdr, isNull);
+          expect(response.extras!.resultCodes, isNull);
+          expect(response.type, body['type']);
+          expect(response.title, body['title']);
+          expect(response.status, 400);
+          expect(response.detail, body['detail']);
+          expect(response.extras!.diagnosticEvents, isNull);
+          expect(response.extras!.invalidField, malformed ? null : 'tx');
+          expect(response.extras!.reason, malformed ? null : 'invalid value');
+        },
+      );
+    }
+  });
+
   group('SubmitTransactionResponse', () {
     group('fromJson - successful transaction', () {
       test('parses successful transaction response', () {
@@ -105,6 +274,12 @@ void main() {
           'memo_type': 'none',
           'signatures': ['sig1=='],
           '_links': {
+            'account': {'href': '/transactions/account'},
+            'effects': {'href': '/transactions/effects'},
+            'ledger': {'href': '/transactions/ledger'},
+            'operations': {'href': '/transactions/operations'},
+            'precedes': {'href': '/transactions/precedes'},
+            'succeeds': {'href': '/transactions/succeeds'},
             'self': {'href': '/transactions/abc123def456'},
           },
         };
@@ -146,6 +321,12 @@ void main() {
           'memo_type': 'none',
           'signatures': [],
           '_links': {
+            'account': {'href': '/transactions/account'},
+            'effects': {'href': '/transactions/effects'},
+            'ledger': {'href': '/transactions/ledger'},
+            'operations': {'href': '/transactions/operations'},
+            'precedes': {'href': '/transactions/precedes'},
+            'succeeds': {'href': '/transactions/succeeds'},
             'self': {'href': '/transactions/success123'},
           },
         };
@@ -299,6 +480,12 @@ void main() {
           'memo_type': 'none',
           'signatures': [],
           '_links': {
+            'account': {'href': '/transactions/account'},
+            'effects': {'href': '/transactions/effects'},
+            'ledger': {'href': '/transactions/ledger'},
+            'operations': {'href': '/transactions/operations'},
+            'precedes': {'href': '/transactions/precedes'},
+            'succeeds': {'href': '/transactions/succeeds'},
             'self': {'href': '/transactions/abc123'},
           },
         };
@@ -349,6 +536,12 @@ void main() {
             'memo_type': 'none',
             'signatures': [],
             '_links': {
+              'account': {'href': '/transactions/account'},
+              'effects': {'href': '/transactions/effects'},
+              'ledger': {'href': '/transactions/ledger'},
+              'operations': {'href': '/transactions/operations'},
+              'precedes': {'href': '/transactions/precedes'},
+              'succeeds': {'href': '/transactions/succeeds'},
               'self': {'href': '/transactions/abc123'},
             },
           };
@@ -382,6 +575,12 @@ void main() {
           'memo_type': 'none',
           'signatures': [],
           '_links': {
+            'account': {'href': '/transactions/account'},
+            'effects': {'href': '/transactions/effects'},
+            'ledger': {'href': '/transactions/ledger'},
+            'operations': {'href': '/transactions/operations'},
+            'precedes': {'href': '/transactions/precedes'},
+            'succeeds': {'href': '/transactions/succeeds'},
             'self': {'href': '/transactions/abc123'},
           },
         };
@@ -401,6 +600,7 @@ void main() {
         };
 
         final resultCodes = ExtrasResultCodes.fromJson(json);
+        _expectRequiredField(json, 'transaction', ExtrasResultCodes.fromJson);
 
         expect(resultCodes.transactionResultCode, equals('tx_bad_seq'));
         expect(resultCodes.operationsResultCodes, isNotNull);
@@ -564,22 +764,81 @@ void main() {
     });
 
     group('SubmitAsyncTransactionResponse', () {
+      test('async ERROR may omit rejection XDR or carry null', () {
+        for (final fields in [
+          <String, dynamic>{},
+          {'error_result_xdr': null},
+        ]) {
+          final response = SubmitAsyncTransactionResponse.fromJson({
+            'tx_status': 'ERROR',
+            'hash': 'hash',
+            ...fields,
+          }, 400);
+          expect(response.txStatus, 'ERROR');
+          expect(response.hash, 'hash');
+          expect(response.httpStatusCode, 400);
+          expect(response.errorResultXdr, isNull);
+        }
+      });
+
+      for (final includeResult in [true, false]) {
+        test(
+          'submits async envelope with HTTP 400 and ${includeResult ? "present" : "absent"} rejection XDR',
+          () async {
+            final client = MockClient((request) async {
+              expect(request.method, 'POST');
+              expect(request.url.path, '/transactions_async');
+              return http.Response(
+                jsonEncode({
+                  'tx_status': 'ERROR',
+                  'hash': 'errorhash456',
+                  if (includeResult) 'error_result_xdr': 'rejection-result',
+                }),
+                400,
+              );
+            });
+            final sdk = StellarSDK('https://horizon.test');
+            sdk.httpClient = client;
+            addTearDown(client.close);
+
+            final response = await sdk.submitAsyncTransactionEnvelopeXdrBase64(
+              'envelope',
+              skipMemoRequiredCheck: true,
+            );
+
+            expect(response.txStatus, 'ERROR');
+            expect(response.hash, 'errorhash456');
+            expect(response.httpStatusCode, 400);
+            expect(
+              response.errorResultXdr,
+              includeResult ? 'rejection-result' : null,
+            );
+          },
+        );
+      }
+
       test('parses async response with PENDING status', () {
         final json = {'tx_status': 'PENDING', 'hash': 'asynchash123'};
 
         final response = SubmitAsyncTransactionResponse.fromJson(json, 200);
 
         expect(response.txStatus, equals('PENDING'));
+        expect(response.errorResultXdr, isNull);
         expect(response.hash, equals('asynchash123'));
         expect(response.httpStatusCode, equals(200));
       });
 
       test('parses async response with ERROR status', () {
-        final json = {'tx_status': 'ERROR', 'hash': 'errorhash456'};
+        final json = {
+          'tx_status': 'ERROR',
+          'error_result_xdr': 'rejection-result',
+          'hash': 'errorhash456',
+        };
 
         final response = SubmitAsyncTransactionResponse.fromJson(json, 400);
 
         expect(response.txStatus, equals('ERROR'));
+        expect(response.errorResultXdr, 'rejection-result');
         expect(response.hash, equals('errorhash456'));
         expect(response.httpStatusCode, equals(400));
       });
@@ -590,6 +849,7 @@ void main() {
         final response = SubmitAsyncTransactionResponse.fromJson(json, 409);
 
         expect(response.txStatus, equals('DUPLICATE'));
+        expect(response.errorResultXdr, isNull);
         expect(response.hash, equals('duphash789'));
         expect(response.httpStatusCode, equals(409));
       });
@@ -600,6 +860,7 @@ void main() {
         final response = SubmitAsyncTransactionResponse.fromJson(json, 503);
 
         expect(response.txStatus, equals('TRY_AGAIN_LATER'));
+        expect(response.errorResultXdr, isNull);
         expect(response.hash, equals('retryhash101'));
         expect(response.httpStatusCode, equals(503));
       });

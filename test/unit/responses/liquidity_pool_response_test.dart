@@ -4,13 +4,15 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 void main() {
   group('LiquidityPoolResponse', () {
     test('parses JSON with all fields correctly', () {
-      final json = {
+      final json = <String, dynamic>{
         'id':
             'dd7b1ab831c273310ddbec6f97870aa83c2fbd78ce22aded37ecbf4f3380fac7',
         'fee_bp': 30,
         'type': 'constant_product',
         'total_trustlines': '150',
         'total_shares': '5000.0000000',
+        'last_modified_ledger': 123,
+        'last_modified_time': '2023-08-15T10:30:45Z',
         'reserves': [
           {
             'amount': '1000.0000000',
@@ -49,10 +51,30 @@ void main() {
       expect(response.totalTrustlines, equals('150'));
       expect(response.totalShares, equals('5000.0000000'));
       expect(response.pagingToken, equals('test-token'));
+      expect(response.lastModifiedLedger, 123);
+      expect(response.lastModifiedTime, '2023-08-15T10:30:45Z');
+      json['last_modified_time'] = null;
+      final withoutLedger = LiquidityPoolResponse.fromJson(json);
+      expect(withoutLedger.lastModifiedLedger, 123);
+      expect(withoutLedger.lastModifiedTime, isNull);
+      json.remove('last_modified_time');
+      final omittedTime = LiquidityPoolResponse.fromJson(json);
+      expect(omittedTime.lastModifiedTime, isNull);
+      json.remove('last_modified_ledger');
+      expect(
+        () => LiquidityPoolResponse.fromJson(json),
+        throwsA(isA<TypeError>()),
+      );
+      json['last_modified_ledger'] = null;
+      expect(
+        () => LiquidityPoolResponse.fromJson(json),
+        throwsA(isA<TypeError>()),
+      );
     });
 
     test('parses reserves correctly', () {
       final json = {
+        'last_modified_ledger': 123,
         'id': 'test-pool-id',
         'fee_bp': 30,
         'type': 'constant_product',
@@ -89,6 +111,7 @@ void main() {
 
     test('parses links correctly', () {
       final json = {
+        'last_modified_ledger': 123,
         'id': 'test-pool-id',
         'fee_bp': 30,
         'type': 'constant_product',
@@ -129,6 +152,7 @@ void main() {
 
     test('converts fee basis points to integer', () {
       final json = {
+        'last_modified_ledger': 123,
         'id': 'test-pool-id',
         'fee_bp': 30,
         'type': 'constant_product',
@@ -153,6 +177,7 @@ void main() {
 
     test('throws exception when fee is null', () {
       final json = {
+        'last_modified_ledger': 123,
         'id': 'test-pool-id',
         'fee_bp': null,
         'type': 'constant_product',
@@ -174,6 +199,7 @@ void main() {
 
     test('throws exception when reserves are null', () {
       final json = {
+        'last_modified_ledger': 123,
         'id': 'test-pool-id',
         'fee_bp': 30,
         'type': 'constant_product',
@@ -193,6 +219,7 @@ void main() {
 
     test('throws exception when links are null', () {
       final json = {
+        'last_modified_ledger': 123,
         'id': 'test-pool-id',
         'fee_bp': 30,
         'type': 'constant_product',
@@ -338,6 +365,8 @@ void main() {
           ],
         },
         '_links': {
+          'next': {'href': '/page/next'},
+          'prev': {'href': '/page/prev'},
           'self': {
             'href': 'https://horizon.stellar.org/liquidity_pools/test/trades',
           },
@@ -358,6 +387,8 @@ void main() {
       final json = {
         '_embedded': {'records': null},
         '_links': {
+          'next': {'href': '/page/next'},
+          'prev': {'href': '/page/prev'},
           'self': {'href': 'https://example.com'},
         },
       };

@@ -404,7 +404,7 @@ void main() {
     group('requestExecute static method', () {
       test('executes request for custom URI', () async {
         final mockResponse =
-            '{"_embedded": {"records": []}, "_links": {"self": {"href": "test"}}}';
+            '{"_embedded": {"records": []}, "_links": {"self": {"href": "test"}, "next": {"href": "test?cursor=next"}, "prev": {"href": "test?cursor=prev"}}}';
         final client = MockClient((request) async {
           expect(request.url.toString(), contains('/offers'));
           return http.Response(mockResponse, 200);

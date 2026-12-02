@@ -407,7 +407,7 @@ void main() {
 
       test('executes request with all filters applied', () async {
         final mockResponse =
-            '{"_embedded": {"records": []}, "_links": {"self": {"href": "test"}}}';
+            '{"_embedded": {"records": []}, "_links": {"self": {"href": "test"}, "next": {"href": "test?cursor=next"}, "prev": {"href": "test?cursor=prev"}}}';
         final client = MockClient((request) async {
           expect(request.url.queryParameters['offer_id'], equals('12345'));
           expect(
@@ -443,7 +443,7 @@ void main() {
     group('requestExecute static method', () {
       test('executes request for custom URI', () async {
         final mockResponse =
-            '{"_embedded": {"records": []}, "_links": {"self": {"href": "test"}}}';
+            '{"_embedded": {"records": []}, "_links": {"self": {"href": "test"}, "next": {"href": "test?cursor=next"}, "prev": {"href": "test?cursor=prev"}}}';
         final client = MockClient((request) async {
           expect(request.url.toString(), contains('/trades'));
           return http.Response(mockResponse, 200);
@@ -463,7 +463,7 @@ void main() {
 
       test('includes proper headers in request', () async {
         final mockResponse =
-            '{"_embedded": {"records": []}, "_links": {"self": {"href": "test"}}}';
+            '{"_embedded": {"records": []}, "_links": {"self": {"href": "test"}, "next": {"href": "test?cursor=next"}, "prev": {"href": "test?cursor=prev"}}}';
         final client = MockClient((request) async {
           expect(request.headers['X-Client-Name'], isNotNull);
           expect(request.headers['X-Client-Version'], isNotNull);

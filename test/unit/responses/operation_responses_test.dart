@@ -1,6 +1,26 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
+void _expectRequiredField(
+  Map<String, dynamic> json,
+  String key,
+  Object? Function(Map<String, dynamic>) fromJson,
+) {
+  for (final includeNull in [false, true]) {
+    final invalid = Map<String, dynamic>.from(json);
+    if (includeNull) {
+      invalid[key] = null;
+    } else {
+      invalid.remove(key);
+    }
+    expect(
+      () => fromJson(invalid),
+      throwsA(isA<TypeError>()),
+      reason: '$key must reject ${includeNull ? "null" : "a missing value"}',
+    );
+  }
+}
+
 void main() {
   group('OperationResponseLinks', () {
     test('should parse fromJson with all links', () {
@@ -465,10 +485,25 @@ void main() {
       };
 
       final response = PathPaymentStrictReceiveOperationResponse.fromJson(json);
+      for (final key in ['source_amount', 'source_max']) {
+        _expectRequiredField(
+          json,
+          key,
+          PathPaymentStrictReceiveOperationResponse.fromJson,
+        );
+      }
 
       expect(response.amount, equals('100.0'));
       expect(response.sourceAmount, equals('105.0'));
       expect(response.sourceMax, equals('110.0'));
+      final failed = PathPaymentStrictReceiveOperationResponse.fromJson({
+        ...json,
+        'transaction_successful': false,
+        'source_amount': '0.0000000',
+      });
+      expect(failed.transactionSuccessful, isFalse);
+      expect(failed.sourceAmount, '0.0000000');
+      expect(failed.sourceMax, '110.0');
       expect(response.path, hasLength(1));
       expect(response.path[0], isA<Asset>());
     });
@@ -583,12 +618,13 @@ void main() {
       };
 
       final response = ManageDataOperationResponse.fromJson(json);
+      _expectRequiredField(json, 'value', ManageDataOperationResponse.fromJson);
 
       expect(response.name, equals('config'));
       expect(response.value, equals('dmFsdWU='));
     });
 
-    test('should handle data deletion with null value', () {
+    test('should handle data deletion with empty value', () {
       final json = {
         'type_i': 10,
         'type': 'manage_data',
@@ -599,7 +635,7 @@ void main() {
         'created_at': '2024-01-15T17:00:00Z',
         'transaction_hash': 'hash334',
         'name': 'config',
-        'value': null,
+        'value': '',
         '_links': {
           'effects': {'href': 'url'},
           'precedes': {'href': 'url'},
@@ -610,7 +646,7 @@ void main() {
       };
 
       final response = ManageDataOperationResponse.fromJson(json);
-      expect(response.value, isNull);
+      expect(response.value, '');
     });
   });
 
@@ -726,9 +762,7 @@ void main() {
           },
           {
             'destination': 'GDEST2',
-            'predicate': {
-              'relative_time': {'seconds': 3600},
-            },
+            'predicate': {'rel_before': '3600'},
           },
         ],
         '_links': {
@@ -746,6 +780,7 @@ void main() {
       expect(response.asset, isA<Asset>());
       expect(response.amount, equals('500.0'));
       expect(response.claimants, hasLength(2));
+      expect(response.claimants[1].predicate.beforeRelativeTime, '3600');
     });
 
     test('should parse ClaimClaimableBalanceOperationResponse', () {
@@ -1003,6 +1038,9 @@ void main() {
       };
 
       final response = ClawbackOperationResponse.fromJson(json);
+      for (final key in ['asset_code', 'asset_issuer']) {
+        _expectRequiredField(json, key, ClawbackOperationResponse.fromJson);
+      }
 
       expect(response.assetType, equals('credit_alphanum4'));
       expect(response.assetCode, equals('USD'));
@@ -1159,10 +1197,18 @@ void main() {
       };
 
       final response = SetTrustlineFlagsOperationResponse.fromJson(json);
+      for (final key in ['asset_code', 'asset_issuer']) {
+        _expectRequiredField(
+          json,
+          key,
+          SetTrustlineFlagsOperationResponse.fromJson,
+        );
+      }
 
       expect(response.trustor, equals('GTRUSTOR'));
       expect(response.assetType, equals('credit_alphanum4'));
       expect(response.assetCode, equals('USD'));
+      expect(response.assetIssuer, equals('GISSUER'));
       expect(response.setFlagsInt, equals([1]));
       expect(response.setFlags, equals(['authorized']));
       expect(response.clearFlagsInt, equals([2]));
@@ -1240,7 +1286,7 @@ void main() {
         'asset_code': 'EUR',
         'asset_issuer': 'GISSUER',
         'authorize': true,
-        'authorize_to_maintain_liabilities': false,
+        'authorize_to_maintain_liabilities': true,
         '_links': {
           'effects': {'href': 'url'},
           'precedes': {'href': 'url'},
@@ -1251,6 +1297,9 @@ void main() {
       };
 
       final response = AllowTrustOperationResponse.fromJson(json);
+      for (final key in ['authorize', 'authorize_to_maintain_liabilities']) {
+        _expectRequiredField(json, key, AllowTrustOperationResponse.fromJson);
+      }
 
       expect(response.trustor, equals('GTRUSTOR'));
       expect(response.trustee, equals('GISSUER'));
@@ -1258,7 +1307,16 @@ void main() {
       expect(response.trusteeMuxedId, equals('9999'));
       expect(response.assetCode, equals('EUR'));
       expect(response.authorize, equals(true));
-      expect(response.authorizeToMaintainLiabilities, equals(false));
+      expect(response.authorizeToMaintainLiabilities, equals(true));
+      for (final maintain in [false, true]) {
+        final restricted = AllowTrustOperationResponse.fromJson({
+          ...json,
+          'authorize': false,
+          'authorize_to_maintain_liabilities': maintain,
+        });
+        expect(restricted.authorize, isFalse);
+        expect(restricted.authorizeToMaintainLiabilities, maintain);
+      }
     });
 
     test('should parse CreatePassiveSellOfferOperationResponse', () {
@@ -1362,7 +1420,13 @@ void main() {
       };
 
       final response = PathPaymentStrictSendOperationResponse.fromJson(json);
+      _expectRequiredField(
+        json,
+        'asset_type',
+        PathPaymentStrictSendOperationResponse.fromJson,
+      );
 
+      expect(response.assetType, 'credit_alphanum4');
       expect(response.sourceAmount, equals('100.0'));
       expect(response.destinationMin, equals('95.0'));
       expect(response.amount, equals('97.0'));
@@ -1633,7 +1697,9 @@ Map<String, dynamic> _createMinimalOperationJson(int typeI) {
       break;
     case 19: // Clawback
       baseJson.addAll({
-        'asset_type': 'native',
+        'asset_type': 'credit_alphanum4',
+        'asset_code': 'USD',
+        'asset_issuer': 'GISSUER',
         'from': 'GFROM',
         'amount': '100.0',
       });
@@ -1645,7 +1711,12 @@ Map<String, dynamic> _createMinimalOperationJson(int typeI) {
       });
       break;
     case 21: // SetTrustlineFlags
-      baseJson.addAll({'trustor': 'GTRUSTOR', 'asset_type': 'native'});
+      baseJson.addAll({
+        'trustor': 'GTRUSTOR',
+        'asset_type': 'credit_alphanum4',
+        'asset_code': 'USD',
+        'asset_issuer': 'GISSUER',
+      });
       break;
     case 22: // LiquidityPoolDeposit
       baseJson.addAll({

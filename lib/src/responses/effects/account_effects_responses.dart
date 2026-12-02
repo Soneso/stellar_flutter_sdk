@@ -402,7 +402,7 @@ class AccountThresholdsUpdatedEffectResponse extends EffectResponse {
 /// final effects = await sdk.effects.forAccount('account_id').execute();
 /// for (var effect in effects.records) {
 ///   if (effect is AccountHomeDomainUpdatedEffectResponse) {
-///     print('Home domain set to: ${effect.homeDomain ?? "none"}');
+///     print('Home domain set to: ${effect.homeDomain}');
 ///   }
 /// }
 /// ```
@@ -411,8 +411,8 @@ class AccountThresholdsUpdatedEffectResponse extends EffectResponse {
 /// - [SetOptionsOperation] for setting home domain
 /// - [Stellar developer docs](https://developers.stellar.org)
 class AccountHomeDomainUpdatedEffectResponse extends EffectResponse {
-  /// The new home domain for the account, or null if cleared
-  String? homeDomain;
+  /// The new home domain for the account, or an empty string if cleared
+  String homeDomain;
 
   /// Creates an AccountHomeDomainUpdatedEffectResponse from Horizon API effect data.
   ///
@@ -420,7 +420,7 @@ class AccountHomeDomainUpdatedEffectResponse extends EffectResponse {
   /// records from Horizon API responses.
   ///
   /// Parameters:
-  /// - [homeDomain] The new home domain for the account, or null if cleared
+  /// - [homeDomain] The new home domain for the account, or an empty string if cleared
   AccountHomeDomainUpdatedEffectResponse(
     this.homeDomain,
     super.id,

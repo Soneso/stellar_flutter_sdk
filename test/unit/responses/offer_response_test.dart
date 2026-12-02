@@ -3,50 +3,58 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 void main() {
   group('OfferResponse', () {
-    test('parses JSON with all fields correctly', () {
-      final json = {
-        'id': '123456',
-        'paging_token': 'token-123456',
-        'seller': 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7',
-        'selling': {
-          'asset_type': 'credit_alphanum4',
-          'asset_code': 'USDC',
-          'asset_issuer':
-              'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5',
-        },
-        'buying': {'asset_type': 'native'},
-        'amount': '100.0000000',
-        'price': '2.5000000',
-        'price_r': {'n': 5, 'd': 2},
-        'sponsor': 'GCKG5WGBIJP74UDNRIRDFGENNIH5Y3KZ4KITCTUM4CWMB7LWPGDHKCPM',
-        'last_modified_ledger': 1234567,
-        'last_modified_time': '2023-08-15T10:30:45Z',
-        '_links': {
-          'self': {'href': 'https://horizon.stellar.org/offers/123456'},
-          'offer_maker': {
-            'href':
-                'https://horizon.stellar.org/accounts/GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7',
+    for (final modifiedTime in ['2023-08-15T10:30:45Z', null]) {
+      test('parses offer modification time $modifiedTime', () {
+        final json = {
+          'id': '123456',
+          'paging_token': 'token-123456',
+          'seller': 'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7',
+          'selling': {
+            'asset_type': 'credit_alphanum4',
+            'asset_code': 'USDC',
+            'asset_issuer':
+                'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5',
           },
-        },
-      };
+          'buying': {'asset_type': 'native'},
+          'amount': '100.0000000',
+          'price': '2.5000000',
+          'price_r': {'n': 5, 'd': 2},
+          'sponsor': 'GCKG5WGBIJP74UDNRIRDFGENNIH5Y3KZ4KITCTUM4CWMB7LWPGDHKCPM',
+          'last_modified_ledger': 1234567,
+          'last_modified_time': modifiedTime,
+          '_links': {
+            'self': {'href': 'https://horizon.stellar.org/offers/123456'},
+            'offer_maker': {
+              'href':
+                  'https://horizon.stellar.org/accounts/GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7',
+            },
+          },
+        };
 
-      final response = OfferResponse.fromJson(json);
+        final response = OfferResponse.fromJson(json);
 
-      expect(response.id, equals('123456'));
-      expect(response.pagingToken, equals('token-123456'));
-      expect(
-        response.seller,
-        equals('GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7'),
-      );
-      expect(response.amount, equals('100.0000000'));
-      expect(response.price, equals('2.5000000'));
-      expect(
-        response.sponsor,
-        equals('GCKG5WGBIJP74UDNRIRDFGENNIH5Y3KZ4KITCTUM4CWMB7LWPGDHKCPM'),
-      );
-      expect(response.lastModifiedLedger, equals(1234567));
-      expect(response.lastModifiedTime, equals('2023-08-15T10:30:45Z'));
-    });
+        expect(response.id, equals('123456'));
+        expect(response.pagingToken, equals('token-123456'));
+        expect(
+          response.seller,
+          equals('GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7'),
+        );
+        expect(response.amount, equals('100.0000000'));
+        expect(response.price, equals('2.5000000'));
+        expect(
+          response.sponsor,
+          equals('GCKG5WGBIJP74UDNRIRDFGENNIH5Y3KZ4KITCTUM4CWMB7LWPGDHKCPM'),
+        );
+        expect(response.lastModifiedLedger, equals(1234567));
+        expect(response.lastModifiedTime, equals(modifiedTime));
+        expect(response.selling, isA<AssetTypeCreditAlphaNum4>());
+        expect(response.buying, isA<AssetTypeNative>());
+        expect(response.priceR.n, 5);
+        expect(response.priceR.d, 2);
+        expect(response.links.self.href, isNotEmpty);
+        expect(response.links.offerMaker.href, isNotEmpty);
+      });
+    }
 
     test('parses selling asset correctly', () {
       final json = {

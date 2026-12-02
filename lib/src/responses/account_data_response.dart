@@ -94,11 +94,15 @@ class AccountDataResponse extends Response {
   /// The base64 encoded value of the data entry
   final String value;
 
+  /// Sponsoring account, sent by Horizon when the data entry is sponsored.
+  final String? sponsor;
+
   /// Creates an AccountDataResponse from Horizon API data.
   ///
   /// Parameters:
   /// - [value]: Base64-encoded data entry value
-  AccountDataResponse(this.value);
+  /// - [sponsor]: Sponsoring account when the entry is sponsored
+  AccountDataResponse(this.value, [this.sponsor]);
 
   /// Gets the decoded raw value as bytes
   Uint8List get decodedValue => base64Decode(value);
@@ -117,10 +121,14 @@ class AccountDataResponse extends Response {
     }
   }
 
+  /// Creates an account data response from Horizon API JSON.
   factory AccountDataResponse.fromJson(Map<String, dynamic> json) {
-    return AccountDataResponse(json['value'] as String);
+    return AccountDataResponse(json['value'] as String, json['sponsor']);
   }
 
   /// Converts this account data response to a JSON map.
-  Map<String, dynamic> toJson() => {'value': value};
+  Map<String, dynamic> toJson() => {
+    'value': value,
+    if (sponsor != null) 'sponsor': sponsor,
+  };
 }

@@ -19,7 +19,7 @@ extension SubmitTransactionResponseX on SubmitTransactionResponse {
       }
     } else {
       print('Transaction failed!');
-      if (extras?.resultCodes?.transactionResultCode?.isNotEmpty ?? false) {
+      if (extras?.resultCodes?.transactionResultCode.isNotEmpty ?? false) {
         print(extras?.resultCodes?.transactionResultCode);
       }
       if (extras?.resultCodes?.operationsResultCodes?.isNotEmpty ?? false) {

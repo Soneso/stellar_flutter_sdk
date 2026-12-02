@@ -122,6 +122,12 @@ http.Response submitSuccessBody() {
     'memo_type': 'none',
     'signatures': [],
     '_links': {
+      'account': {'href': '/transactions/account'},
+      'effects': {'href': '/transactions/effects'},
+      'ledger': {'href': '/transactions/ledger'},
+      'operations': {'href': '/transactions/operations'},
+      'precedes': {'href': '/transactions/precedes'},
+      'succeeds': {'href': '/transactions/succeeds'},
       'self': {'href': '/transactions/abc123def456'},
     },
   };

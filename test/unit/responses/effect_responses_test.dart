@@ -1,6 +1,26 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
+void _expectRequiredField(
+  Map<String, dynamic> json,
+  String key,
+  Object? Function(Map<String, dynamic>) fromJson,
+) {
+  for (final includeNull in [false, true]) {
+    final invalid = Map<String, dynamic>.from(json);
+    if (includeNull) {
+      invalid[key] = null;
+    } else {
+      invalid.remove(key);
+    }
+    expect(
+      () => fromJson(invalid),
+      throwsA(isA<TypeError>()),
+      reason: '$key must reject ${includeNull ? "null" : "a missing value"}',
+    );
+  }
+}
+
 void main() {
   group('EffectResponse', () {
     group('fromJson type discrimination', () {
@@ -324,10 +344,22 @@ void main() {
         };
 
         final effect = AccountHomeDomainUpdatedEffectResponse.fromJson(json);
+        _expectRequiredField(
+          json,
+          'home_domain',
+          AccountHomeDomainUpdatedEffectResponse.fromJson,
+        );
 
         expect(effect.type_i, equals(5));
         expect(effect.type, equals('account_home_domain_updated'));
         expect(effect.homeDomain, equals('example.com'));
+        expect(
+          AccountHomeDomainUpdatedEffectResponse.fromJson({
+            ...json,
+            'home_domain': '',
+          }).homeDomain,
+          '',
+        );
       });
     });
 
@@ -584,6 +616,12 @@ void main() {
         };
 
         final effect = TrustlineAuthorizedEffectResponse.fromJson(json);
+        expect(effect.assetCode, 'USD');
+        _expectRequiredField(
+          json,
+          'asset_code',
+          TrustlineAuthorizedEffectResponse.fromJson,
+        );
 
         expect(effect.type_i, equals(23));
         expect(effect.type, equals('trustline_authorized'));
@@ -616,6 +654,12 @@ void main() {
         };
 
         final effect = TrustlineDeauthorizedEffectResponse.fromJson(json);
+        expect(effect.assetCode, 'USD');
+        _expectRequiredField(
+          json,
+          'asset_code',
+          TrustlineDeauthorizedEffectResponse.fromJson,
+        );
 
         expect(effect.type_i, equals(24));
         expect(effect.type, equals('trustline_deauthorized'));
@@ -645,6 +689,12 @@ void main() {
             TrustlineAuthorizedToMaintainLiabilitiesEffectResponse.fromJson(
               json,
             );
+        expect(effect.assetCode, 'USD');
+        _expectRequiredField(
+          json,
+          'asset_code',
+          TrustlineAuthorizedToMaintainLiabilitiesEffectResponse.fromJson,
+        );
 
         expect(effect.type_i, equals(25));
         expect(
@@ -657,6 +707,7 @@ void main() {
     group('TrustLineFlagsUpdatedEffectResponse', () {
       test('parses trustline flags updated effect', () {
         final json = {
+          'asset_issuer': 'GISSUER',
           'id': '123',
           'type_i': 26,
           'type': 'trustline_flags_updated',
@@ -677,6 +728,15 @@ void main() {
         };
 
         final effect = TrustLineFlagsUpdatedEffectResponse.fromJson(json);
+        expect(effect.assetCode, 'USD');
+        expect(effect.assetIssuer, 'GISSUER');
+        for (final key in ['asset_code', 'asset_issuer']) {
+          _expectRequiredField(
+            json,
+            key,
+            TrustLineFlagsUpdatedEffectResponse.fromJson,
+          );
+        }
 
         expect(effect.type_i, equals(26));
         expect(effect.type, equals('trustline_flags_updated'));
