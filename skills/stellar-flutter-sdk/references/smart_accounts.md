@@ -920,7 +920,7 @@ final result = await kit.transactionOperations.submit(
 );
 ```
 
-The SDK simulates the host function, signs auth entries whose address matches the connected smart account, re-simulates, and submits. Pass an empty `auth` list in most cases; pre-supplied entries are forwarded unchanged. See [XDR](./xdr.md) for constructing `XdrHostFunction` values.
+The SDK simulates the host function, signs auth entries whose address matches the connected smart account, re-simulates, and submits. Pass an empty `auth` list in most cases. Supplied entries go into the first simulation. The SDK submits the entries the simulation returns and signs those of the connected smart account. See [XDR](./xdr.md) for constructing `XdrHostFunction` values.
 
 ### fundWallet
 
