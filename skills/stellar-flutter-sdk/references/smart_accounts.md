@@ -551,7 +551,7 @@ final OZConnectToContractResult result =
 // Emits OZSmartAccountEventHeadlessConnected; afterwards isHeadless == true, credentialId == null.
 ```
 
-The connection holds no credential, so single-passkey operations (`submit`, `transfer`, `contractCall`, `executeAndSubmit`, and any call left at the default empty `selectedSigners`) throw `SmartAccountValidationException`; pass an explicit signer instead. Throws `SmartAccountInvalidAddress` for a malformed `C…` address, `SmartAccountWalletNotFound` when no contract exists at `contractId`, and `SmartAccountWalletCodeNotAccepted` before the kit connects when the contract runs code that is not in `acceptedWasmHashes`.
+The connection holds no credential, so single-passkey operations (`submit`, `transfer`, `contractCall`, `adminContractCall`, `executeAndSubmit`, and any call left at the default empty `selectedSigners`) throw `SmartAccountValidationException`; pass an explicit signer instead. Throws `SmartAccountInvalidAddress` for a malformed `C…` address, `SmartAccountWalletNotFound` when no contract exists at `contractId`, and `SmartAccountWalletCodeNotAccepted` before the kit connects when the contract runs code that is not in `acceptedWasmHashes`.
 
 ---
 
@@ -748,11 +748,11 @@ if (result.success) {
 }
 ```
 
-`transfer` throws `SmartAccountWalletNotConnected` when no wallet is connected, `SmartAccountValidationException` for a bad recipient or amount (`SmartAccountInvalidAddress` / `SmartAccountInvalidInput`), `SmartAccountTransactionException` for simulation/submission failures, and `WebAuthnException` for biometric cancellation.
+`transfer` throws `SmartAccountWalletNotConnected` when no wallet is connected, `SmartAccountValidationException` for a bad recipient or amount (`SmartAccountInvalidAddress` / `SmartAccountInvalidInput`), `SmartAccountTransactionException` for simulation/submission failures, and `WebAuthnException` for biometric cancellation. It also throws `SmartAccountInvalidInput` (7003) when the simulated token call holds a wallet change; see [adminContractCall](#admincontractcall).
 
 ### contractCall
 
-Calls an arbitrary function on an external contract, authorized by the smart account through a matching context rule (`CallContract(target)` or `Default`).
+Calls an arbitrary function on an external contract, authorized by the smart account through a matching context rule (`CallContract(target)` or `Default`). It refuses every wallet change, including a nested one such as a wallet function that the target contract calls, with `SmartAccountInvalidInput` (7003) before the kit asks a signer. To change the wallet, submit the wallet function directly through [adminContractCall](#admincontractcall).
 
 ```dart
 import 'package:dio/dio.dart' as dio;
@@ -797,9 +797,90 @@ final result = await kit.transactionOperations.contractCall(
 
 `OZResolveContextRuleIds` is `Future<List<int>> Function(XdrSorobanAuthorizationEntry entry, int index)`. Supply it to disambiguate which context rule authorizes an entry when multiple match — see [Context Rules, Policies, and Multi-Signer](./smart_accounts_policies.md).
 
+### adminContractCall
+
+Calls `targetFn` on `target` on the admin signing path, the path that signs a change of the smart account itself. Parameters and signing flow are those of `contractCall`.
+
+```dart
+import 'package:dio/dio.dart' as dio;
+
+Future<OZTransactionResult> adminContractCall({
+  required String target,
+  required String targetFn,
+  List<XdrSCVal> targetArgs = const <XdrSCVal>[],
+  OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
+  dio.CancelToken? cancelToken,
+});
+```
+
+A wallet change is a call to one of these functions on the connected smart account, at any depth of an authorization entry of that smart account:
+
+- `execute` and `upgrade`
+- `add_signer`, `remove_signer`, and `batch_add_signer`
+- `add_policy` and `remove_policy`
+- `add_context_rule`, `remove_context_rule`, `update_context_rule_name`, and `update_context_rule_valid_until`
+
+The generic methods `transfer`, `contractCall`, `submit`, `fundWallet`, `multiSignerTransfer`, `multiSignerContractCall`, and `submitWithMultipleSigners` refuse every wallet change. That includes a wallet change in the simulation of the host function, such as a target contract that calls a wallet function. The check runs after the simulation and before the kit asks any signer, so the kit signs and submits nothing. The error is `SmartAccountInvalidInput` (code 7003) with this message:
+
+```text
+Refusing a smart-account mutation on a generic signing path. Use the dedicated admin signing method.
+```
+
+These methods sign on the admin path:
+
+- the methods of `OZSignerManager`, `OZPolicyManager`, and `OZContextRuleManager` for signers, policies, and context rules, with or without `selectedSigners`;
+- `executeAndSubmit` and `multiSignerExecuteAndSubmit` for `execute`;
+- `adminContractCall` and [multiSignerAdminContractCall](./smart_accounts_policies.md#multisigneradmincontractcall) for a wallet function that no manager builds, such as `upgrade` or `batch_add_signer`.
+
+Passing the connected wallet as `target` of `executeAndSubmit` or `multiSignerExecuteAndSubmit` fails the simulation with `SmartAccountTransactionSimulationFailed` (5001), because Soroban prohibits contract re-entry. To change the wallet, use the matching manager method, or submit the wallet function directly through `adminContractCall` or `multiSignerAdminContractCall`.
+
+On the admin path, each authorization entry of the smart account holds at most one wallet change, at the root of its tree. That root equals the submitted call byte for byte. An entry without a wallet change passes. A second or nested wallet change in one tree, and a root wallet change that differs from the submitted call, throw `SmartAccountInvalidInput` (7003).
+
+An `upgrade` root follows the contract signature `upgrade(new_wasm_hash: BytesN<32>, operator: Address)`. The first argument must be a 32-byte WASM hash listed in `acceptedWasmHashes` (see [Accepted account builds](#accepted-account-builds)), and the operator must be the smart account itself. After a successful simulation, the kit checks the `upgrade` root and throws `SmartAccountInvalidInput` (7003) when its hash or operator fails one of these requirements. An initial simulation failure, such as a malformed argument or a hash whose WASM is not uploaded, throws `SmartAccountTransactionSimulationFailed` (5001) before this check. For a hash outside the accepted list, the message reads:
+
+```text
+newWasmHash <hex> is not in `acceptedWasmHashes`, so the SDK would refuse to connect to the wallet after the upgrade
+```
+
+`OZExternalSignerManager.signAuthEntry` and `signEd25519AuthDigest` produce signatures; `OZSmartAccountAuth.signAuthEntry` and `addRawSignatureMapEntry` attach a supplied signature or map entry. None of the four checks whether the entry changes the smart account; the signing pipelines of the kit make that check.
+
+```dart
+import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+
+// From the section Kit Lifecycle: kit (OZSmartAccountKit)
+// From your app: newWasmHash (String, hex hash of a WASM uploaded on the configured network and listed in acceptedWasmHashes)
+Future<OZTransactionResult> upgradeWallet(
+  OZSmartAccountKit kit,
+  String newWasmHash,
+) {
+  final wallet = kit.contractId!;
+  final upgradeArgs = <XdrSCVal>[
+    XdrSCVal.forBytes(Util.hexToBytes(newWasmHash)), // new_wasm_hash
+    XdrSCVal.forAddressStrKey(wallet), // operator: the smart account itself
+  ];
+
+  // WRONG: contractCall signs on the generic path. After a successful
+  // simulation it throws SmartAccountInvalidInput (7003) before the kit asks
+  // any signer.
+  // return kit.transactionOperations.contractCall(
+  //   target: wallet,
+  //   targetFn: 'upgrade',
+  //   targetArgs: upgradeArgs,
+  // );
+
+  // CORRECT: adminContractCall signs the upgrade on the admin path.
+  return kit.transactionOperations.adminContractCall(
+    target: wallet,
+    targetFn: 'upgrade',
+    targetArgs: upgradeArgs,
+  );
+}
+```
+
 ### executeAndSubmit
 
-Like `contractCall`, but routes through the smart account contract's `execute(target, target_fn, target_args)` entry point. Use it when the target contract should see the smart account as invoker via `execute` rather than via `require_auth`.
+Like `contractCall`, but routes through the smart account contract's `execute(target, target_fn, target_args)` entry point. Use it when the target contract should see the smart account as invoker via `execute` rather than via `require_auth`. It signs on the admin path, with `execute` as the one wallet change of the authorization tree. The connected wallet as `target` fails the simulation; see [adminContractCall](#admincontractcall).
 
 ```dart
 import 'package:dio/dio.dart' as dio;
@@ -816,7 +897,7 @@ Future<OZTransactionResult> executeAndSubmit({
 
 ### submit (low-level escape hatch)
 
-Submits an arbitrary host function. `transfer`, `contractCall`, and `executeAndSubmit` all funnel into this after building an `InvokeContract` host function. Use it directly when the host function is not `InvokeContract` (for example `CreateContract`, `UploadContractWasm`) or to hand-craft auth entries.
+Submits an arbitrary host function on the generic signing path that `transfer` and `contractCall` use, so it refuses a host function whose simulation holds a wallet change; see [adminContractCall](#admincontractcall). Use it directly when the host function is not `InvokeContract` (for example `CreateContract`, `UploadContractWasm`) or to hand-craft auth entries.
 
 ```dart
 import 'package:dio/dio.dart' as dio;
@@ -863,7 +944,7 @@ final amount = await kit.transactionOperations.fundWallet(
 print('Funded $amount XLM');
 ```
 
-Use it after `createWallet(autoSubmit: true, autoFund: false)` to defer funding, or to top up during development. Throws `SmartAccountWalletNotConnected`, `SmartAccountValidationException` (invalid SAC address), or `SmartAccountTransactionException` (Friendbot/submission failures).
+Use it after `createWallet(autoSubmit: true, autoFund: false)` to defer funding, or to top up during development. Throws `SmartAccountWalletNotConnected`, `SmartAccountValidationException` (invalid SAC address), `SmartAccountInvalidInput` (7003) when the simulated transfer through `nativeTokenContract` holds a wallet change (see [adminContractCall](#admincontractcall)), or `SmartAccountTransactionException` (Friendbot/submission failures).
 
 ### Submission modes
 

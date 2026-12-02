@@ -49,7 +49,9 @@ When a transaction runs, each auth context names the one rule that authorizes it
 **Single-passkey vs multi-signer.** Every state-changing method on the signer / context-rule / policy managers takes an optional `selectedSigners` list:
 
 - `selectedSigners` empty (the default) -> single-passkey fast path: only the connected passkey signs (one biometric prompt for each auth entry of the smart account), and the context rule decides whether that signature authorizes the operation.
-- `selectedSigners` non-empty -> routes through `OZMultiSignerManager.submitWithMultipleSigners`: every signer in the list signs. Every passkey entry needs `keyData`, so a bare `OZSelectedSignerPasskey()` fails, while one complete selector for the connected passkey is valid. See [Single-passkey collapse rule](#single-passkey-collapse-rule).
+- `selectedSigners` non-empty -> routes through the multi-signer pipeline of `OZMultiSignerManager`: every signer in the list signs. Every passkey entry needs `keyData`, so a bare `OZSelectedSignerPasskey()` fails, while one complete selector for the connected passkey is valid. See [Single-passkey collapse rule](#single-passkey-collapse-rule).
+
+With either list, the managers sign these calls on the admin signing path; see [adminContractCall](./smart_accounts.md#admincontractcall).
 
 Kit sub-managers covered here (all accessed as properties, never called):
 
@@ -857,6 +859,7 @@ Throws `SmartAccountInvalidInput` if the policy is not on the rule.
 - **Any state-changing manager method with `selectedSigners` non-empty** — signer/policy/context-rule edits, threshold changes.
 - **`multiSignerTransfer`** — SEP-41 `transfer` on a token contract.
 - **`multiSignerContractCall`**: arbitrary contract call authorized under a matching context rule (`CallContract(target)` or `Default`).
+- **`multiSignerAdminContractCall`**: a wallet change that no manager builds, such as `upgrade` on the smart account, signed on the admin signing path.
 - **`multiSignerExecuteAndSubmit`** — arbitrary call routed through the smart account's own `execute(target, target_fn, target_args)` entry point; the target sees the smart account as the invoker.
 
 ### Single-passkey collapse rule
@@ -1017,7 +1020,7 @@ if (result.success) print('Multi-sig transfer ok: ${result.hash}');
 
 ### multiSignerContractCall
 
-Direct call to an external contract, authorized under a matching context rule: a `CallContract` rule on the target or a `Default` rule.
+Direct call to an external contract, authorized under a matching context rule: a `CallContract` rule on the target or a `Default` rule. It refuses every wallet change, including a nested one such as a wallet function that the target contract calls, with `SmartAccountInvalidInput` (7003) before the kit asks a signer. To change the wallet, submit the wallet function directly through [multiSignerAdminContractCall](#multisigneradmincontractcall).
 
 ```dart
 Future<OZTransactionResult> multiSignerContractCall({
@@ -1052,9 +1055,24 @@ await kit.multiSignerManager.multiSignerContractCall(
 );
 ```
 
+### multiSignerAdminContractCall
+
+```dart
+Future<OZTransactionResult> multiSignerAdminContractCall({
+  required String target,
+  required String targetFn,
+  List<XdrSCVal> targetArgs = const <XdrSCVal>[],
+  required List<OZSelectedSigner> selectedSigners,
+  OZSubmissionMethod? forceMethod,
+  OZResolveContextRuleIds? resolveContextRuleIds,
+});
+```
+
+The multi-signer form of `adminContractCall`: it signs a wallet change, such as `upgrade` on the smart account, on the admin signing path under the rules of [adminContractCall](./smart_accounts.md#admincontractcall). `selectedSigners` names the signers as for `multiSignerContractCall`.
+
 ### multiSignerExecuteAndSubmit
 
-Routes through the smart account's `execute(target, target_fn, target_args)` entry point; the target sees the smart account contract as the `require_auth` caller.
+Routes through the smart account's `execute(target, target_fn, target_args)` entry point; the target sees the smart account contract as the `require_auth` caller. It signs on the admin path, with `execute` as the one wallet change of the authorization tree. The connected wallet as `target` fails the simulation; see [adminContractCall](./smart_accounts.md#admincontractcall).
 
 ```dart
 Future<OZTransactionResult> multiSignerExecuteAndSubmit({
