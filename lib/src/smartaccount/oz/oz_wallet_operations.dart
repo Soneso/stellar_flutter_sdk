@@ -37,6 +37,11 @@ import 'oz_submission_routing.dart';
 import 'oz_transaction_timeout.dart';
 import 'oz_validation.dart';
 
+typedef _DeployBuild = ({
+  Transaction transaction,
+  XdrCreateContractArgsV2 creationArgs,
+});
+
 // Public result types
 
 /// Result of a wallet creation operation.
@@ -396,6 +401,11 @@ class OZWalletOperations {
   /// [OZCreateWalletResult] containing the signed deploy transaction and the
   /// new contract address.
   ///
+  /// The kit connects to the wallet, emits [OZSmartAccountEventWalletConnected]
+  /// and saves a session only after the network confirms that the submitted
+  /// transaction holds exactly this wallet creation. With [autoSubmit] `false`
+  /// the kit does not connect.
+  ///
   /// [autoFund] requires [autoSubmit] to be `true` and a non-null
   /// [nativeTokenContract]; funding uses Friendbot and is testnet-only.
   ///
@@ -418,7 +428,8 @@ class OZWalletOperations {
   /// Throws [SmartAccountWalletCodeNotAccepted] if the deployed account runs
   /// code that is not in `acceptedWasmHashes`; checked when funding waits for
   /// the deployed instance. Throws [SmartAccountTransactionSubmissionFailed]
-  /// if that instance entry cannot be decoded.
+  /// if that instance entry cannot be decoded, and if the confirmed
+  /// transaction does not hold exactly the wallet creation this call built.
   Future<OZCreateWalletResult> createWallet({
     String userName = 'Smart Account User',
     bool autoSubmit = false,
@@ -479,24 +490,9 @@ class OZWalletOperations {
       attestationObject: registrationResult.attestationObject,
     );
 
-    final deployer = await _kit.getDeployer();
-    final String contractId;
-    try {
-      contractId = SmartAccountUtils.deriveContractAddress(
-        credentialId: registrationResult.credentialId,
-        deployerPublicKey: deployer.accountId,
-        networkPassphrase: _kit.config.networkPassphrase,
-      );
-    } on SmartAccountValidationException {
-      rethrow;
-    } on SmartAccountTransactionException {
-      rethrow;
-    } catch (e) {
-      throw SmartAccountTransactionException.signingFailed(
-        'Failed to derive contract address: $e',
-        cause: e,
-      );
-    }
+    final contractId = await _deriveWalletAddress(
+      registrationResult.credentialId,
+    );
 
     final credentialIdBase64url = ozBase64UrlEncode(
       registrationResult.credentialId,
@@ -535,28 +531,11 @@ class OZWalletOperations {
       OZSmartAccountEventCredentialCreated(credential: credential),
     );
 
-    await _kit.setConnectedState(
-      credentialId: credentialIdBase64url,
-      contractId: contractId,
-    );
-
-    _kit.events.emit(
-      OZSmartAccountEventWalletConnected(
-        contractId: contractId,
-        credentialId: credentialIdBase64url,
-      ),
-    );
-
-    await _saveSession(
-      credentialId: credentialIdBase64url,
-      contractId: contractId,
-    );
-
     _checkCancellation(cancelToken);
 
-    final Transaction deployTransaction;
+    final _DeployBuild deployment;
     try {
-      deployTransaction = await _buildDeployTransaction(
+      deployment = await _buildDeployTransaction(
         publicKey: publicKey,
         credentialId: registrationResult.credentialId,
         policies: encodedPolicies,
@@ -577,16 +556,21 @@ class OZWalletOperations {
         cause: e,
       );
     }
-    final signedTxXdr = deployTransaction.toEnvelopeXdrBase64();
+    final signedTxXdr = deployment.transaction.toEnvelopeXdrBase64();
 
     String? transactionHash;
     if (autoSubmit) {
       _checkCancellation(cancelToken);
       transactionHash = await _submitDeployTransaction(
-        transaction: deployTransaction,
+        transaction: deployment.transaction,
+        expectedCreation: deployment.creationArgs,
         credentialIdBase64url: credentialIdBase64url,
         forceMethod: forceMethod,
         cancelToken: cancelToken,
+      );
+      await _connect(
+        credentialId: credentialIdBase64url,
+        contractId: contractId,
       );
 
       if (autoFund) {
@@ -603,8 +587,8 @@ class OZWalletOperations {
           contractId,
           cancelToken,
         );
-        // The connected state was set before the deployment; a refused wallet
-        // must not stay connected.
+        // The wallet is connected at this point; a refused wallet must not
+        // stay connected.
         await _requireAcceptedWalletCode(contractId, instanceEntry);
         await _kit.transactionOperations.fundWallet(
           nativeTokenContract: tokenContract,
@@ -644,6 +628,11 @@ class OZWalletOperations {
   /// WebAuthn authentication → credential cascade (storage → derivation →
   /// indexer). When the indexer returns multiple candidates,
   /// [OZConnectWalletAmbiguous] is returned without setting connection state.
+  ///
+  /// A stored credential whose deployment failed connects like a pending one
+  /// when its contract is on chain. Otherwise a connect by credential ID without
+  /// a contract ID, or through the passkey prompt, throws
+  /// [SmartAccountWalletNotFound] with a recovery hint.
   ///
   /// The optional [cancelToken] can be cancelled to abort an in-flight
   /// network request; cancellation surfaces from any network step that
@@ -755,7 +744,8 @@ class OZWalletOperations {
 
     _checkCancellation(cancelToken);
 
-    String? contractId = await _resolveViaStorage(credentialIdBase64url);
+    final storedCredential = await _resolveViaStorage(credentialIdBase64url);
+    String? contractId = storedCredential?.contractId;
 
     if (contractId == null) {
       contractId = await _resolveViaDerivation(
@@ -786,6 +776,9 @@ class OZWalletOperations {
     return _finalizeConnect(
       credentialIdBase64url: credentialIdBase64url,
       finalContractId: contractId,
+      storedDeploymentFailed:
+          storedCredential?.deploymentStatus ==
+          OZCredentialDeploymentStatus.failed,
     );
   }
 
@@ -879,10 +872,20 @@ class OZWalletOperations {
   Future<OZConnectWalletConnected> _finalizeConnect({
     required String credentialIdBase64url,
     required String finalContractId,
+    bool storedDeploymentFailed = false,
   }) async {
     // End-of-cascade verify. Redundant for the derivation/indexer arms
     // but mandatory for storage hits and explicit-contractId paths.
-    final instanceEntry = await _verifyContractExists(finalContractId);
+    final LedgerEntry instanceEntry;
+    try {
+      instanceEntry = await _verifyContractExists(finalContractId);
+    } on SmartAccountWalletNotFound {
+      // A missing failed deployment keeps the credential's recovery hint.
+      if (storedDeploymentFailed) {
+        throw _failedDeploymentNotFound(credentialIdBase64url);
+      }
+      rethrow;
+    }
     await _requireAcceptedWalletCode(finalContractId, instanceEntry);
 
     try {
@@ -893,19 +896,7 @@ class OZWalletOperations {
       // Non-critical — credential is transitional once connected.
     }
 
-    await _kit.setConnectedState(
-      credentialId: credentialIdBase64url,
-      contractId: finalContractId,
-    );
-
-    _kit.events.emit(
-      OZSmartAccountEventWalletConnected(
-        contractId: finalContractId,
-        credentialId: credentialIdBase64url,
-      ),
-    );
-
-    await _saveSession(
+    await _connect(
       credentialId: credentialIdBase64url,
       contractId: finalContractId,
     );
@@ -1077,8 +1068,10 @@ class OZWalletOperations {
   /// created with `autoSubmit = false`. The credential must already exist
   /// in local storage with a non-empty `publicKey` and `contractId`.
   ///
-  /// Sets the kit's connected state on success, in line with [createWallet],
-  /// so the kit is ready immediately after a successful deployment.
+  /// The stored `contractId` must equal the address derived from the
+  /// credential ID and the configured deployer. The kit connects only after
+  /// the network confirms the wallet creation; with [autoSubmit] `false` it
+  /// does not connect.
   ///
   /// The optional [policies] map installs policies on the wallet's default
   /// context rule at deploy time (through the account constructor), keyed
@@ -1094,7 +1087,8 @@ class OZWalletOperations {
   /// Throws [SmartAccountWalletCodeNotAccepted] if the deployed account runs
   /// code that is not in `acceptedWasmHashes`; checked when funding waits for
   /// the deployed instance. Throws [SmartAccountTransactionSubmissionFailed]
-  /// if that instance entry cannot be decoded.
+  /// if that instance entry cannot be decoded, and if the confirmed
+  /// transaction does not hold exactly the wallet creation this call built.
   Future<OZDeployPendingResult> deployPendingCredential({
     required String credentialId,
     bool autoSubmit = true,
@@ -1155,23 +1149,20 @@ class OZWalletOperations {
       );
     }
 
-    await _kit.setConnectedState(
-      credentialId: credentialId,
-      contractId: contractId,
-    );
+    final derivedContractId = await _deriveWalletAddress(credentialIdBytes);
+    // The rebuilt creation uses the configured deployer; a stored address
+    // from another deployer names another contract.
+    if (contractId != derivedContractId) {
+      throw SmartAccountCredentialException.invalid(
+        "Stored credential '$credentialId' contractId ($contractId) "
+        'does not match deterministically derived contractId ($derivedContractId); '
+        'refusing to deploy against a divergent address.',
+      );
+    }
 
-    _kit.events.emit(
-      OZSmartAccountEventWalletConnected(
-        contractId: contractId,
-        credentialId: credentialId,
-      ),
-    );
-
-    await _saveSession(credentialId: credentialId, contractId: contractId);
-
-    final Transaction deployTransaction;
+    final _DeployBuild deployment;
     try {
-      deployTransaction = await _buildDeployTransaction(
+      deployment = await _buildDeployTransaction(
         publicKey: publicKey,
         credentialId: credentialIdBytes,
         policies: encodedPolicies,
@@ -1192,7 +1183,7 @@ class OZWalletOperations {
         cause: e,
       );
     }
-    final signedTxXdr = deployTransaction.toEnvelopeXdrBase64();
+    final signedTxXdr = deployment.transaction.toEnvelopeXdrBase64();
 
     if (!autoSubmit) {
       return OZDeployPendingResult(
@@ -1204,11 +1195,13 @@ class OZWalletOperations {
     _checkCancellation(cancelToken);
 
     final hash = await _submitDeployTransaction(
-      transaction: deployTransaction,
+      transaction: deployment.transaction,
+      expectedCreation: deployment.creationArgs,
       credentialIdBase64url: credentialId,
       forceMethod: forceMethod,
       cancelToken: cancelToken,
     );
+    await _connect(credentialId: credentialId, contractId: contractId);
 
     if (autoFund) {
       // Wait for RPC visibility of the deployed instance before fundWallet
@@ -1217,8 +1210,8 @@ class OZWalletOperations {
         contractId,
         cancelToken,
       );
-      // The connected state was set before the deployment; a refused wallet
-      // must not stay connected.
+      // The wallet is connected at this point; a refused wallet must not
+      // stay connected.
       await _requireAcceptedWalletCode(contractId, instanceEntry);
       await _kit.transactionOperations.fundWallet(
         nativeTokenContract: nativeTokenContract!,
@@ -1261,32 +1254,23 @@ class OZWalletOperations {
     }
 
     String? finalContractId = contractId;
-
-    // why: the explicit-contractId path bypasses the cascade, so without
-    // this guard a caller could connect to a stored credential whose
-    // deployment is known to have failed. Apply the deployment-status
-    // check up-front whenever a credentialId is supplied so the error
-    // surfaces consistently regardless of whether contractId is also
-    // provided.
-    OZStoredCredential? storedCredential;
-    if (credentialId != null) {
-      storedCredential = await _fetchStoredCredential(credentialId);
-      if (storedCredential != null &&
-          storedCredential.deploymentStatus ==
-              OZCredentialDeploymentStatus.failed) {
-        throw SmartAccountWalletException.notFound(
-          'Smart account deployment previously failed for credential $credentialId. '
-          'Call deployPendingCredential() to retry, or deleteCredential() to start over.',
-        );
-      }
-    }
+    var storedDeploymentFailed = false;
 
     _checkCancellation(cancelToken);
 
     if (credentialId != null && finalContractId == null) {
-      // Storage stage: reuse the credential we already fetched.
+      // Storage stage: fetch the credential only when no explicit address is given.
+      final storedCredential = await _fetchStoredCredential(credentialId);
       if (storedCredential != null) {
         finalContractId = storedCredential.contractId;
+        storedDeploymentFailed =
+            storedCredential.deploymentStatus ==
+            OZCredentialDeploymentStatus.failed;
+        // A failed deployment without an address cannot be recovered by discovery.
+        if (storedDeploymentFailed &&
+            (finalContractId == null || finalContractId.isEmpty)) {
+          throw _failedDeploymentNotFound(credentialId);
+        }
       }
 
       if (finalContractId == null) {
@@ -1328,6 +1312,7 @@ class OZWalletOperations {
     return _finalizeConnect(
       credentialIdBase64url: credentialId,
       finalContractId: finalContractId,
+      storedDeploymentFailed: storedDeploymentFailed,
     );
   }
 
@@ -1348,21 +1333,28 @@ class OZWalletOperations {
 
   /// Stage A of the credential cascade: storage lookup.
   ///
-  /// Returns the stored credential's `contractId` when present and the
-  /// credential's deployment status is not `failed`. Throws
-  /// [SmartAccountWalletException.notFound] when the credential is present but its
-  /// deployment is marked failed.
-  Future<String?> _resolveViaStorage(String credentialIdBase64url) async {
+  /// Returns the stored credential under [credentialIdBase64url], or `null` when
+  /// storage misses or raises. Throws [SmartAccountWalletNotFound] with a recovery
+  /// hint for a failed credential with a null or empty contract ID.
+  Future<OZStoredCredential?> _resolveViaStorage(
+    String credentialIdBase64url,
+  ) async {
     final stored = await _fetchStoredCredential(credentialIdBase64url);
     if (stored == null) return null;
-    if (stored.deploymentStatus == OZCredentialDeploymentStatus.failed) {
-      throw SmartAccountWalletException.notFound(
-        'Smart account deployment previously failed for credential $credentialIdBase64url. '
-        'Call deployPendingCredential() to retry, or deleteCredential() to start over.',
-      );
+    // A failed deployment without an address cannot be recovered by discovery.
+    if (stored.deploymentStatus == OZCredentialDeploymentStatus.failed &&
+        (stored.contractId == null || stored.contractId!.isEmpty)) {
+      throw _failedDeploymentNotFound(credentialIdBase64url);
     }
-    return stored.contractId;
+    return stored;
   }
+
+  SmartAccountWalletNotFound _failedDeploymentNotFound(
+    String credentialId,
+  ) => SmartAccountWalletException.notFound(
+    'Smart account deployment previously failed for credential $credentialId. '
+    'Call deployPendingCredential() to retry, or deleteCredential() to start over.',
+  );
 
   /// Stage B of the credential cascade: deterministic address derivation.
   ///
@@ -1534,7 +1526,44 @@ class OZWalletOperations {
     }
   }
 
-  // Private: session persistence
+  // Private: wallet address, connection, and session persistence
+
+  Future<String> _deriveWalletAddress(Uint8List credentialId) async {
+    final deployer = await _kit.getDeployer();
+    try {
+      return SmartAccountUtils.deriveContractAddress(
+        credentialId: credentialId,
+        deployerPublicKey: deployer.accountId,
+        networkPassphrase: _kit.config.networkPassphrase,
+      );
+    } on SmartAccountValidationException {
+      rethrow;
+    } on SmartAccountTransactionException {
+      rethrow;
+    } catch (e) {
+      throw SmartAccountTransactionException.signingFailed(
+        'Failed to derive contract address: $e',
+        cause: e,
+      );
+    }
+  }
+
+  Future<void> _connect({
+    required String credentialId,
+    required String contractId,
+  }) async {
+    await _kit.setConnectedState(
+      credentialId: credentialId,
+      contractId: contractId,
+    );
+    _kit.events.emit(
+      OZSmartAccountEventWalletConnected(
+        contractId: contractId,
+        credentialId: credentialId,
+      ),
+    );
+    await _saveSession(credentialId: credentialId, contractId: contractId);
+  }
 
   Future<void> _saveSession({
     required String credentialId,
@@ -1563,7 +1592,7 @@ class OZWalletOperations {
   /// policies for the default context rule (policy contract address to
   /// encoded install-param ScVal); an empty map
   /// installs none.
-  Future<Transaction> _buildDeployTransaction({
+  Future<_DeployBuild> _buildDeployTransaction({
     required Uint8List publicKey,
     required Uint8List credentialId,
     required Map<String, XdrSCVal> policies,
@@ -1730,17 +1759,18 @@ class OZWalletOperations {
       );
     }
 
-    return transaction;
+    return (transaction: transaction, creationArgs: createContractArgs);
   }
 
   // Private: submit deploy transaction
 
   /// Submits a pre-built and pre-signed deploy transaction via relayer or
   /// direct RPC. Marks the credential as failed on submission errors and
-  /// polls for on-chain confirmation. Returns the confirmed transaction
-  /// hash.
+  /// polls for on-chain confirmation. Returns the transaction hash once the
+  /// confirmed transaction holds exactly the built wallet creation.
   Future<String> _submitDeployTransaction({
     required Transaction transaction,
+    required XdrCreateContractArgsV2 expectedCreation,
     required String credentialIdBase64url,
     OZSubmissionMethod? forceMethod,
     dio.CancelToken? cancelToken,
@@ -1792,8 +1822,9 @@ class OZWalletOperations {
       }
 
       final hash = relayerResponse.hash;
-      if (hash == null) {
-        throw SmartAccountTransactionException.submissionFailed(
+      if (hash == null || hash.isEmpty) {
+        await _failDeployment(
+          credentialIdBase64url,
           'No transaction hash returned from relayer',
         );
       }
@@ -1841,8 +1872,9 @@ class OZWalletOperations {
       }
 
       final hash = sendResult.hash;
-      if (hash == null) {
-        throw SmartAccountTransactionException.submissionFailed(
+      if (hash == null || hash.isEmpty) {
+        await _failDeployment(
+          credentialIdBase64url,
           'No transaction hash returned from submission',
         );
       }
@@ -1876,6 +1908,12 @@ class OZWalletOperations {
 
       switch (txStatus.status) {
         case GetTransactionResponse.STATUS_SUCCESS:
+          await _confirmWalletCreation(
+            txStatus,
+            transactionHash: transactionHash,
+            expectedCreation: expectedCreation,
+            credentialId: credentialIdBase64url,
+          );
           confirmed = true;
           break;
         case GetTransactionResponse.STATUS_FAILED:
@@ -1909,6 +1947,93 @@ class OZWalletOperations {
     }
 
     return transactionHash;
+  }
+
+  Future<Never> _failDeployment(String credentialId, String reason) async {
+    try {
+      await _credentialManager.markDeploymentFailed(
+        credentialId: credentialId,
+        error: reason,
+      );
+    } catch (_) {}
+    throw SmartAccountTransactionException.submissionFailed(reason);
+  }
+
+  Future<void> _confirmWalletCreation(
+    GetTransactionResponse response, {
+    required String transactionHash,
+    required XdrCreateContractArgsV2 expectedCreation,
+    required String credentialId,
+  }) async {
+    final unavailable =
+        'The confirmed deployment transaction is unavailable or has the wrong ledger (transaction $transactionHash)';
+    final xdr = response.envelopeXdr;
+    if (xdr == null) {
+      await _failDeployment(credentialId, unavailable);
+    }
+
+    final XdrTransactionEnvelope envelope;
+    try {
+      envelope = XdrTransactionEnvelope.fromBase64EncodedXdrString(xdr);
+    } catch (_) {
+      await _failDeployment(credentialId, unavailable);
+    }
+
+    final wrongCreation =
+        'The confirmed transaction does not contain the expected wallet deployment (transaction $transactionHash)';
+    // V0 has no Soroban data and cannot contain a wallet creation.
+    if (envelope.discriminant == XdrEnvelopeType.ENVELOPE_TYPE_TX_V0) {
+      await _failDeployment(credentialId, wrongCreation);
+    }
+
+    final tagged = XdrTransactionSignaturePayloadTaggedTransaction(
+      envelope.discriminant,
+    );
+    final List<XdrOperation> operations;
+    if (envelope.discriminant == XdrEnvelopeType.ENVELOPE_TYPE_TX) {
+      tagged.tx = envelope.v1!.tx;
+      operations = envelope.v1!.tx.operations;
+    } else {
+      tagged.feeBump = envelope.feeBump!.tx;
+      operations = envelope.feeBump!.tx.innerTx.v1!.tx.operations;
+    }
+    // The decoded XDR encodes to the bytes the network hashed; a parsed
+    // Transaction re-encodes its own objects.
+    final payload = XdrTransactionSignaturePayload(
+      XdrHash(Network(_kit.config.networkPassphrase).networkId),
+      tagged,
+    );
+    final payloadStream = XdrDataOutputStream();
+    XdrTransactionSignaturePayload.encode(payloadStream, payload);
+    final actualHash = Util.bytesToHex(
+      Util.hash(Uint8List.fromList(payloadStream.bytes)),
+    );
+    if (actualHash != transactionHash.toLowerCase()) {
+      await _failDeployment(
+        credentialId,
+        'The confirmed deployment envelope has the wrong transaction hash (transaction $transactionHash)',
+      );
+    }
+
+    Uint8List encodeCreation(XdrCreateContractArgsV2 args) {
+      final stream = XdrDataOutputStream();
+      XdrCreateContractArgsV2.encode(stream, args);
+      return Uint8List.fromList(stream.bytes);
+    }
+
+    final expectedEncoding = encodeCreation(expectedCreation);
+    final matches = operations.where((operation) {
+      final function = operation.body.invokeHostFunctionOp?.function;
+      return function?.type ==
+              XdrHostFunctionType.HOST_FUNCTION_TYPE_CREATE_CONTRACT_V2 &&
+          Util.constantTimeEquals(
+            encodeCreation(function!.createContractV2!),
+            expectedEncoding,
+          );
+    }).length;
+    if (matches != 1) {
+      await _failDeployment(credentialId, wrongCreation);
+    }
   }
 
   // Private: post-deploy contract visibility wait

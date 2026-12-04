@@ -5,6 +5,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:dio/dio.dart' as dio;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
@@ -777,14 +778,6 @@ void main() {
       final credentials = StubCredentialManager();
       final pk = _bytes(65);
       pk[0] = 0x04;
-      credentials.inject(
-        OZStoredCredential(
-          credentialId: _credentialId,
-          publicKey: pk,
-          contractId: _contractA,
-          createdAt: 1700000000000,
-        ),
-      );
 
       final mock = MockSorobanServer();
       // getAccount throws a plain Error (not SmartAccountException).
@@ -793,6 +786,19 @@ void main() {
       final kit = FakePipelineKit(
         sorobanServer: mock,
         credentialManager: credentials,
+      );
+      final derived = deriveWalletAddress(
+        _credentialId,
+        await kit.getDeployer(),
+        networkPassphrase: kit.config.networkPassphrase,
+      );
+      credentials.inject(
+        OZStoredCredential(
+          credentialId: _credentialId,
+          publicKey: pk,
+          contractId: derived,
+          createdAt: 1700000000000,
+        ),
       );
       final ops = OZWalletOperations(kit);
 
@@ -953,19 +959,21 @@ void main() {
   // connectWallet: credential storage resolution
   // -------------------------------------------------------------------------
   group('connectWallet credential storage resolution', () {
-    test('credentialWithFailedDeployment_throwsWalletNotFound', () async {
-      // _resolveViaStorage returns SmartAccountWalletNotFound for failed credentials.
-      // Use StubCredentialManager with the failed credential injected.
-      final credentials = StubCredentialManager();
+    FakePipelineKit failedCredentialKit({
+      required StubCredentialManager credentials,
+      SorobanServer? sorobanServer,
+      String? contractId = _contractA,
+    }) {
       final pk = _bytes(65);
       pk[0] = 0x04;
       credentials.inject(
         OZStoredCredential(
           credentialId: _credentialId,
           publicKey: pk,
-          contractId: _contractA,
+          contractId: contractId,
           deploymentStatus: OZCredentialDeploymentStatus.failed,
           createdAt: 1700000000000,
+          deploymentError: 'previous deploy failed',
         ),
       );
 
@@ -999,22 +1007,141 @@ void main() {
         webauthnVerifierAddress: _contractA,
         webauthnProvider: provider,
       );
-      final kit = FakePipelineKit(
+      return FakePipelineKit(
         config: config,
         credentialManager: credentials,
+        sorobanServer: sorobanServer,
       );
-      final ops = OZWalletOperations(kit);
+    }
 
-      await expectLater(
-        () => ops.connectWallet(
-          options: const OZConnectWalletOptions(prompt: true),
-        ),
-        throwsA(isA<SmartAccountWalletNotFound>()),
+    void expectFailedCredentialUnchanged(
+      FakePipelineKit kit,
+      StubCredentialManager credentials,
+    ) {
+      final stored = credentials.peek(_credentialId)!;
+      expect(stored.deploymentStatus, OZCredentialDeploymentStatus.failed);
+      expect(stored.deploymentError, 'previous deploy failed');
+      expect(credentials.deletedCredentialIds, isEmpty);
+      expect(kit.isConnected, isFalse);
+      expect(kit.contractId, isNull);
+      expect(kit.credentialId, isNull);
+    }
+
+    const failedDeploymentMessage =
+        'Wallet not found: Smart account deployment previously failed for credential $_credentialId. '
+        'Call deployPendingCredential() to retry, or deleteCredential() to start over.';
+
+    test(
+      'credentialWithFailedDeploymentNotOnChain_throwsWalletNotFound',
+      () async {
+        final credentials = StubCredentialManager();
+        final soroban = MockSorobanServer()..getContractDataResponses.add(null);
+        final kit = failedCredentialKit(
+          credentials: credentials,
+          sorobanServer: soroban,
+        );
+
+        await expectLater(
+          () => OZWalletOperations(
+            kit,
+          ).connectWallet(options: const OZConnectWalletOptions(prompt: true)),
+          throwsA(
+            isA<SmartAccountWalletNotFound>().having(
+              (e) => e.message,
+              'message',
+              failedDeploymentMessage,
+            ),
+          ),
+        );
+        expectFailedCredentialUnchanged(kit, credentials);
+        expect(await kit.getStorage().getSession(), isNull);
+      },
+    );
+
+    test('credentialWithFailedDeploymentOnChain_promptConnects', () async {
+      final credentials = StubCredentialManager();
+      final soroban = MockSorobanServer()
+        ..getContractDataResponses.add(
+          walletInstanceLedgerEntries(_contractA).entries!.single,
+        );
+      final kit = failedCredentialKit(
+        credentials: credentials,
+        sorobanServer: soroban,
       );
+
+      final result = await OZWalletOperations(
+        kit,
+      ).connectWallet(options: const OZConnectWalletOptions(prompt: true));
+
+      expect(result, isA<OZConnectWalletConnected>());
+      expect((result! as OZConnectWalletConnected).contractId, _contractA);
+      expect(soroban.getContractDataCalls.map((call) => call.contractId), [
+        _contractA,
+      ]);
+      expect(credentials.peek(_credentialId), isNull);
+      expect(kit.isConnected, isTrue);
+      final session = await kit.getStorage().getSession();
+      expect(session?.contractId, _contractA);
+      expect(session?.credentialId, _credentialId);
     });
 
+    test(
+      'credentialWithFailedDeployment_promptTransportError_propagates',
+      () async {
+        final credentials = StubCredentialManager();
+        final error = dio.DioException(
+          requestOptions: dio.RequestOptions(path: 'getLedgerEntries'),
+          type: dio.DioExceptionType.connectionError,
+          message: 'connection refused',
+        );
+        final soroban = MockSorobanServer()
+          ..getContractDataResponses.add(error);
+        final kit = failedCredentialKit(
+          credentials: credentials,
+          sorobanServer: soroban,
+        );
+
+        await expectLater(
+          () => OZWalletOperations(
+            kit,
+          ).connectWallet(options: const OZConnectWalletOptions(prompt: true)),
+          throwsA(same(error)),
+        );
+        expectFailedCredentialUnchanged(kit, credentials);
+        expect(await kit.getStorage().getSession(), isNull);
+      },
+    );
+
+    for (final contractId in <String?>[null, '']) {
+      test(
+        'credentialWithFailedDeploymentWithoutContractId_promptThrowsWalletNotFound (${contractId == null ? 'null' : 'empty'})',
+        () async {
+          final credentials = StubCredentialManager();
+          final kit = failedCredentialKit(
+            credentials: credentials,
+            contractId: contractId,
+          );
+
+          await expectLater(
+            () => OZWalletOperations(kit).connectWallet(
+              options: const OZConnectWalletOptions(prompt: true),
+            ),
+            throwsA(
+              isA<SmartAccountWalletNotFound>().having(
+                (e) => e.message,
+                'message',
+                failedDeploymentMessage,
+              ),
+            ),
+          );
+          expectFailedCredentialUnchanged(kit, credentials);
+          expect(await kit.getStorage().getSession(), isNull);
+        },
+      );
+    }
+
     test('credentialWithContractId_noIndexer_throwsWalletNotFound', () async {
-      // _resolveViaStorage finds the credential → returns its contractId.
+      // _resolveViaStorage finds the credential; connectWallet reads its contractId.
       // _connectWithCredentials calls _verifyContractExists which returns null
       // (contract not on-chain) → throws SmartAccountWalletNotFound.
       // No indexer → connect fails.

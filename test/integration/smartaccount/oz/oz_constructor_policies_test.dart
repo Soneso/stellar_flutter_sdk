@@ -81,6 +81,29 @@ void main() {
   }
 
   test(
+    'deploy pending credential connects after the confirmed deployment',
+    timeout: const Timeout(Duration(minutes: 5)),
+    () async {
+      final kit = await createKit();
+      try {
+        final created = await kit.walletOperations.createWallet(
+          autoSubmit: false,
+        );
+        expect(kit.isConnected, isFalse);
+
+        final result = await kit.walletOperations.deployPendingCredential(
+          credentialId: created.credentialId,
+        );
+        expect(kit.isConnected, isTrue);
+        expect(kit.contractId, result.contractId);
+        expect(result.contractId, created.contractId);
+      } finally {
+        await kit.close();
+      }
+    },
+  );
+
+  test(
     'deploy with threshold-one policy installs it on the default rule',
     timeout: const Timeout(Duration(minutes: 5)),
     () async {

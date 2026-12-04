@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart' as dio;
@@ -12,6 +13,7 @@ import 'package:stellar_flutter_sdk/src/key_pair.dart';
 import 'package:stellar_flutter_sdk/src/network.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/core/allow_credential.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/core/smart_account_errors.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/core/smart_account_utils.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/core/web_authn_provider.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_internal_pipeline_interfaces.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_smart_account_events.dart';
@@ -35,7 +37,9 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart'
         OZSmartAccountSigner,
         OZExternalWalletAdapter,
         OZParsedContextRule,
-        Network;
+        Network,
+        HostFunction,
+        InvokeHostFunctionOperation;
 
 /// Test fixture: a fake transaction-operations kit that supplies just enough
 /// surface to drive pipeline-level test cases without opening real network
@@ -293,6 +297,11 @@ class FakePipelineKit implements OZSmartAccountWalletKitInterface {
 class StubCredentialManager implements OZWalletCredentialManagerInterface {
   final Map<String, OZStoredCredential> _store = {};
 
+  Object? createPendingError;
+  Object? getCredentialError;
+  Object? markDeploymentFailedError;
+  Object? deleteCredentialError;
+
   /// Records every `markDeploymentFailed` call so tests can assert on
   /// failure propagation.
   final List<({String credentialId, String error})> markedFailures =
@@ -303,6 +312,7 @@ class StubCredentialManager implements OZWalletCredentialManagerInterface {
 
   @override
   Future<OZStoredCredential?> getCredential(String credentialId) async {
+    if (getCredentialError != null) throw getCredentialError!;
     return _store[credentialId];
   }
 
@@ -326,6 +336,7 @@ class StubCredentialManager implements OZWalletCredentialManagerInterface {
     String? deviceType,
     bool? backedUp,
   }) async {
+    if (createPendingError != null) throw createPendingError!;
     final c = OZStoredCredential(
       credentialId: credentialId,
       publicKey: publicKey,
@@ -345,6 +356,7 @@ class StubCredentialManager implements OZWalletCredentialManagerInterface {
     required String error,
   }) async {
     markedFailures.add((credentialId: credentialId, error: error));
+    if (markDeploymentFailedError != null) throw markDeploymentFailedError!;
     final existing = _store[credentialId];
     if (existing != null) {
       _store[credentialId] = existing.copyWith(
@@ -365,6 +377,7 @@ class StubCredentialManager implements OZWalletCredentialManagerInterface {
   @override
   Future<void> deleteCredential({required String credentialId}) async {
     deletedCredentialIds.add(credentialId);
+    if (deleteCredentialError != null) throw deleteCredentialError!;
     _store.remove(credentialId);
   }
 
@@ -960,11 +973,13 @@ class RecordingRelayerClient extends OZRelayerClient {
 class _RecordingDioAdapter implements dio.HttpClientAdapter {
   _RecordingDioAdapter({
     required this.responseBody,
+    this.responseForBody,
     this.statusCode = 200,
     this.throwError,
   });
 
   String responseBody;
+  final String Function(String? body)? responseForBody;
   int statusCode;
   Object? throwError;
 
@@ -1004,7 +1019,7 @@ class _RecordingDioAdapter implements dio.HttpClientAdapter {
       throw error;
     }
     return dio.ResponseBody.fromString(
-      responseBody,
+      responseForBody?.call(capturedBodies.last) ?? responseBody,
       statusCode,
       headers: <String, List<String>>{
         'content-type': <String>['application/json'],
@@ -1045,13 +1060,69 @@ typedef RelayerHarness = ({
 
 RelayerHarness buildRelayerHarness({
   String responseBody = '{"success":true,"hash":"deadbeef","status":"SUCCESS"}',
+  String Function(String? body)? responseForBody,
   int statusCode = 200,
   Object? throwError,
 }) {
   final adapter = _RecordingDioAdapter(
     responseBody: responseBody,
+    responseForBody: responseForBody,
     statusCode: statusCode,
     throwError: throwError,
   );
   return (client: RecordingRelayerClient(adapter), adapter: adapter);
 }
+
+/// Derives a wallet address from its stored credential ID and deployer.
+String deriveWalletAddress(
+  String credentialId,
+  KeyPair deployer, {
+  String? networkPassphrase,
+}) => SmartAccountUtils.deriveContractAddress(
+  credentialId: base64Url.decode(base64Url.normalize(credentialId)),
+  deployerPublicKey: deployer.accountId,
+  networkPassphrase: networkPassphrase ?? Network.TESTNET.networkPassphrase,
+);
+
+/// Decodes the signed transaction sent in a relayer request body.
+Transaction decodeRelayerTransaction(String? body) =>
+    AbstractTransaction.fromEnvelopeXdrString(
+          (jsonDecode(body!) as Map<String, dynamic>)['xdr'] as String,
+        )
+        as Transaction;
+
+/// Builds a creation with explicitly chosen arguments for confirmation tests.
+Transaction buildCreationTransaction({
+  required Transaction submitted,
+  required XdrContractIDPreimage preimage,
+  required Uint8List wasmHash,
+  required List<XdrSCVal> constructorArgs,
+  int copies = 1,
+}) {
+  final function =
+      XdrHostFunction(XdrHostFunctionType.HOST_FUNCTION_TYPE_CREATE_CONTRACT_V2)
+        ..createContractV2 = XdrCreateContractArgsV2(
+          preimage,
+          XdrContractExecutable.forWasm(wasmHash),
+          constructorArgs,
+        );
+  return Transaction(
+    submitted.sourceAccount,
+    submitted.fee,
+    submitted.sequenceNumber,
+    List.generate(
+      copies,
+      (_) => InvokeHostFunctionOperation(HostFunction.fromXdr(function)),
+    ),
+    submitted.memo,
+    submitted.preconditions,
+    sorobanTransactionData: submitted.sorobanTransactionData,
+  );
+}
+
+/// Wraps a submitted creation with a distinct outer transaction hash.
+FeeBumpTransaction wrapDeploymentFeeBump(Transaction submitted) =>
+    FeeBumpTransactionBuilder(submitted)
+        .setBaseFee(submitted.fee + 100)
+        .setFeeAccount(submitted.sourceAccount.accountId)
+        .build();

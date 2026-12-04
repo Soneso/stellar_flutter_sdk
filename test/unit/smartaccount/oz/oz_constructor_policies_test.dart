@@ -427,13 +427,6 @@ void main() {
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
       final credentialManager = StubCredentialManager();
-      credentialManager.inject(
-        OZStoredCredential(
-          credentialId: _credentialIdB64,
-          publicKey: _validSecp256r1PublicKey(),
-          contractId: _contractA,
-        ),
-      );
       mock.getAccountResponses.add(_deployerAccount(deployer));
       mock.simulateResponses.add(_simResponseEmpty(minResourceFee: 500));
 
@@ -442,6 +435,18 @@ void main() {
         sorobanServer: mock,
         deployer: deployer,
         credentialManager: credentialManager,
+      );
+      final derived = deriveWalletAddress(
+        _credentialIdB64,
+        await kit.getDeployer(),
+        networkPassphrase: kit.config.networkPassphrase,
+      );
+      credentialManager.inject(
+        OZStoredCredential(
+          credentialId: _credentialIdB64,
+          publicKey: _validSecp256r1PublicKey(),
+          contractId: derived,
+        ),
       );
       final ops = OZWalletOperations(kit);
 
