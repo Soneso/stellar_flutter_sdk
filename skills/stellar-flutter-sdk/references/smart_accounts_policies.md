@@ -1373,7 +1373,7 @@ Signer, policy, and context-rule changes do not emit dedicated kit events; they 
 
 ## Contract Error Codes
 
-When the smart account contract rejects a call in simulation, `SmartAccountTransactionSimulationFailed` carries the code on `reportedContractError`, as in the [Debugging](#debugging-failed-__check_auth-via-contract-error-codes) section. A `SmartAccountTransactionSubmissionFailed` has no field for a reported contract error. Its message carries the transport error, the relayer's error text, or the base64 result XDR as received, and the SDK adds no code to it. `OZContractErrorCodes.decodeFromMessage(e.message)` finds a code there only when that text contains `Error(Contract, #NNNN)`. The numeric value matches the contract's error enum.
+When the smart account contract rejects a call in simulation, `SmartAccountTransactionSimulationFailed` carries the code on `reportedContractError`, as in the [Debugging](#debugging-failed-__check_auth-via-contract-error-codes) section. A `SmartAccountTransactionSubmissionFailed` has no field for a reported contract error. Its message carries the transport error, the relayer's error text, or the base64 result XDR as received, and the SDK adds no code to it. The message of a failed deployment confirmation carries the kit's own reason, such as a missing transaction hash or a confirmed transaction without the wallet creation ([Failures](./smart_accounts.md#failures)). `OZContractErrorCodes.decodeFromMessage(e.message)` finds a code there only when that text contains `Error(Contract, #NNNN)`. The numeric value matches the contract's error enum.
 
 ### Smart account errors (3000 range)
 

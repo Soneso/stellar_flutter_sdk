@@ -291,7 +291,7 @@ class OZCreateWalletResult {
 
 | Flag | Meaning |
 |------|---------|
-| `autoSubmit` | Submit the deploy transaction immediately. When `false`, the result carries `signedTransactionXdr` only — submit later with `deployPendingCredential(...)` or your own code. |
+| `autoSubmit` | Submit the deploy transaction immediately and connect the kit to the new wallet once the network confirms it. When `false`, the result has every field except `transactionHash`, which is `null`. Submit `signedTransactionXdr` with your own code and then connect, or call `deployPendingCredential` with the `credentialId` and the same `policies`; it builds and signs a new transaction (see [Create now, deploy later](#create-now-deploy-later)). |
 | `autoFund` | After deploy, fund the new smart account via Friendbot. Requires `autoSubmit = true` and a `nativeTokenContract` C-address. `nativeTokenContract` must be the native-asset (XLM) Stellar Asset Contract — funding transfers via the native SAC, not an arbitrary token. Testnet-only. |
 
 Idiom: drive `autoFund` from `autoSubmit` (funding only makes sense when the deploy runs) and pass `nativeTokenContract` only when funding (`nativeTokenContract: autoFund ? nativeSac : null`).
@@ -328,6 +328,25 @@ final OZDeployPendingResult deploy =
   autoSubmit: true,
 );
 print('Deployed: ${deploy.contractId}, tx: ${deploy.transactionHash}');
+```
+
+To submit with your own code instead, connect by the new `credentialId` after the network confirms the transaction. Until then the kit keeps its previous connection and session:
+
+```dart
+// From the section Kit Lifecycle: kit (OZSmartAccountKit)
+// From your app: submitAndConfirm (function that submits a signed envelope and waits until the network confirms it)
+final wallet = await kit.walletOperations.createWallet(
+  userName: 'Alice',
+  autoSubmit: false,
+);
+await submitAndConfirm(wallet.signedTransactionXdr);
+
+// WRONG: kit.transactionOperations.fundWallet(...) here funds the wallet of the kit's
+// previous connection, or throws SmartAccountWalletNotConnected when the kit has none.
+// CORRECT: connect to the new wallet first.
+await kit.walletOperations.connectWallet(
+  options: OZConnectWalletOptions(credentialId: wallet.credentialId),
+);
 ```
 
 ### Create, deploy, and fund on testnet
@@ -379,13 +398,13 @@ Future<OZDeployPendingResult> deployPendingCredential({
 });
 ```
 
-The credential must already exist in storage with a valid `publicKey` and `contractId` from a prior `createWallet(autoSubmit: false)`. On successful deployment the credential is deleted from storage.
+The credential must already exist in storage, `pending` or `failed`, with a valid `publicKey` and `contractId`. The call builds and signs a new deploy transaction; pass the `policies` that `createWallet` received. The stored `contractId` must equal the address the kit derives from the credential ID, the configured deployer, and the network passphrase. Otherwise the call throws `SmartAccountCredentialInvalid` (3003) before it builds the transaction. Configure the earlier `deployerKeypair` again, or delete the credential and create a new wallet. With `autoSubmit: false` the call returns the signed transaction, and the kit's connection and the credential's status stay as they were. Connect after your own submission as in [Create now, deploy later](#create-now-deploy-later). The Lifecycle under [Credential Management](#credential-management) says when the credential leaves storage.
 
 ### Failures
 
-Throws `WebAuthnException`, `SmartAccountValidationException`, `SmartAccountTransactionException`, `SmartAccountCredentialException`, or `SmartAccountStorageException` subtypes. See [Error Handling](#error-handling).
+Throws `WebAuthnException`, `SmartAccountValidationException`, `SmartAccountTransactionException`, `SmartAccountCredentialException`, or `SmartAccountStorageException` subtypes. See [Error Handling](#error-handling). With `autoSubmit: true`, the relayer or the RPC must return the hash of the transaction it submits. For a fee bump, that is the fee-bump hash, not the inner one. When the network does not confirm a transaction under the returned hash within the polling time, both methods throw `SmartAccountTransactionTimeout` (5004). The confirmed transaction must have the returned hash and contain the wallet creation the call built, exactly once. Otherwise both methods throw `SmartAccountTransactionSubmissionFailed` (5003), as they do at once for a missing or empty hash. In both cases the kit tries to mark the credential `failed` (Lifecycle under [Credential Management](#credential-management)).
 
-Both methods set the connection and save the session before the deployment. With `autoSubmit` and `autoFund`, they throw `SmartAccountWalletCodeNotAccepted` when the new wallet runs code that is not in `acceptedWasmHashes`. The kit then disconnects from that wallet and removes its stored session.
+With `autoSubmit: true`, both methods connect the kit to the new wallet once the network confirms the wallet creation, then emit `OZSmartAccountEventWalletConnected` and save the session. An error before the connect, including a failed confirmation check, leaves the kit's previous connection and session as they were. A failed session save, or a funding error, keeps the kit connected to the new wallet. The exception is a wallet whose code is not in `acceptedWasmHashes`: automatic funding then throws `SmartAccountWalletCodeNotAccepted`, disconnects the kit from that wallet, and removes its stored session.
 
 See [WebAuthn Setup](./smart_accounts_webauthn.md) for platform providers.
 
@@ -530,7 +549,7 @@ final direct = await kit.walletOperations.connectWallet(
 
 When resolving via `credentialId` (or after WebAuthn) without an explicit `contractId`, the SDK resolves in this order:
 
-1. Local storage. A hit means deployment is pending or failed (successful deploy deletes the credential). Failed entries throw `SmartAccountWalletNotFound`; pending entries use the stored `contractId`.
+1. Local storage. A hit means the credential is `pending` or `failed`; the Lifecycle under [Credential Management](#credential-management) says when it leaves storage. Pending and failed entries both use the stored `contractId`, and the kit connects when that contract is on-chain and runs accepted code. A failed entry without a stored `contractId`, or whose contract is not on-chain, throws `SmartAccountWalletNotFound`; its message suggests `deployPendingCredential()` to retry or `deleteCredential()`.
 2. Deterministic address derivation from the configured deployer, verified on-chain. If no contract exists at the derived address, the cascade falls through.
 3. Indexer fallback (if configured): contracts where the passkey is a registered signer.
    - 0 contracts: throws `SmartAccountWalletNotFound`.
@@ -966,7 +985,7 @@ final result = await kit.transactionOperations.transfer(
 // Forcing OZSubmissionMethod.relayer with no relayer configured throws SmartAccountTransactionException.
 ```
 
-When a relayer is configured the SDK selects the fee-sponsorship path automatically; use a relayer you operate or trust on mainnet.
+When a relayer is configured the SDK selects the fee-sponsorship path automatically; use a relayer you operate or trust on mainnet. For the hash that a wallet deployment needs, see [Failures](#failures).
 
 ### Lifecycle
 
@@ -1004,13 +1023,15 @@ enum OZCredentialDeploymentStatus { pending, failed }
 ### Lifecycle
 
 ```text
-pending --[deploy success]--> deleted from storage
-pending --[deploy failure]--> failed (deploymentError set)
-pending --[sync discovers contract on-chain]--> deleted from storage
-failed  --[deleteCredential]--> deleted from storage
+pending         --[createWallet(autoSubmit: true) succeeds]--> deleted from storage
+pending, failed --[deployPendingCredential(autoSubmit: true) succeeds]--> deleted from storage
+pending, failed --[building, submitting, or confirming the deploy transaction fails]--> failed (deploymentError set)
+pending, failed --[connectWallet with this credentialId or its passkey finds the contract on-chain, code in acceptedWasmHashes]--> deleted from storage
+pending, failed --[sync discovers contract on-chain]--> deleted from storage
+failed          --[deleteCredential]--> deleted from storage
 ```
 
-After deployment the credential is removed from storage; the public key stays on-chain as part of the context-rule signers.
+The public key stays on-chain as part of the context-rule signers. A transaction you submit yourself, `deployPendingCredential(autoSubmit: false)`, and a call canceled while it waits for the confirmation keep the credential and its status. In `createWallet`, `deployPendingCredential`, and `connectWallet`, marking and deleting are best effort: a failed storage write leaves the stored entry as it was and does not change the result of the call. To remove a credential that stayed although its contract is on-chain, call `sync` ([Syncing with on-chain state](#syncing-with-on-chain-state)).
 
 ### Operations
 
@@ -1034,6 +1055,9 @@ final List<OZStoredCredential> all =
     await kit.credentialManager.getAllCredentials();
 final List<OZStoredCredential> byContract =
     await kit.credentialManager.getCredentialsByContract(contractId);
+// Credentials of the connected wallet only. After createWallet or deployPendingCredential
+// with autoSubmit: false the kit keeps its previous connection, so read the new credential
+// with getCredential(credentialId) instead, before connecting: a connect removes it (Lifecycle).
 final List<OZStoredCredential> forCurrent =
     await kit.credentialManager.getForConnectedWallet();
 final List<OZStoredCredential> pending =

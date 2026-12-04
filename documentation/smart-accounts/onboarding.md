@@ -238,7 +238,7 @@ On testnet, accounts are funded via Friendbot at no cost. On mainnet, deployment
 
 ### Relayer
 
-A relayer is an optional server that submits transactions on behalf of users and pays the network fees. It wraps the user's transaction in a fee-bump transaction, sponsoring the fees.
+A relayer is an optional server that submits transactions on behalf of users and pays the network fees. It wraps the user's transaction in a fee-bump transaction, sponsoring the fees. For the hash that the relayer returns for a wallet deployment, see [`createWallet`](api-reference.md#createwallet).
 
 Without a relayer:
 - Someone must fund the deployer account to pay deployment fees.
@@ -326,7 +326,10 @@ Recall that authorization entries (defined in section 4) are how Soroban authori
 5. The SDK computes the deterministic contract address: it hashes the credential ID (SHA-256) to produce a salt, then derives the address from the deployer's public key, the salt, and the network passphrase.
 6. A deployment transaction is built that creates the smart-account contract on-chain. The contract is initialised with a default context rule (id `0`) containing the passkey as its sole signer.
 7. The deployer signs the deployment transaction. It is submitted either directly to Soroban RPC or through a relayer for fee sponsoring.
-8. The smart-account contract is now live on Stellar at the derived address. It can receive tokens and authorize transactions.
+8. The SDK waits until the network confirms the transaction and checks that the confirmed transaction contains this wallet creation. It then connects the kit to the new wallet and saves the session.
+9. The smart-account contract is now live on Stellar at the derived address. It can receive tokens and authorize transactions.
+
+When the app submits the deployment transaction itself (`autoSubmit: false`), it connects with the new credential ID after the confirmation; see [`createWallet`](api-reference.md#createwallet).
 
 ### Sending Tokens
 

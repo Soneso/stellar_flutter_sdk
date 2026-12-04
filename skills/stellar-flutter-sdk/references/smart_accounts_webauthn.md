@@ -192,7 +192,7 @@ class OZStoredCredential {
   OZStoredCredential applyUpdate(OZStoredCredentialUpdate updates); // per-field null means no change
 }
 
-enum OZCredentialDeploymentStatus { pending, failed }  // success removes the record from storage
+enum OZCredentialDeploymentStatus { pending, failed }  // no deployed status; see Lifecycle in smart_accounts.md
 ```
 
 ```dart

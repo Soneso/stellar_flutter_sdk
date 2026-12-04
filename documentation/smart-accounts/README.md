@@ -286,9 +286,11 @@ final headless =
 ### Retrying Failed Deployments
 
 When `createWallet(autoSubmit: false)` is used, or if a deployment fails
-after the credential is created, use `deployPendingCredential` to submit
-the deploy transaction later. The credential must exist in local
-storage. The `signedTransactionXdr` field on `OZCreateWalletResult` is
+after the credential is created, use `deployPendingCredential`: it builds,
+signs, and submits a new deploy transaction. The credential must exist in local
+storage, and the kit must use the same deployer as `createWallet` did
+([`deployPendingCredential`](api-reference.md#deploypendingcredential)).
+The `signedTransactionXdr` field on `OZCreateWalletResult` is
 always populated regardless of `autoSubmit`, so it can also be submitted
 externally.
 
@@ -298,6 +300,18 @@ final result = await kit.walletOperations.deployPendingCredential(
   autoSubmit: true,
 );
 print('Deployed: ${result.contractId}, tx: ${result.transactionHash ?? "(deferred)"}');
+```
+
+While you submit the transaction externally, the kit keeps its previous
+connection and session, if any: `fundWallet` and `connectWallet()`
+without options act on that wallet. After the network confirms the
+transaction, connect to the new wallet with its credential ID, here
+`pendingCredentialId`:
+
+```dart
+await kit.walletOperations.connectWallet(
+  options: OZConnectWalletOptions(credentialId: pendingCredentialId),
+);
 ```
 
 ### Managing Signers
@@ -568,8 +582,11 @@ The command prints a hex string. Use it as `accountWasmHash` in your `OZSmartAcc
 
 ## How wallet deployment works
 
-When `createWallet` is called, the SDK deploys a Soroban smart-account
-contract. The deployment involves two roles:
+By default, `createWallet` builds and signs a transaction that deploys
+a Soroban smart-account contract. With `autoSubmit: true` the SDK
+submits it; otherwise your app submits it, or calls
+`deployPendingCredential` ([Retrying Failed Deployments](#retrying-failed-deployments)).
+The deployment involves two roles:
 
 **Deployer keypair**: The deployer is the source account of the
 deployment transaction. It serves two purposes:
@@ -589,7 +606,9 @@ keys) can authorize operations on the smart account.
 **Fee payment**: The deployer account pays the deployment transaction
 fee. When a relayer is configured, the relayer wraps the deployment in
 a fee-bump transaction and sponsors the fee instead, so the deployer
-only needs to exist on the network with the minimum XLM reserve. If you
+only needs to exist on the network with the minimum XLM reserve. For
+the hash that the relayer returns, see
+[`createWallet`](api-reference.md#createwallet). If you
 use the default deployer (derived from a well-known seed -- see below),
 you need either a relayer for fee sponsoring or to fund the deployer
 account before deployment. You can also provide your own funded keypair
