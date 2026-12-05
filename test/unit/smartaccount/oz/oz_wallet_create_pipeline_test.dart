@@ -252,16 +252,21 @@ String _wrongHashReason(String hash) =>
     'The confirmed deployment envelope has the wrong transaction hash (transaction $hash)';
 
 String _unavailableReason(String hash) =>
-    'The confirmed deployment transaction is unavailable or has the wrong ledger (transaction $hash)';
+    'The confirmed deployment transaction is unavailable (transaction $hash)';
 
-Matcher _submissionFailure(String reason) =>
-    isA<SmartAccountTransactionSubmissionFailed>()
-        .having((e) => e.code.code, 'code', 5003)
-        .having(
-          (e) => e.message,
-          'message',
-          'Transaction submission failed: $reason',
-        );
+TypeMatcher<SmartAccountTransactionSubmissionFailed> _submissionFailure(
+  String reason,
+) => isA<SmartAccountTransactionSubmissionFailed>()
+    .having((e) => e.code.code, 'code', 5003)
+    .having(
+      (e) => e.message,
+      'message',
+      'Transaction submission failed: $reason',
+    );
+
+Matcher _cancelled(dio.DioException cause) => _submissionFailure(
+  'Operation cancelled',
+).having((e) => e.cause, 'cause', same(cause));
 
 Future<Object?> _captureError(Future<Object?> Function() call) async {
   try {
@@ -337,6 +342,433 @@ Future<void> _expectConnectedSession(
 }
 
 void main() {
+  group('deployment cancellation', () {
+    for (final retry in [false, true]) {
+      final method = retry ? 'deployPendingCredential' : 'createWallet';
+
+      Future<Object> run(
+        _DeploymentHarness h,
+        dio.CancelToken token, {
+        bool autoSubmit = true,
+        bool autoFund = false,
+      }) => retry
+          ? OZWalletOperations(h.kit).deployPendingCredential(
+              credentialId: _credentialIdB64,
+              autoSubmit: autoSubmit,
+              autoFund: autoFund,
+              nativeTokenContract: autoFund ? _contractA : null,
+              cancelToken: token,
+            )
+          : OZWalletOperations(h.kit).createWallet(
+              autoSubmit: autoSubmit,
+              autoFund: autoFund,
+              nativeTokenContract: autoFund ? _contractA : null,
+              cancelToken: token,
+            );
+
+      Future<OZStoredCredential?> prepare(_DeploymentHarness h) async {
+        if (!retry) return null;
+        h.injectPending();
+        await h.credentials.markDeploymentFailed(
+          credentialId: _credentialIdB64,
+          error: 'earlier deployment failed',
+        );
+        h.credentials.markedFailures.clear();
+        return h.credentials.peek(_credentialIdB64);
+      }
+
+      void expectUnchanged(_DeploymentHarness h, OZStoredCredential? before) {
+        expect(h.credentials.markedFailures, isEmpty);
+        expect(h.credentials.deletedCredentialIds, isEmpty);
+        if (retry) {
+          expect(h.credentials.peek(_credentialIdB64), same(before));
+          expect(before!.deploymentStatus, OZCredentialDeploymentStatus.failed);
+          expect(before.deploymentError, 'earlier deployment failed');
+        } else {
+          expect(
+            h.credentials.peek(_credentialIdB64)!.deploymentStatus,
+            OZCredentialDeploymentStatus.pending,
+          );
+        }
+      }
+
+      for (final stage in ['account', 'simulation']) {
+        test('${method}_cancelDuringBuildOnly_$stage', () async {
+          final h = _DeploymentHarness();
+          final before = await prepare(h);
+          final token = dio.CancelToken();
+          if (stage == 'account') {
+            h.mock.getAccountResponses[0] = () {
+              token.cancel();
+              return _deployerAccount(h.deployer);
+            };
+          } else {
+            h.mock.simulateResponses[0] = () {
+              token.cancel();
+              return _simResponseEmpty(minResourceFee: 500);
+            };
+          }
+          expect(
+            await _captureError(() => run(h, token, autoSubmit: false)),
+            _cancelled(token.cancelError!),
+          );
+          expectUnchanged(h, before);
+          await _expectNoConnection(h.kit, h.events);
+        });
+
+        test('${method}_buildDioCancellation_$stage', () async {
+          for (final cancel in [false, true]) {
+            final h = _DeploymentHarness();
+            final before = await prepare(h);
+            final token = dio.CancelToken();
+            final error = dio.DioException.requestCancelled(
+              requestOptions: dio.RequestOptions(path: '/$stage'),
+              reason: 'RPC cancelled',
+            );
+            if (stage == 'account') {
+              h.mock.getAccountResponses[0] = () {
+                if (cancel) token.cancel();
+                throw error;
+              };
+            } else {
+              // Exercise more than one SmartAccountException cause link.
+              h.mock.simulateResponses[0] = () {
+                if (cancel) token.cancel();
+                throw SmartAccountStorageException.readFailed(
+                  'rpc',
+                  cause: error,
+                );
+              };
+            }
+            expect(
+              await _captureError(() => run(h, token)),
+              _cancelled(cancel ? token.cancelError! : error),
+            );
+            expect(token.isCancelled, cancel);
+            expectUnchanged(h, before);
+            await _expectNoConnection(h.kit, h.events);
+          }
+        });
+      }
+
+      test('${method}_cancelDuringSessionWrite_preservesErrors', () async {
+        for (final useError in [false, true]) {
+          final token = dio.CancelToken();
+          final Object error = useError
+              ? StateError('session write failed')
+              : Exception('session write failed');
+          final h = _DeploymentHarness(
+            storage: _RecordingSessionStorage(() {
+              token.cancel();
+              throw error;
+            }),
+          );
+          final before = await prepare(h);
+          h.confirmSubmitted();
+          expect(
+            await _captureError(() => run(h, token)),
+            useError ? same(error) : _cancelled(token.cancelError!),
+          );
+          expect((await h.kit.requireConnected()).contractId, h.contractId);
+          expect(
+            h.events.whereType<OZSmartAccountEventWalletConnected>(),
+            hasLength(1),
+          );
+          expectUnchanged(h, before);
+        }
+      });
+
+      test('${method}_cancelBeforeDeletion_keepsConnectedCredential', () async {
+        final token = dio.CancelToken();
+        final h = _DeploymentHarness(
+          storage: _RecordingSessionStorage(token.cancel),
+        );
+        final before = await prepare(h);
+        h.confirmSubmitted();
+        expect(
+          await _captureError(() => run(h, token)),
+          _cancelled(token.cancelError!),
+        );
+        await _expectConnectedSession(h.kit, h.contractId);
+        expect(
+          h.events.whereType<OZSmartAccountEventWalletConnected>(),
+          hasLength(1),
+        );
+        expectUnchanged(h, before);
+      });
+
+      test('${method}_cancelDuringVisibility_keepsRefusedConnection', () async {
+        final h = _DeploymentHarness();
+        final before = await prepare(h);
+        final token = dio.CancelToken();
+        h.confirmSubmitted();
+        h.mock.getContractDataResponses.add(() {
+          token.cancel();
+          return walletInstanceLedgerEntries(
+            h.contractId,
+            executable: XdrContractExecutable.forWasm(_bytes(32, 99)),
+          ).entries!.single;
+        });
+        final funding = MockOZTransactionOperations(h.kit);
+        h.kit.setTransactionOperations(funding);
+        expect(
+          await _captureError(() => run(h, token, autoFund: true)),
+          _cancelled(token.cancelError!),
+        );
+        await _expectConnectedSession(h.kit, h.contractId);
+        expect(
+          h.events.whereType<OZSmartAccountEventWalletConnected>(),
+          hasLength(1),
+        );
+        expectUnchanged(h, before);
+        expect(funding.fundWalletCalls, isEmpty);
+      });
+
+      for (final stage in ['send', 'poll', 'mark', 'delete']) {
+        test(
+          '${method}_${stage}DioCancellation_isNotSwallowedOrRetried',
+          () async {
+            final h = _DeploymentHarness();
+            final before = await prepare(h);
+            final token = dio.CancelToken();
+            final error = dio.DioException.requestCancelled(
+              requestOptions: dio.RequestOptions(path: '/$stage'),
+              reason: 'dependency cancelled',
+            );
+            if (stage == 'send') {
+              h.mock.sendResponses.add(error);
+            } else if (stage == 'mark') {
+              h.mock.sendResponses.add(
+                SendTransactionResponse({})..status = 'ERROR',
+              );
+              h.credentials.markDeploymentFailedError = error;
+            } else {
+              h.confirmSubmitted();
+              if (stage == 'poll') {
+                h.mock.getTransactionResponses[0] = error;
+              } else {
+                h.credentials.deleteCredentialError = error;
+              }
+            }
+            expect(await _captureError(() => run(h, token)), _cancelled(error));
+            expect(token.isCancelled, isFalse);
+            expect(
+              h.mock.getTransactionCalls,
+              hasLength(stage == 'poll' || stage == 'delete' ? 1 : 0),
+            );
+            if (stage == 'delete') {
+              await _expectConnectedSession(h.kit, h.contractId);
+              expect(h.credentials.deletedCredentialIds, [_credentialIdB64]);
+            } else {
+              await _expectNoConnection(h.kit, h.events);
+            }
+            if (stage == 'mark') {
+              expect(h.credentials.markedFailures, hasLength(1));
+            } else {
+              expect(h.credentials.markedFailures, isEmpty);
+            }
+            if (retry) {
+              expect(h.credentials.peek(_credentialIdB64), same(before));
+            } else {
+              expect(
+                h.credentials.peek(_credentialIdB64)!.deploymentStatus,
+                OZCredentialDeploymentStatus.pending,
+              );
+            }
+          },
+        );
+      }
+
+      for (final stage in [
+        'invalidEnvelope',
+        'failed',
+        'missingHash',
+        'sendError',
+        'buildError',
+      ]) {
+        test('${method}_cancelBeforeMarking_$stage', () async {
+          final h = _DeploymentHarness();
+          final before = await prepare(h);
+          final token = dio.CancelToken();
+          if (stage == 'buildError') {
+            h.mock.simulateResponses[0] = () {
+              token.cancel();
+              throw Exception('simulation failed');
+            };
+          } else if (stage == 'missingHash' || stage == 'sendError') {
+            h.mock.sendResponses.add(() {
+              token.cancel();
+              return SendTransactionResponse({})
+                ..status = stage == 'missingHash' ? 'PENDING' : 'ERROR';
+            });
+          } else {
+            h.confirmSubmitted();
+            h.mock.getTransactionResponses[0] = () {
+              token.cancel();
+              return stage == 'failed'
+                  ? (GetTransactionResponse({})..status = 'FAILED')
+                  : _confirmedEnvelope('invalid XDR');
+            };
+          }
+          expect(
+            await _captureError(() => run(h, token)),
+            _cancelled(token.cancelError!),
+          );
+          expectUnchanged(h, before);
+          await _expectNoConnection(h.kit, h.events);
+        });
+      }
+
+      for (final cancel in [false, true]) {
+        test(
+          '${method}_relayerRequestCancelled_${cancel ? 'cancelledToken' : 'liveToken'}',
+          () async {
+            final token = dio.CancelToken();
+            final relayer = buildRelayerHarness(
+              responseForBody: (_) {
+                if (cancel) token.cancel();
+                return jsonEncode({
+                  'success': false,
+                  'error': 'Request cancelled',
+                });
+              },
+            );
+            final h = _DeploymentHarness(relayer: relayer.client);
+            final before = await prepare(h);
+            final error = await _captureError(() => run(h, token));
+            if (cancel) {
+              expect(error, _cancelled(token.cancelError!));
+              expectUnchanged(h, before);
+            } else {
+              expect(
+                error,
+                _submissionFailure(
+                  'Deployment relayer error: Request cancelled',
+                ),
+              );
+              _expectDeploymentFailure(
+                h.credentials,
+                'Relayer error: Request cancelled',
+              );
+            }
+            expect(h.mock.getTransactionCalls, isEmpty);
+            await _expectNoConnection(h.kit, h.events);
+          },
+        );
+      }
+    }
+
+    test('createWallet_primaryStateError_isSwallowed', () async {
+      final h = _DeploymentHarness();
+      h.credentials.setPrimaryError = StateError(
+        'primary metadata unavailable',
+      );
+
+      final result = await OZWalletOperations(h.kit).createWallet();
+
+      expect(result.credentialId, _credentialIdB64);
+      expect(result.contractId, h.contractId);
+      expect(result.signedTransactionXdr, isNotEmpty);
+    });
+
+    test('createWallet_primaryDioCancellation_isNotSwallowed', () async {
+      final h = _DeploymentHarness();
+      final error = dio.DioException.requestCancelled(
+        requestOptions: dio.RequestOptions(path: '/primary'),
+        reason: 'cancelled',
+      );
+      h.credentials.setPrimaryError = error;
+      expect(
+        await _captureError(() => OZWalletOperations(h.kit).createWallet()),
+        _cancelled(error),
+      );
+      expect(h.mock.getAccountCalls, isEmpty);
+      expect(h.credentials.markedFailures, isEmpty);
+      await _expectNoConnection(h.kit, h.events);
+    });
+
+    for (final cancel in [false, true]) {
+      test(
+        'createWallet_webauthnDismissal_${cancel ? 'cancelledToken' : 'liveToken'}',
+        () async {
+          final h = _DeploymentHarness();
+          final token = dio.CancelToken();
+          final error = WebAuthnException.cancelled();
+          final provider =
+              h.kit.config.webauthnProvider! as RecordingWebAuthnProvider;
+          provider.registerResponses[0] = error;
+          if (cancel) Future<void>.microtask(token.cancel);
+          expect(
+            await _captureError(
+              () => OZWalletOperations(h.kit).createWallet(cancelToken: token),
+            ),
+            cancel ? _cancelled(token.cancelError!) : same(error),
+          );
+          expect(provider.registerCalls, hasLength(1));
+          expect(h.credentials.storedCredentialIds, isEmpty);
+          await _expectNoConnection(h.kit, h.events);
+        },
+      );
+    }
+
+    test(
+      'createWallet_lastPollFailure_markDioCancellation_isNotTimeout',
+      () async {
+        final h = _DeploymentHarness();
+        final token = dio.CancelToken();
+        final error = dio.DioException.requestCancelled(
+          requestOptions: dio.RequestOptions(path: '/mark'),
+          reason: 'marking cancelled',
+        );
+        h.credentials.markDeploymentFailedError = error;
+        h.mock.sendResponses.add(_sendPending(hash: 'unfound'));
+        h.mock.getTransactionDefault = Exception('RPC unavailable');
+        expect(
+          await _captureError(
+            () => OZWalletOperations(
+              h.kit,
+            ).createWallet(autoSubmit: true, cancelToken: token),
+          ),
+          _cancelled(error),
+        );
+        expect(token.isCancelled, isFalse);
+        expect(h.mock.getTransactionCalls, hasLength(10));
+        expect(h.credentials.markedFailures, hasLength(1));
+        expect(
+          h.credentials.peek(_credentialIdB64)!.deploymentStatus,
+          OZCredentialDeploymentStatus.pending,
+        );
+        await _expectNoConnection(h.kit, h.events);
+      },
+      timeout: const Timeout(Duration(seconds: 60)),
+    );
+
+    test('createWallet_cancelOnLastNotFound_isNotTimeout', () async {
+      final h = _DeploymentHarness();
+      final token = dio.CancelToken();
+      h.mock.sendResponses.add(_sendPending(hash: 'unfound'));
+      h.mock.getTransactionDefault = () {
+        if (h.mock.getTransactionCalls.length == 10) token.cancel();
+        return _notFound();
+      };
+      expect(
+        await _captureError(
+          () => OZWalletOperations(
+            h.kit,
+          ).createWallet(autoSubmit: true, cancelToken: token),
+        ),
+        _cancelled(token.cancelError!),
+      );
+      expect(h.mock.getTransactionCalls, hasLength(10));
+      expect(h.credentials.markedFailures, isEmpty);
+      expect(
+        h.credentials.peek(_credentialIdB64)!.deploymentStatus,
+        OZCredentialDeploymentStatus.pending,
+      );
+      await _expectNoConnection(h.kit, h.events);
+    }, timeout: const Timeout(Duration(seconds: 60)));
+  });
+
   group('confirmed deployment connection', () {
     test('createWallet_relayerOuterHash_connects', () async {
       late String envelope;
@@ -516,50 +948,72 @@ void main() {
       },
     );
 
-    for (final autoFund in [false, true]) {
-      test(
-        autoFund
-            ? 'createWallet_cancelDuringFundedConfirmation_connectsAndKeepsCredential'
-            : 'createWallet_cancelDuringConfirmation_connectsAndDeletes',
-        () async {
+    for (final retry in [false, true]) {
+      for (final autoFund in [false, true]) {
+        final method = retry ? 'deployPendingCredential' : 'createWallet';
+        test('${method}_cancelDuringConfirmation_fund_$autoFund', () async {
           final h = _DeploymentHarness();
+          final previous = await _connectPrevious(h.kit);
+          OZStoredCredential? failed;
+          if (retry) {
+            h.injectPending();
+            await h.credentials.markDeploymentFailed(
+              credentialId: _credentialIdB64,
+              error: 'earlier deployment failed',
+            );
+            h.credentials.markedFailures.clear();
+            failed = h.credentials.peek(_credentialIdB64);
+          }
           final token = dio.CancelToken();
-          h.mock.sendResponses.add(
-            () => _sendPending(hash: _deploymentHash(h.mock.sendCalls.last)),
-          );
-          h.mock.getTransactionResponses.add(() {
+          h.confirmSubmitted();
+          h.mock.getTransactionResponses[0] = () {
             token.cancel();
             return _confirmedEnvelope(
               h.mock.sendCalls.last.toEnvelopeXdrBase64(),
             );
-          });
-          final error = await _captureError(() async {
-            final result = await OZWalletOperations(h.kit).createWallet(
-              autoSubmit: true,
-              autoFund: autoFund,
-              nativeTokenContract: autoFund ? _contractA : null,
-              cancelToken: token,
-            );
-            expect(result.contractId, h.contractId);
-            return result;
-          });
-          expect(error, autoFund ? isNotNull : isNull);
-          await _expectConnectedSession(h.kit, h.contractId);
+          };
+          final error = await _captureError(
+            () => retry
+                ? OZWalletOperations(h.kit).deployPendingCredential(
+                    credentialId: _credentialIdB64,
+                    autoFund: autoFund,
+                    nativeTokenContract: autoFund ? _contractA : null,
+                    cancelToken: token,
+                  )
+                : OZWalletOperations(h.kit).createWallet(
+                    autoSubmit: true,
+                    autoFund: autoFund,
+                    nativeTokenContract: autoFund ? _contractA : null,
+                    cancelToken: token,
+                  ),
+          );
+          expect(error, _cancelled(token.cancelError!));
+          final connected = await h.kit.requireConnected();
+          expect(connected.credentialId, 'previous');
+          expect(connected.contractId, _contractA);
+          expect(await h.kit.getStorage().getSession(), same(previous));
           expect(
             h.events.whereType<OZSmartAccountEventWalletConnected>(),
-            hasLength(1),
+            isEmpty,
           );
-          expect(
-            h.credentials.peek(_credentialIdB64),
-            autoFund ? isNotNull : isNull,
-          );
-          expect(
-            h.credentials.deletedCredentialIds,
-            autoFund ? isEmpty : [_credentialIdB64],
-          );
+          if (retry) {
+            expect(h.credentials.peek(_credentialIdB64), same(failed));
+            expect(
+              failed!.deploymentStatus,
+              OZCredentialDeploymentStatus.failed,
+            );
+            expect(failed.deploymentError, 'earlier deployment failed');
+          } else {
+            expect(
+              h.credentials.peek(_credentialIdB64)!.deploymentStatus,
+              OZCredentialDeploymentStatus.pending,
+            );
+          }
+          expect(h.credentials.markedFailures, isEmpty);
+          expect(h.credentials.deletedCredentialIds, isEmpty);
           expect(h.mock.getContractDataCalls, isEmpty);
-        },
-      );
+        });
+      }
     }
   });
 
@@ -859,7 +1313,7 @@ void main() {
           h.kit,
         ).createWallet(autoSubmit: true, cancelToken: token),
       );
-      expect(error, isNotNull);
+      expect(error, _cancelled(token.cancelError!));
       expect(
         h.credentials.peek(_credentialIdB64)!.deploymentStatus,
         OZCredentialDeploymentStatus.pending,

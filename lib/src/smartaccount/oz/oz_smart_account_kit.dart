@@ -338,8 +338,7 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
       final ctId = _contractId;
       if (ctId == null) {
         throw SmartAccountWalletException.notConnected(
-          details:
-              'No wallet connected. Call createWallet() or connectWallet() first.',
+          details: 'No wallet connected. Call connectWallet() first.',
         );
       }
       return OZConnectedState(credentialId: cId, contractId: ctId);

@@ -301,6 +301,7 @@ class StubCredentialManager implements OZWalletCredentialManagerInterface {
   Object? getCredentialError;
   Object? markDeploymentFailedError;
   Object? deleteCredentialError;
+  Object? setPrimaryError;
 
   /// Records every `markDeploymentFailed` call so tests can assert on
   /// failure propagation.
@@ -368,6 +369,7 @@ class StubCredentialManager implements OZWalletCredentialManagerInterface {
 
   @override
   Future<void> setPrimary(String credentialId) async {
+    if (setPrimaryError != null) throw setPrimaryError!;
     final existing = _store[credentialId];
     if (existing != null) {
       _store[credentialId] = existing.copyWith(isPrimary: true);

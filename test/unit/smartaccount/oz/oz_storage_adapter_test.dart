@@ -1533,9 +1533,7 @@ void main() {
       } on SmartAccountWalletNotConnected catch (e) {
         expect(
           e.message,
-          equals(
-            'No wallet connected. Call createWallet() or connectWallet() first.',
-          ),
+          equals('No wallet connected. Call connectWallet() first.'),
         );
       }
 
@@ -1554,9 +1552,7 @@ void main() {
       } on SmartAccountWalletNotConnected catch (e) {
         expect(
           e.message,
-          equals(
-            'No wallet connected. Call createWallet() or connectWallet() first.',
-          ),
+          equals('No wallet connected. Call connectWallet() first.'),
         );
       }
     });

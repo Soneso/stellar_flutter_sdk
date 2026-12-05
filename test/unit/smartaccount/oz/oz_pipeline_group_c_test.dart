@@ -2236,7 +2236,7 @@ void main() {
       final events = <OZSmartAccountEvent>[];
       kit.events.addListener(events.add);
       const reason =
-          'The confirmed deployment transaction is unavailable or has the wrong ledger (transaction ReportedHash)';
+          'The confirmed deployment transaction is unavailable (transaction ReportedHash)';
       await expectLater(
         OZWalletOperations(
           kit,
@@ -2774,10 +2774,7 @@ void main() {
     test(
       'createWallet_cancelledBeforeAwait_throwsTransactionException',
       () async {
-        // createWallet validates webauthnProvider first, so a not-supported
-        // exception is thrown before cancellation is observed. With a
-        // provider configured but the token already cancelled, the
-        // cancellation check fires inside the build flow.
+        // A cancelled entry must not prompt the passkey provider.
         final provider = RecordingWebAuthnProvider();
         provider.registerResponses.add(
           WebAuthnRegistrationResult(
@@ -2802,8 +2799,18 @@ void main() {
         token.cancel('test');
         await expectLater(
           () => ops.createWallet(cancelToken: token),
-          throwsA(isA<SmartAccountTransactionException>()),
+          throwsA(
+            isA<SmartAccountTransactionSubmissionFailed>()
+                .having((e) => e.code.code, 'code', 5003)
+                .having(
+                  (e) => e.message,
+                  'message',
+                  'Transaction submission failed: Operation cancelled',
+                )
+                .having((e) => e.cause, 'cause', same(token.cancelError)),
+          ),
         );
+        expect(provider.registerCalls, isEmpty);
       },
     );
 
@@ -2877,6 +2884,9 @@ void main() {
             contractId: _contractA,
           ),
         );
+        credentials.getCredentialError = StateError(
+          'must not read a credential',
+        );
         final soroban = MockSorobanServer();
         soroban.getAccountResponses.add(_deployerAccount(KeyPair.random()));
         soroban.simulateResponses.add(_simResponseEmpty(minResourceFee: 100));
@@ -2900,7 +2910,16 @@ void main() {
             autoSubmit: true,
             cancelToken: token,
           ),
-          throwsA(isA<SmartAccountTransactionSubmissionFailed>()),
+          throwsA(
+            isA<SmartAccountTransactionSubmissionFailed>()
+                .having((e) => e.code.code, 'code', 5003)
+                .having(
+                  (e) => e.message,
+                  'message',
+                  'Transaction submission failed: Operation cancelled',
+                )
+                .having((e) => e.cause, 'cause', same(token.cancelError)),
+          ),
         );
       },
     );

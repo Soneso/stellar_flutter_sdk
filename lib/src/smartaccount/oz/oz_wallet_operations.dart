@@ -419,8 +419,9 @@ class OZWalletOperations {
   /// policy configuration (including structurally invalid install
   /// parameters) fails without creating an orphaned credential.
   ///
-  /// The optional [cancelToken] can be cancelled to abort an in-flight
-  /// network request; cancellation surfaces as a [SmartAccountTransactionException].
+  /// Cancelling the optional [cancelToken] during the call ends it with
+  /// [SmartAccountTransactionSubmissionFailed], whose cause is the token's
+  /// [dio.DioException], in place of its result or any other exception.
   /// Response failures throw [SmartAccountTransactionSimulationFailed] with
   /// diagnostic data. Its reported code is a heuristic selection; see
   /// [SimulateTransactionResponse.reportedContractError] for its limits.
@@ -438,6 +439,34 @@ class OZWalletOperations {
     OZSubmissionMethod? forceMethod,
     Map<String, OZPolicyInstallParams>? policies,
     dio.CancelToken? cancelToken,
+  }) async {
+    // Cancellation wins over results and exceptions, but leaves Errors intact.
+    try {
+      final result = await _createWallet(
+        userName: userName,
+        autoSubmit: autoSubmit,
+        autoFund: autoFund,
+        nativeTokenContract: nativeTokenContract,
+        forceMethod: forceMethod,
+        policies: policies,
+        cancelToken: cancelToken,
+      );
+      _checkCancellation(cancelToken);
+      return result;
+    } on Exception {
+      _checkCancellation(cancelToken);
+      rethrow;
+    }
+  }
+
+  Future<OZCreateWalletResult> _createWallet({
+    required String userName,
+    required bool autoSubmit,
+    required bool autoFund,
+    required String? nativeTokenContract,
+    required OZSubmissionMethod? forceMethod,
+    required Map<String, OZPolicyInstallParams>? policies,
+    required dio.CancelToken? cancelToken,
   }) async {
     final webauthnProvider = _kit.config.webauthnProvider;
     if (webauthnProvider == null) {
@@ -523,7 +552,8 @@ class OZWalletOperations {
     // Best-effort: marking the credential as primary is metadata-only.
     try {
       await _credentialManager.setPrimary(credentialIdBase64url);
-    } catch (_) {
+    } catch (e) {
+      _checkCancellation(cancelToken, e);
       // Non-critical — isPrimary is metadata only.
     }
 
@@ -542,14 +572,12 @@ class OZWalletOperations {
         forceMethod: forceMethod,
       );
     } catch (e) {
-      try {
-        await _credentialManager.markDeploymentFailed(
-          credentialId: credentialIdBase64url,
-          error: e is SmartAccountException ? e.message : 'Build failed: $e',
-        );
-      } catch (_) {
-        // Non-critical — failure-marking is best-effort.
-      }
+      _checkCancellation(cancelToken, e);
+      await _markDeploymentFailed(
+        credentialId: credentialIdBase64url,
+        error: e is SmartAccountException ? e.message : 'Build failed: $e',
+        cancelToken: cancelToken,
+      );
       if (e is SmartAccountException) rethrow;
       throw SmartAccountTransactionException.submissionFailed(
         'Failed to build deploy transaction: $e',
@@ -568,6 +596,8 @@ class OZWalletOperations {
         forceMethod: forceMethod,
         cancelToken: cancelToken,
       );
+      // A cancelled confirmation must leave the previous connection intact.
+      _checkCancellation(cancelToken);
       await _connect(
         credentialId: credentialIdBase64url,
         contractId: contractId,
@@ -587,6 +617,8 @@ class OZWalletOperations {
           contractId,
           cancelToken,
         );
+        // Cancellation must not trigger refusal cleanup of a completed connect.
+        _checkCancellation(cancelToken);
         // The wallet is connected at this point; a refused wallet must not
         // stay connected.
         await _requireAcceptedWalletCode(contractId, instanceEntry);
@@ -597,11 +629,14 @@ class OZWalletOperations {
         );
       }
 
+      // Keep the credential if cancellation precedes deletion.
+      _checkCancellation(cancelToken);
       try {
         await _credentialManager.deleteCredential(
           credentialId: credentialIdBase64url,
         );
-      } catch (_) {
+      } catch (e) {
+        _checkCancellation(cancelToken, e);
         // Non-critical — credential is transitional after successful deploy.
       }
     }
@@ -1098,6 +1133,34 @@ class OZWalletOperations {
     Map<String, OZPolicyInstallParams>? policies,
     dio.CancelToken? cancelToken,
   }) async {
+    // Cancellation wins over results and exceptions, but leaves Errors intact.
+    try {
+      final result = await _deployPendingCredential(
+        credentialId: credentialId,
+        autoSubmit: autoSubmit,
+        autoFund: autoFund,
+        nativeTokenContract: nativeTokenContract,
+        forceMethod: forceMethod,
+        policies: policies,
+        cancelToken: cancelToken,
+      );
+      _checkCancellation(cancelToken);
+      return result;
+    } on Exception {
+      _checkCancellation(cancelToken);
+      rethrow;
+    }
+  }
+
+  Future<OZDeployPendingResult> _deployPendingCredential({
+    required String credentialId,
+    required bool autoSubmit,
+    required bool autoFund,
+    required String? nativeTokenContract,
+    required OZSubmissionMethod? forceMethod,
+    required Map<String, OZPolicyInstallParams>? policies,
+    required dio.CancelToken? cancelToken,
+  }) async {
     if (autoFund && nativeTokenContract == null) {
       throw SmartAccountValidationException.invalidInput(
         'nativeTokenContract',
@@ -1169,14 +1232,12 @@ class OZWalletOperations {
         forceMethod: forceMethod,
       );
     } catch (e) {
-      try {
-        await _credentialManager.markDeploymentFailed(
-          credentialId: credentialId,
-          error: e is SmartAccountException ? e.message : 'Build failed: $e',
-        );
-      } catch (_) {
-        // Non-critical — failure-marking is best-effort.
-      }
+      _checkCancellation(cancelToken, e);
+      await _markDeploymentFailed(
+        credentialId: credentialId,
+        error: e is SmartAccountException ? e.message : 'Build failed: $e',
+        cancelToken: cancelToken,
+      );
       if (e is SmartAccountException) rethrow;
       throw SmartAccountTransactionException.submissionFailed(
         'Failed to build deploy transaction: $e',
@@ -1201,6 +1262,8 @@ class OZWalletOperations {
       forceMethod: forceMethod,
       cancelToken: cancelToken,
     );
+    // A cancelled confirmation must leave the previous connection intact.
+    _checkCancellation(cancelToken);
     await _connect(credentialId: credentialId, contractId: contractId);
 
     if (autoFund) {
@@ -1210,6 +1273,8 @@ class OZWalletOperations {
         contractId,
         cancelToken,
       );
+      // Cancellation must not trigger refusal cleanup of a completed connect.
+      _checkCancellation(cancelToken);
       // The wallet is connected at this point; a refused wallet must not
       // stay connected.
       await _requireAcceptedWalletCode(contractId, instanceEntry);
@@ -1220,9 +1285,12 @@ class OZWalletOperations {
       );
     }
 
+    // Keep the credential if cancellation precedes deletion.
+    _checkCancellation(cancelToken);
     try {
       await _credentialManager.deleteCredential(credentialId: credentialId);
-    } catch (_) {
+    } catch (e) {
+      _checkCancellation(cancelToken, e);
       // Non-critical — credential is transitional after a successful deploy.
     }
 
@@ -1765,9 +1833,10 @@ class OZWalletOperations {
   // Private: submit deploy transaction
 
   /// Submits a pre-built and pre-signed deploy transaction via relayer or
-  /// direct RPC. Marks the credential as failed on submission errors and
-  /// polls for on-chain confirmation. Returns the transaction hash once the
-  /// confirmed transaction holds exactly the built wallet creation.
+  /// direct RPC. Marks the credential as failed on submission errors unless
+  /// [cancelToken] is cancelled, and polls for on-chain confirmation. Returns
+  /// the transaction hash once the confirmed transaction holds exactly the
+  /// built wallet creation.
   Future<String> _submitDeployTransaction({
     required Transaction transaction,
     required XdrCreateContractArgsV2 expectedCreation,
@@ -1796,12 +1865,11 @@ class OZWalletOperations {
           cancelToken: cancelToken,
         );
       } catch (e) {
-        try {
-          await _credentialManager.markDeploymentFailed(
-            credentialId: credentialIdBase64url,
-            error: 'Relayer submission failed: $e',
-          );
-        } catch (_) {}
+        await _markDeploymentFailed(
+          credentialId: credentialIdBase64url,
+          error: 'Relayer submission failed: $e',
+          cancelToken: cancelToken,
+        );
         throw SmartAccountTransactionException.submissionFailed(
           'Failed to submit deployment via relayer: $e',
           cause: e,
@@ -1810,12 +1878,11 @@ class OZWalletOperations {
 
       if (!relayerResponse.success) {
         final errorMsg = relayerResponse.error ?? 'Relayer submission failed';
-        try {
-          await _credentialManager.markDeploymentFailed(
-            credentialId: credentialIdBase64url,
-            error: 'Relayer error: $errorMsg',
-          );
-        } catch (_) {}
+        await _markDeploymentFailed(
+          credentialId: credentialIdBase64url,
+          error: 'Relayer error: $errorMsg',
+          cancelToken: cancelToken,
+        );
         throw SmartAccountTransactionException.submissionFailed(
           'Deployment relayer error: $errorMsg',
         );
@@ -1826,6 +1893,7 @@ class OZWalletOperations {
         await _failDeployment(
           credentialIdBase64url,
           'No transaction hash returned from relayer',
+          cancelToken,
         );
       }
       transactionHash = hash;
@@ -1837,12 +1905,12 @@ class OZWalletOperations {
       try {
         sendResult = await _kit.sorobanServer.sendTransaction(transaction);
       } catch (e) {
-        try {
-          await _credentialManager.markDeploymentFailed(
-            credentialId: credentialIdBase64url,
-            error: 'Failed to send transaction: $e',
-          );
-        } catch (_) {}
+        _checkCancellation(cancelToken, e);
+        await _markDeploymentFailed(
+          credentialId: credentialIdBase64url,
+          error: 'Failed to send transaction: $e',
+          cancelToken: cancelToken,
+        );
         throw SmartAccountTransactionException.submissionFailed(
           'Failed to send deployment transaction: $e',
           cause: e,
@@ -1862,12 +1930,11 @@ class OZWalletOperations {
           error +=
               ', error transaction result xdr: ${sendResult.errorResultXdr}';
         }
-        try {
-          await _credentialManager.markDeploymentFailed(
-            credentialId: credentialIdBase64url,
-            error: error,
-          );
-        } catch (_) {}
+        await _markDeploymentFailed(
+          credentialId: credentialIdBase64url,
+          error: error,
+          cancelToken: cancelToken,
+        );
         throw SmartAccountTransactionException.submissionFailed(error);
       }
 
@@ -1876,6 +1943,7 @@ class OZWalletOperations {
         await _failDeployment(
           credentialIdBase64url,
           'No transaction hash returned from submission',
+          cancelToken,
         );
       }
       transactionHash = hash;
@@ -1893,14 +1961,14 @@ class OZWalletOperations {
       final GetTransactionResponse txStatus;
       try {
         txStatus = await _kit.sorobanServer.getTransaction(transactionHash);
-      } catch (_) {
+      } catch (e) {
+        _checkCancellation(cancelToken, e);
         if (attempt < 10) continue;
-        try {
-          await _credentialManager.markDeploymentFailed(
-            credentialId: credentialIdBase64url,
-            error: 'Deployment confirmation timed out',
-          );
-        } catch (_) {}
+        await _markDeploymentFailed(
+          credentialId: credentialIdBase64url,
+          error: 'Deployment confirmation timed out',
+          cancelToken: cancelToken,
+        );
         throw SmartAccountTransactionException.timeout(
           details: 'Deployment confirmation timed out',
         );
@@ -1913,16 +1981,16 @@ class OZWalletOperations {
             transactionHash: transactionHash,
             expectedCreation: expectedCreation,
             credentialId: credentialIdBase64url,
+            cancelToken: cancelToken,
           );
           confirmed = true;
           break;
         case GetTransactionResponse.STATUS_FAILED:
-          try {
-            await _credentialManager.markDeploymentFailed(
-              credentialId: credentialIdBase64url,
-              error: txStatus.resultXdr ?? 'Deployment failed on-chain',
-            );
-          } catch (_) {}
+          await _markDeploymentFailed(
+            credentialId: credentialIdBase64url,
+            error: txStatus.resultXdr ?? 'Deployment failed on-chain',
+            cancelToken: cancelToken,
+          );
           throw SmartAccountTransactionException.submissionFailed(
             'Deployment failed: ${txStatus.resultXdr ?? 'unknown'}',
           );
@@ -1935,12 +2003,11 @@ class OZWalletOperations {
     }
 
     if (!confirmed) {
-      try {
-        await _credentialManager.markDeploymentFailed(
-          credentialId: credentialIdBase64url,
-          error: 'Deployment confirmation timed out',
-        );
-      } catch (_) {}
+      await _markDeploymentFailed(
+        credentialId: credentialIdBase64url,
+        error: 'Deployment confirmation timed out',
+        cancelToken: cancelToken,
+      );
       throw SmartAccountTransactionException.timeout(
         details: 'Deployment confirmation timed out',
       );
@@ -1949,13 +2016,34 @@ class OZWalletOperations {
     return transactionHash;
   }
 
-  Future<Never> _failDeployment(String credentialId, String reason) async {
+  Future<void> _markDeploymentFailed({
+    required String credentialId,
+    required String error,
+    required dio.CancelToken? cancelToken,
+  }) async {
+    // Cancellation preserves the credential's status until marking has started.
+    _checkCancellation(cancelToken);
     try {
       await _credentialManager.markDeploymentFailed(
         credentialId: credentialId,
-        error: reason,
+        error: error,
       );
-    } catch (_) {}
+    } catch (e) {
+      _checkCancellation(cancelToken, e);
+      // Non-critical: failure-marking is best-effort.
+    }
+  }
+
+  Future<Never> _failDeployment(
+    String credentialId,
+    String reason,
+    dio.CancelToken? cancelToken,
+  ) async {
+    await _markDeploymentFailed(
+      credentialId: credentialId,
+      error: reason,
+      cancelToken: cancelToken,
+    );
     throw SmartAccountTransactionException.submissionFailed(reason);
   }
 
@@ -1964,26 +2052,27 @@ class OZWalletOperations {
     required String transactionHash,
     required XdrCreateContractArgsV2 expectedCreation,
     required String credentialId,
+    required dio.CancelToken? cancelToken,
   }) async {
     final unavailable =
-        'The confirmed deployment transaction is unavailable or has the wrong ledger (transaction $transactionHash)';
+        'The confirmed deployment transaction is unavailable (transaction $transactionHash)';
     final xdr = response.envelopeXdr;
     if (xdr == null) {
-      await _failDeployment(credentialId, unavailable);
+      await _failDeployment(credentialId, unavailable, cancelToken);
     }
 
     final XdrTransactionEnvelope envelope;
     try {
       envelope = XdrTransactionEnvelope.fromBase64EncodedXdrString(xdr);
     } catch (_) {
-      await _failDeployment(credentialId, unavailable);
+      await _failDeployment(credentialId, unavailable, cancelToken);
     }
 
     final wrongCreation =
         'The confirmed transaction does not contain the expected wallet deployment (transaction $transactionHash)';
     // V0 has no Soroban data and cannot contain a wallet creation.
     if (envelope.discriminant == XdrEnvelopeType.ENVELOPE_TYPE_TX_V0) {
-      await _failDeployment(credentialId, wrongCreation);
+      await _failDeployment(credentialId, wrongCreation, cancelToken);
     }
 
     final tagged = XdrTransactionSignaturePayloadTaggedTransaction(
@@ -2012,6 +2101,7 @@ class OZWalletOperations {
       await _failDeployment(
         credentialId,
         'The confirmed deployment envelope has the wrong transaction hash (transaction $transactionHash)',
+        cancelToken,
       );
     }
 
@@ -2032,7 +2122,7 @@ class OZWalletOperations {
           );
     }).length;
     if (matches != 1) {
-      await _failDeployment(credentialId, wrongCreation);
+      await _failDeployment(credentialId, wrongCreation, cancelToken);
     }
   }
 
@@ -2059,18 +2149,22 @@ class OZWalletOperations {
   /// [OZConstants.rpcVisibilityTimeoutSeconds] budgets and are overridable so
   /// the behaviour can be exercised in tests.
   ///
-  /// A thrown RPC error (transport failure, 5xx) is treated as transient and
-  /// retried until the deadline, and the most recent one is attached to the
-  /// timeout error as its cause. An in-band JSON-RPC error envelope (HTTP 200
-  /// with an `error` member) is instead returned by
+  /// A thrown RPC error (transport failure, 5xx), except cancellation, is
+  /// treated as transient and retried until the deadline; the most recent is
+  /// attached to the timeout error as its cause. An in-band JSON-RPC error
+  /// envelope (HTTP 200 with an `error` member) is instead returned by
   /// [SorobanServer.getContractData] as a `null` result, indistinguishable
   /// from a not-yet-visible instance, so it is retried the same way and the
   /// timeout error then carries no cause.
   ///
-  /// [cancelToken] is observed before each poll and during each inter-poll
-  /// sleep so the caller can abort in flight. Returns the instance entry that
-  /// ended the wait. Throws [SmartAccountTransactionException.timeout] when
-  /// the contract does not become visible within [timeout].
+  /// [cancelToken] is observed before each poll, during each inter-poll sleep,
+  /// on a read exception, and before the timeout. A cancelled token or a Dio
+  /// cancellation (the read error itself or the first Dio cancellation along
+  /// its [SmartAccountException.cause] chain) throws
+  /// [SmartAccountTransactionSubmissionFailed] without retrying.
+  /// Returns the instance entry that ended the wait. Throws
+  /// [SmartAccountTransactionException.timeout] when the contract does not
+  /// become visible within [timeout].
   @visibleForTesting
   Future<LedgerEntry> waitForContractVisibleToRpc(
     String contractId,
@@ -2097,6 +2191,7 @@ class OZWalletOperations {
           return entry;
         }
       } on Exception catch (e) {
+        _checkCancellation(cancelToken, e);
         // Transient RPC exceptions are treated as "not yet visible" and
         // retried until the deadline; the most recent one is surfaced as the
         // timeout cause. The production caller always passes a freshly-deployed
@@ -2111,6 +2206,7 @@ class OZWalletOperations {
       }
       await _cancellableDelay(pollInterval, cancelToken);
     }
+    _checkCancellation(cancelToken);
     final timeoutLabel = timeout.inSeconds >= 1
         ? '${timeout.inSeconds}s'
         : '${timeout.inMilliseconds}ms';
@@ -2125,16 +2221,29 @@ class OZWalletOperations {
 
   // Private: cancellation plumbing
 
-  /// Throws a [SmartAccountTransactionException] when [cancelToken] has been
-  /// cancelled. Called between long-running awaits in the wallet
-  /// lifecycle so callers can abort in flight even when the wrapped
-  /// network calls themselves don't expose cancellation.
-  void _checkCancellation(dio.CancelToken? cancelToken) {
+  /// Throws [SmartAccountTransactionSubmissionFailed] for a cancelled token
+  /// or a Dio cancellation: [error] itself or the first Dio cancellation along
+  /// its [SmartAccountException.cause] chain. The token's cancellation takes
+  /// precedence over the caught error.
+  /// Called between awaits and in catches to preserve cancellation even when
+  /// a dependency wraps it or does not observe the token itself.
+  void _checkCancellation(dio.CancelToken? cancelToken, [Object? error]) {
     if (cancelToken != null && cancelToken.isCancelled) {
       throw SmartAccountTransactionException.submissionFailed(
         'Operation cancelled',
         cause: cancelToken.cancelError,
       );
+    }
+    var cause = error;
+    while (cause != null) {
+      if (cause is dio.DioException &&
+          cause.type == dio.DioExceptionType.cancel) {
+        throw SmartAccountTransactionException.submissionFailed(
+          'Operation cancelled',
+          cause: cause,
+        );
+      }
+      cause = cause is SmartAccountException ? cause.cause : null;
     }
   }
 
