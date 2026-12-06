@@ -939,6 +939,54 @@ void main() {
   });
 
   group('connectWallet cascade', () {
+    test('connectWallet_savedWithoutContractId_notFoundWithoutRpc', () async {
+      final storage = OZInMemoryStorageAdapter();
+      final credentials = OZCredentialManager(
+        FakePipelineKit(storage: storage),
+      );
+      final saved = await credentials.saveCredential(
+        credentialId: _credentialIdB64,
+        publicKey: _bytes(65),
+      );
+      expect(saved.contractId, '');
+      final soroban = MockSorobanServer();
+      final kit = FakePipelineKit(
+        storage: storage,
+        credentialManager: credentials,
+        sorobanServer: soroban,
+      );
+      await expectLater(
+        OZWalletOperations(kit).connectWallet(
+          options: const OZConnectWalletOptions(credentialId: _credentialIdB64),
+        ),
+        throwsA(isA<SmartAccountWalletNotFound>()),
+      );
+      expect(soroban.getContractDataCalls, isEmpty);
+    });
+
+    test('connectWallet_secretSeed_notFoundRedactsSeed', () async {
+      final seed = KeyPair.random().secretSeed;
+      final soroban = MockSorobanServer();
+      await expectLater(
+        OZWalletOperations(
+          FakePipelineKit(sorobanServer: soroban),
+        ).connectWallet(
+          options: OZConnectWalletOptions(
+            credentialId: _credentialIdB64,
+            contractId: seed,
+          ),
+        ),
+        throwsA(
+          isA<SmartAccountWalletNotFound>().having(
+            (e) => e.message,
+            'message',
+            allOf(contains('secret seed'), isNot(contains(seed))),
+          ),
+        ),
+      );
+      expect(soroban.getContractDataCalls, isEmpty);
+    });
+
     test('connectWallet_storageHit_pendingCredential_setsContractId', () async {
       // Stage A storage hit, deployment_status = pending. Cascade short-
       // circuits at Stage A and verifies the contract on-chain.
@@ -1013,6 +1061,32 @@ void main() {
       connectedAt: DateTime.now().millisecondsSinceEpoch,
       expiresAt: DateTime.now().millisecondsSinceEpoch + 60000,
     );
+
+    test('connectWallet_sessionRestore_rpcError_keepsSession', () async {
+      final storage = OZInMemoryStorageAdapter();
+      final session = storedSession();
+      await storage.saveSession(session);
+      final server = SorobanServer(
+        'https://rpc.test',
+        httpClient: dio.Dio()
+          ..httpClientAdapter = MockDioAdapter.json(
+            '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Invalid contract lookup unavailable"}}',
+          ),
+      );
+      final kit = FakePipelineKit(storage: storage, sorobanServer: server);
+      await expectLater(
+        OZWalletOperations(kit).connectWallet(),
+        throwsA(
+          isA<Exception>().having(
+            (e) => e.toString(),
+            'message',
+            'Exception: getContractData failed for $_contractA: '
+                'RPC error -32603: Invalid contract lookup unavailable',
+          ),
+        ),
+      );
+      expect(await storage.getSession(), same(session));
+    });
 
     dio.DioException connectionError() => dio.DioException(
       requestOptions: dio.RequestOptions(path: 'getLedgerEntries'),
@@ -1202,14 +1276,15 @@ void main() {
       },
     );
 
-    test(
-      'connectWallet_sessionRestore_failedCredentialTransportError_keepsSession',
-      () async {
+    for (final (name, error) in [
+      ('connectionError', connectionError()),
+      ('invalidContractReadError', Exception('Invalid contract read failed')),
+    ]) {
+      test('connectWallet_sessionRestore_${name}_keepsSession', () async {
         final credentials = failedCredentials();
         final storage = OZInMemoryStorageAdapter();
         final session = storedSession();
         await storage.saveSession(session);
-        final error = connectionError();
         final soroban = MockSorobanServer()
           ..getContractDataResponses.add(error);
         final kit = FakePipelineKit(
@@ -1224,8 +1299,8 @@ void main() {
         );
         expectFailedCredentialUnchanged(kit, credentials);
         expect(await storage.getSession(), same(session));
-      },
-    );
+      });
+    }
 
     for (final contractId in [_contractA, _contractB]) {
       test(
@@ -1437,14 +1512,23 @@ void main() {
       expect(result, isA<OZConnectWalletConnected>());
     });
 
-    test('connectWallet_indexerMuxedCandidate_propagatesFormatException', () async {
+    test('connectWallet_indexerMuxedCandidate_throwsNotFound', () async {
       // The derivation lookup finds no entry; the candidate is rejected
-      // before its lookup with the FormatException of a malformed id.
+      // before its lookup because it is not a contract address.
+      var rpcCalls = 0;
       final soroban = SorobanServer(
         'https://rpc.test',
         httpClient: dio.Dio()
           ..httpClientAdapter = MockDioAdapter.json(
             '{"jsonrpc":"2.0","id":1,"result":{"entries":[],"latestLedger":1}}',
+          )
+          ..interceptors.add(
+            dio.InterceptorsWrapper(
+              onRequest: (options, handler) {
+                rpcCalls++;
+                handler.next(options);
+              },
+            ),
           ),
       );
       final indexer = buildIndexerHarness(
@@ -1481,7 +1565,55 @@ void main() {
         ops.connectWallet(
           options: const OZConnectWalletOptions(credentialId: _credentialIdB64),
         ),
-        throwsA(isA<FormatException>()),
+        throwsA(
+          isA<SmartAccountWalletNotFound>().having(
+            (e) => e.message,
+            'message',
+            'Wallet not found: Invalid contract address: The contract data owner '
+                'must be a contract (C...) address, got a muxed contract (W...) '
+                'address: $sep23MuxedContract; use its base contract (C...) address',
+          ),
+        ),
+      );
+      expect(rpcCalls, 1);
+    });
+
+    test('connectWallet_indexerMuxedAndLive_connectsLiveCandidate', () async {
+      final entry = walletInstanceLedgerEntries(_contractA).entries!.single;
+      final soroban = MockSorobanServer()
+        ..getContractDataResponses.addAll([null, entry, entry]);
+      final indexer = buildIndexerHarness(
+        responseBody: jsonEncode({
+          'credentialId': _credentialIdB64,
+          'contracts': [
+            for (final id in [sep23MuxedContract, _contractA])
+              {
+                'contract_id': id,
+                'context_rule_count': 1,
+                'external_signer_count': 1,
+                'delegated_signer_count': 0,
+                'native_signer_count': 0,
+                'first_seen_ledger': 1,
+                'last_seen_ledger': 100,
+              },
+          ],
+          'count': 2,
+        }),
+      );
+      final kit = FakePipelineKit(
+        sorobanServer: soroban,
+        indexerClient: indexer.client,
+      );
+      final result = await OZWalletOperations(kit).connectWallet(
+        options: const OZConnectWalletOptions(credentialId: _credentialIdB64),
+      );
+      expect(result, isA<OZConnectWalletConnected>());
+      expect((result! as OZConnectWalletConnected).contractId, _contractA);
+      expect(kit.contractId, _contractA);
+      expect(soroban.getContractDataCalls, hasLength(3));
+      expect(
+        soroban.getContractDataCalls.skip(1).map((call) => call.contractId),
+        [_contractA, _contractA],
       );
     });
 

@@ -298,6 +298,38 @@ void main() {
       );
     });
 
+    test('jsonRpcError_surfacesAsTimeoutCause', () async {
+      final server = SorobanServer(
+        'https://rpc.test',
+        httpClient: dio.Dio()
+          ..httpClientAdapter = MockDioAdapter.json(
+            '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"lookup unavailable"}}',
+          ),
+      );
+      await expectLater(
+        OZWalletOperations(
+          FakePipelineKit(sorobanServer: server),
+        ).waitForContractVisibleToRpc(
+          _contractA,
+          null,
+          pollInterval: fastInterval,
+          timeout: const Duration(milliseconds: 40),
+        ),
+        throwsA(
+          isA<SmartAccountTransactionTimeout>().having(
+            (e) => e.cause,
+            'cause',
+            isA<Exception>().having(
+              (e) => e.toString(),
+              'message',
+              'Exception: getContractData failed for $_contractA: '
+                  'RPC error -32603: lookup unavailable',
+            ),
+          ),
+        ),
+      );
+    });
+
     test('muxedContractId_retriesUntilTimeout_withoutRequest', () async {
       final adapter = MockDioAdapter.json('{}');
       final server = SorobanServer(

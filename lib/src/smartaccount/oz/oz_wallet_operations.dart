@@ -1520,37 +1520,22 @@ class OZWalletOperations {
   ///
   /// Returns the instance entry, live or archived: the RPC's
   /// `getLedgerEntries` surfaces archived entries as real entries.
-  /// Throws [SmartAccountWalletNotFound] when the contract address is malformed or
-  /// when no entry exists. Other exceptions propagate so the caller can
-  /// distinguish "not on-chain" from "inconclusive lookup".
+  /// Throws [SmartAccountWalletNotFound] only for an invalid contract address
+  /// or an empty lookup. Every exception from the lookup propagates unchanged
+  /// so the caller can distinguish "not on-chain" from "inconclusive lookup".
   Future<LedgerEntry> _verifyContractExists(String contractId) async {
-    final LedgerEntry? instanceEntry;
     try {
-      checkContractDataOwnerAsFormat(contractId);
-      instanceEntry = await _kit.sorobanServer.getContractData(
-        contractId,
-        XdrSCVal.forLedgerKeyContractInstance(),
-        XdrContractDataDurability.PERSISTENT,
-      );
+      checkContractAddress(contractId, 'The contract data owner');
     } on ArgumentError catch (e) {
-      // Malformed C-address — by definition cannot have a contract.
       throw SmartAccountWalletException.notFound(
-        'Invalid contract address: $contractId (${e.message})',
+        'Invalid contract address: ${e.message}',
       );
-    } catch (e) {
-      // Non-ArgumentError exceptions from the contract-data lookup may be
-      // caused by malformed addresses raised as plain exceptions; classify
-      // by inspecting the message for the well-known "Invalid contract"
-      // pattern, otherwise rethrow as-is.
-      final msg = e.toString();
-      if (msg.contains('Invalid contract') ||
-          msg.contains('Could not convert contract id')) {
-        throw SmartAccountWalletException.notFound(
-          'Invalid contract address: $contractId ($msg)',
-        );
-      }
-      rethrow;
     }
+    final instanceEntry = await _kit.sorobanServer.getContractData(
+      contractId,
+      XdrSCVal.forLedgerKeyContractInstance(),
+      XdrContractDataDurability.PERSISTENT,
+    );
     if (instanceEntry == null) {
       throw SmartAccountWalletException.notFound(
         'Contract not found at address: $contractId',
@@ -2149,13 +2134,9 @@ class OZWalletOperations {
   /// [OZConstants.rpcVisibilityTimeoutSeconds] budgets and are overridable so
   /// the behaviour can be exercised in tests.
   ///
-  /// A thrown RPC error (transport failure, 5xx), except cancellation, is
-  /// treated as transient and retried until the deadline; the most recent is
-  /// attached to the timeout error as its cause. An in-band JSON-RPC error
-  /// envelope (HTTP 200 with an `error` member) is instead returned by
-  /// [SorobanServer.getContractData] as a `null` result, indistinguishable
-  /// from a not-yet-visible instance, so it is retried the same way and the
-  /// timeout error then carries no cause.
+  /// RPC exceptions, including JSON-RPC error answers, are treated as
+  /// transient and retried until the deadline, except for cancellation.
+  /// The most recent exception is attached to the timeout error as its cause.
   ///
   /// [cancelToken] is observed before each poll, during each inter-poll sleep,
   /// on a read exception, and before the timeout. A cancelled token or a Dio

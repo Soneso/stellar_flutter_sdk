@@ -479,18 +479,17 @@ void main() {
     );
 
     test(
-      'sync emits OZSmartAccountEventCredentialSyncFailed when getContractData throws Exception',
+      'sync emits OZSmartAccountEventCredentialSyncFailed for a JSON-RPC error',
       () async {
-        // The narrowed catch in `sync` keeps the stable boolean return
-        // contract for transient RPC failures while surfacing the swallowed
-        // exception through the kit's event emitter so consumers can
-        // observe it (logging, metrics, retry).
-        final mock = MockSorobanServer();
-        mock.getContractDataResponses.add(
-          Exception('connection reset by peer'),
+        final server = SorobanServer(
+          'https://rpc.test',
+          httpClient: dio.Dio()
+            ..httpClientAdapter = MockDioAdapter.json(
+              '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"lookup unavailable"}}',
+            ),
         );
 
-        final ctx = _newKitWithManager(sorobanServer: mock);
+        final ctx = _newKitWithManager(sorobanServer: server);
 
         await ctx.manager.createPendingCredential(
           credentialId: 'sync-cred',
@@ -511,7 +510,8 @@ void main() {
         expect(received.single.error, isA<Exception>());
         expect(
           received.single.error.toString(),
-          contains('connection reset by peer'),
+          'Exception: getContractData failed for $_contractA: '
+          'RPC error -32603: lookup unavailable',
         );
       },
     );
