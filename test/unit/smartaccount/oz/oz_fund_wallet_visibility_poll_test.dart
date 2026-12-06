@@ -100,31 +100,30 @@ void main() {
     });
 
     test('accountNeverVisible_throwsClearTimeoutError', () async {
+      final input = KeyPair.random().secretSeed;
+
       final probe = _ProbeSorobanServer()..getAccountFallback = null;
       final kit = FakePipelineKit(sorobanServer: probe);
       final ops = OZTransactionOperations(kit);
 
-      await expectLater(
-        () => ops.waitForAccountVisibleToRpc(
-          _accountA,
+      Object? failure;
+      try {
+        await ops.waitForAccountVisibleToRpc(
+          input,
           null,
           pollInterval: fastInterval,
           timeout: const Duration(milliseconds: 40),
-        ),
-        throwsA(
-          isA<SmartAccountTransactionTimeout>()
-              .having(
-                (e) => e.message,
-                'message',
-                contains('not visible to the Soroban RPC'),
-              )
-              .having((e) => e.message, 'message', contains('Retry shortly'))
-              // A pure timeout (no transient errors observed) carries no
-              // spurious "last error" cause.
-              .having((e) => e.cause, 'cause', isNull),
-        ),
-      );
-
+        );
+      } catch (e) {
+        failure = e;
+      }
+      expect(failure.runtimeType == SmartAccountTransactionTimeout, isTrue);
+      final error = failure as SmartAccountTransactionTimeout;
+      expect(error.message.contains(input), isFalse);
+      expect(error.message.contains('a secret seed (S...)'), isTrue);
+      expect(error.message.contains('not visible to the Soroban RPC'), isTrue);
+      expect(error.message.contains('Retry shortly'), isTrue);
+      expect(error.cause, isNull);
       // It actually polled (more than once) before giving up.
       expect(probe.getAccountCalls.length, greaterThan(1));
     });

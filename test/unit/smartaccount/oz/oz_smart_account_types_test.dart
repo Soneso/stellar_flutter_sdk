@@ -47,12 +47,45 @@ void main() {
     });
 
     test(
-      'test_delegated_signer_rejects_invalid_address_throws_invalid_address',
-      () {
+      'signer constructors reject invalid addresses and omit secret seeds',
+      () async {
         expect(
           () => OZDelegatedSigner('not-an-address'),
           throwsA(isA<SmartAccountInvalidAddress>()),
         );
+
+        for (final (name, type, invoke) in [
+          (
+            'delegated signer',
+            SmartAccountInvalidAddress,
+            (String input) async {
+              OZDelegatedSigner(input);
+            },
+          ),
+          (
+            'external signer',
+            SmartAccountInvalidAddress,
+            (String input) async {
+              OZExternalSigner(input, Uint8List(32));
+            },
+          ),
+        ]) {
+          final input = KeyPair.random().secretSeed;
+          Object? failure;
+          try {
+            await invoke(input);
+          } catch (e) {
+            failure = e;
+          }
+          expect(failure.runtimeType == type, isTrue, reason: name);
+          final error = failure as SmartAccountException;
+          expect(error.message.contains(input), isFalse, reason: name);
+          expect(
+            error.message.contains('a secret seed (S...)'),
+            isTrue,
+            reason: name,
+          );
+        }
       },
     );
 

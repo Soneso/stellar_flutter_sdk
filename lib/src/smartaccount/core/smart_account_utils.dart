@@ -8,6 +8,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:meta/meta.dart';
 
+import '../../soroban/contract_address_guard.dart';
 import '../../key_pair.dart';
 import '../../xdr/xdr.dart';
 import 'smart_account_constants.dart';
@@ -492,7 +493,7 @@ abstract class SmartAccountUtils {
       deployerAddress = XdrSCAddress.forAccountId(deployerPublicKey);
     } catch (e) {
       throw SmartAccountValidationException.invalidAddress(
-        deployerPublicKey,
+        keyForMessage(deployerPublicKey),
         cause: e,
       );
     }

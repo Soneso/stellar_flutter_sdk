@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart' as dio;
 import 'package:meta/meta.dart';
 
+import '../../soroban/contract_address_guard.dart';
 import '../../account.dart';
 import '../../invoke_host_function_operation.dart';
 import '../../key_pair.dart';
@@ -1758,7 +1759,7 @@ class OZTransactionOperations {
         : '${timeout.inMilliseconds}ms';
     throw SmartAccountTransactionException.timeout(
       details:
-          'Funding account $accountId not visible to the Soroban RPC '
+          'Funding account ${keyForMessage(accountId)} not visible to the Soroban RPC '
           'within $timeoutLabel after Friendbot funding; testnet propagation '
           'may be delayed. Retry shortly.',
       cause: lastError,

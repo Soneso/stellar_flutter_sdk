@@ -53,12 +53,51 @@ void main() {
       );
     });
 
-    test('testCreateCallContractContext_invalidAddress_throws', () {
-      expect(
-        () => OZBuilders.createCallContractContextType('GABC...'),
-        throwsA(isA<SmartAccountValidationException>()),
-      );
-    });
+    test(
+      'context serialization rejects invalid addresses and omits secret seeds',
+      () async {
+        expect(
+          () => OZBuilders.createCallContractContextType('GABC...'),
+          throwsA(isA<SmartAccountValidationException>()),
+        );
+
+        for (final (name, type, invoke) in [
+          (
+            'call contract context',
+            SmartAccountInvalidAddress,
+            (String input) async {
+              OZContextRuleTypeCallContract(input).toScVal();
+            },
+          ),
+          (
+            'external ref context',
+            SmartAccountInvalidAddress,
+            (String input) async {
+              OZContextRuleTypeCreateContractExternalRef(
+                input,
+                'tag',
+              ).toScVal();
+            },
+          ),
+        ]) {
+          final input = KeyPair.random().secretSeed;
+          Object? failure;
+          try {
+            await invoke(input);
+          } catch (e) {
+            failure = e;
+          }
+          expect(failure.runtimeType == type, isTrue, reason: name);
+          final error = failure as SmartAccountException;
+          expect(error.message.contains(input), isFalse, reason: name);
+          expect(
+            error.message.contains('a secret seed (S...)'),
+            isTrue,
+            reason: name,
+          );
+        }
+      },
+    );
 
     test('testCreateCallContractContext_emptyAddress_throws', () {
       expect(

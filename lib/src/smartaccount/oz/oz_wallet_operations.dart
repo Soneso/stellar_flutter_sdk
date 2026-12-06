@@ -1268,7 +1268,7 @@ class OZWalletOperations {
     // from another deployer names another contract.
     if (contractId != derivedContractId) {
       throw SmartAccountCredentialException.invalid(
-        "Stored credential '$credentialId' contractId ($contractId) "
+        "Stored credential '$credentialId' contractId (${keyForMessage(contractId)}) "
         'does not match deterministically derived contractId ($derivedContractId); '
         'refusing to deploy against a divergent address.',
       );
@@ -2254,7 +2254,7 @@ class OZWalletOperations {
         : '${timeout.inMilliseconds}ms';
     throw SmartAccountTransactionException.timeout(
       details:
-          'Smart-account contract $contractId not visible to the Soroban '
+          'Smart-account contract ${keyForMessage(contractId)} not visible to the Soroban '
           'RPC within $timeoutLabel after deployment; testnet propagation may '
           'be delayed. Retry shortly.',
       cause: lastError,

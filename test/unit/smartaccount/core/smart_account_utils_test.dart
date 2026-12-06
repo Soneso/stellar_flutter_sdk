@@ -1082,7 +1082,7 @@ void main() {
   group('deriveContractAddress', () {
     test('deriveContractAddress_returnsValidCAddress', () {
       final addr = SmartAccountUtils.deriveContractAddress(
-        credentialId: Uint8List.fromList([1, 2, 3]),
+        credentialId: Uint8List.fromList([1]),
         deployerPublicKey:
             'GDUKMGUGDZQK6YHYA5Z6AY2G4XDSZPSZ3SW5UN3ARVMO6QSRDWP5YLEX',
         networkPassphrase: 'Test SDF Network ; September 2015',
@@ -1094,12 +1094,12 @@ void main() {
       const deployer =
           'GDUKMGUGDZQK6YHYA5Z6AY2G4XDSZPSZ3SW5UN3ARVMO6QSRDWP5YLEX';
       final a1 = SmartAccountUtils.deriveContractAddress(
-        credentialId: Uint8List.fromList([1, 2, 3]),
+        credentialId: Uint8List.fromList([1]),
         deployerPublicKey: deployer,
         networkPassphrase: 'Test SDF Network ; September 2015',
       );
       final a2 = SmartAccountUtils.deriveContractAddress(
-        credentialId: Uint8List.fromList([1, 2, 3]),
+        credentialId: Uint8List.fromList([1]),
         deployerPublicKey: deployer,
         networkPassphrase: 'Test SDF Network ; September 2015',
       );
@@ -1139,14 +1139,22 @@ void main() {
     });
 
     test('deriveContractAddress_invalidDeployerKeyThrows', () {
-      expect(
-        () => SmartAccountUtils.deriveContractAddress(
+      final input = KeyPair.random().secretSeed;
+
+      Object? failure;
+      try {
+        SmartAccountUtils.deriveContractAddress(
           credentialId: Uint8List.fromList([1]),
-          deployerPublicKey: 'NOT_A_VALID_KEY',
-          networkPassphrase: 'Test SDF Network ; September 2015',
-        ),
-        throwsA(isA<SmartAccountInvalidAddress>()),
-      );
+          deployerPublicKey: input,
+          networkPassphrase: Network.TESTNET.networkPassphrase,
+        );
+      } catch (e) {
+        failure = e;
+      }
+      expect(failure.runtimeType == SmartAccountInvalidAddress, isTrue);
+      final error = failure as SmartAccountInvalidAddress;
+      expect(error.message.contains(input), isFalse);
+      expect(error.message.contains('a secret seed (S...)'), isTrue);
     });
   });
 

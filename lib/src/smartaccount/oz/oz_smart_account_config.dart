@@ -8,6 +8,7 @@ import 'dart:typed_data';
 import 'package:collection/collection.dart';
 import 'package:meta/meta.dart';
 
+import '../../soroban/contract_address_guard.dart';
 import '../../key_pair.dart';
 import '../../util.dart';
 import '../core/smart_account_errors.dart';
@@ -136,7 +137,7 @@ class OZSmartAccountConfig {
     if (!StrKey.isValidContractId(webauthnVerifierAddress)) {
       throw SmartAccountConfigurationException.invalidConfig(
         'webauthnVerifierAddress must be a valid contract address '
-        '(C...), got: $webauthnVerifierAddress',
+        '(C...), got: ${keyForMessage(webauthnVerifierAddress)}',
       );
     }
     if (maxContextRuleScanId < 0) {

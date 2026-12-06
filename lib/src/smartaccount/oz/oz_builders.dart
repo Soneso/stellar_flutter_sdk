@@ -4,6 +4,7 @@
 
 import 'dart:typed_data';
 
+import '../../soroban/contract_address_guard.dart';
 import '../../soroban/soroban_auth.dart';
 import '../../util.dart';
 import '../../xdr/xdr_sc_val.dart';
@@ -65,7 +66,7 @@ sealed class OZContextRuleType {
         ]);
       } catch (e) {
         throw SmartAccountValidationException.invalidAddress(
-          self.contractAddress,
+          keyForMessage(self.contractAddress),
           cause: e,
         );
       }
@@ -82,7 +83,7 @@ sealed class OZContextRuleType {
         owner = XdrSCVal.forAddressStrKey(self.owner);
       } catch (e) {
         throw SmartAccountValidationException.invalidAddress(
-          self.owner,
+          keyForMessage(self.owner),
           cause: e,
         );
       }

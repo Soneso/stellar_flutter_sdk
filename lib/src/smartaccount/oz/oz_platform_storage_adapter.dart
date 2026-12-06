@@ -4,6 +4,7 @@
 
 import 'package:flutter/services.dart';
 
+import '../../soroban/contract_address_guard.dart';
 import '../core/smart_account_errors.dart';
 import 'oz_storage_adapter.dart';
 import 'oz_storage_serialization.dart';
@@ -101,7 +102,10 @@ class OZPlatformStorageAdapter implements OZStorageAdapter {
           .map(_decodeCredential)
           .toList(growable: false);
     } on PlatformException catch (e) {
-      throw _mapStorageException(e, 'credentials:contract:$contractId');
+      throw _mapStorageException(
+        e,
+        'credentials:contract:${keyForMessage(contractId)}',
+      );
     }
   }
 

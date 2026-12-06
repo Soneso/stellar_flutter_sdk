@@ -10,6 +10,7 @@ import 'dart:typed_data';
 import 'package:meta/meta.dart';
 import 'package:web/web.dart' as web;
 
+import '../../../soroban/contract_address_guard.dart';
 import '../../core/smart_account_errors.dart';
 import '../oz_storage_adapter.dart';
 
@@ -304,7 +305,7 @@ class OZIndexedDBStorageAdapter implements OZStorageAdapter {
         );
       } on Object catch (e) {
         throw SmartAccountStorageException.readFailed(
-          'credentials:contractId=$contractId',
+          'credentials:contractId=${keyForMessage(contractId)}',
           cause: e is Exception ? e : Exception(e.toString()),
         );
       }

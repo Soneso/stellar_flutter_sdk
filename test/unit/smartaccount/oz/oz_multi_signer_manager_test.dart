@@ -1240,7 +1240,7 @@ void main() {
       );
     });
 
-    test('walletSigner_noKeypairOrAdapter_throwsValidation', () async {
+    test('selected signer validation omits secret seeds', () async {
       // No adapter and no in-memory keypair — per-address check fails.
       final kit = _buildConnectedKit();
       final manager = OZMultiSignerManager(kit);
@@ -1254,6 +1254,50 @@ void main() {
         ),
         throwsA(isA<SmartAccountInvalidInput>()),
       );
+
+      for (final (name, type, invoke) in [
+        (
+          'missing selected wallet signer',
+          SmartAccountInvalidInput,
+          (String input) async {
+            await _manager(_buildConnectedKit()).submitWithMultipleSigners(
+              hostFunction: _stubHostFunction(),
+              selectedSigners: [OZSelectedSignerWallet(input)],
+            );
+          },
+        ),
+        (
+          'invalid selected verifier',
+          SmartAccountInvalidInput,
+          (String input) async {
+            await _manager(_buildConnectedKit()).submitWithMultipleSigners(
+              hostFunction: _stubHostFunction(),
+              selectedSigners: [
+                OZSelectedSignerEd25519(
+                  verifierAddress: input,
+                  publicKey: Uint8List(32),
+                ),
+              ],
+            );
+          },
+        ),
+      ]) {
+        final input = KeyPair.random().secretSeed;
+        Object? failure;
+        try {
+          await invoke(input);
+        } catch (e) {
+          failure = e;
+        }
+        expect(failure.runtimeType == type, isTrue, reason: name);
+        final error = failure as SmartAccountException;
+        expect(error.message.contains(input), isFalse, reason: name);
+        expect(
+          error.message.contains('a secret seed (S...)'),
+          isTrue,
+          reason: name,
+        );
+      }
     });
 
     test(

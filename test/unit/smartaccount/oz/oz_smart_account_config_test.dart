@@ -61,7 +61,7 @@ void main() {
       );
     });
 
-    test('testWebauthnVerifierAddress_startsWithGThrows', () {
+    test('testWebauthnVerifierAddress_rejectsNonContractKeys', () {
       expect(
         () => OZSmartAccountConfig(
           rpcUrl: _validRpcUrl,
@@ -71,6 +71,19 @@ void main() {
         ),
         throwsA(isA<SmartAccountInvalidConfig>()),
       );
+
+      final input = KeyPair.random().secretSeed;
+
+      Object? failure;
+      try {
+        _validConfig(webauthnVerifierAddress: input);
+      } catch (e) {
+        failure = e;
+      }
+      expect(failure.runtimeType == SmartAccountInvalidConfig, isTrue);
+      final error = failure as SmartAccountInvalidConfig;
+      expect(error.message.contains(input), isFalse);
+      expect(error.message.contains('a secret seed (S...)'), isTrue);
     });
 
     test('testWebauthnVerifierAddress_tooShortThrows', () {

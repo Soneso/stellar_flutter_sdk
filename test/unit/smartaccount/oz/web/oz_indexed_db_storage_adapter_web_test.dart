@@ -14,6 +14,7 @@ import 'dart:js_interop_unsafe';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:stellar_flutter_sdk/src/key_pair.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/core/smart_account_errors.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_storage_adapter.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/web/oz_indexed_db_storage_adapter_web.dart';
@@ -404,6 +405,23 @@ void main() {
         dbName: dbName,
       );
     }
+
+    test('indexed db contract lookup omits a secret seed', () async {
+      final input = KeyPair.random().secretSeed;
+      final adapter = newAdapter();
+      await adapter.getAll();
+      fakeFactory.databases['unit_test_db']!.throwOnTransaction = true;
+      Object? failure;
+      try {
+        await adapter.getByContract(input);
+      } catch (e) {
+        failure = e;
+      }
+      expect(failure.runtimeType == SmartAccountStorageReadFailed, isTrue);
+      final error = failure as SmartAccountStorageReadFailed;
+      expect(error.message.contains(input), isFalse);
+      expect(error.message.contains('a secret seed (S...)'), isTrue);
+    });
 
     test('test_save_and_get_credential_round_trip', () async {
       final adapter = newAdapter();

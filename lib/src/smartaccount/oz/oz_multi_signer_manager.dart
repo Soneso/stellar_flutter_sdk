@@ -7,6 +7,7 @@ import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
 
+import '../../soroban/contract_address_guard.dart';
 import '../../account.dart';
 import '../../invoke_host_function_operation.dart';
 import '../../key_pair.dart';
@@ -417,7 +418,7 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
       if (!canSign) {
         throw SmartAccountValidationException.invalidInput(
           'selectedSigners',
-          'No signing source available for address: ${walletSigner.address}. '
+          'No signing source available for address: ${keyForMessage(walletSigner.address)}. '
               'Register an in-memory keypair via '
               'kit.externalSigners.addFromSecret(secretKey), '
               'or supply config.externalWallet at kit construction.',
@@ -848,7 +849,7 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
         throw SmartAccountValidationException.invalidInput(
           'selectedSigners',
           'Ed25519 signer has an invalid verifier address (must be a C... '
-              'contract strkey): ${ed25519Signer.verifierAddress}',
+              'contract strkey): ${keyForMessage(ed25519Signer.verifierAddress)}',
         );
       }
 

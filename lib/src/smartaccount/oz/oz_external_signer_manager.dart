@@ -9,6 +9,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:meta/meta.dart';
 
+import '../../soroban/contract_address_guard.dart';
 import '../../key_pair.dart';
 import '../../util.dart';
 import '../core/smart_account_constants.dart';
@@ -434,13 +435,13 @@ class OZExternalSignerManager {
         );
       } catch (e) {
         throw SmartAccountTransactionException.signingFailed(
-          'External wallet signing failed for $address: $e',
+          'External wallet signing failed for ${keyForMessage(address)}: $e',
           cause: e,
         );
       }
     }
 
-    throw SmartAccountSignerException.notFound(address);
+    throw SmartAccountSignerException.notFound(keyForMessage(address));
   }
 
   // Remove signers
@@ -594,7 +595,7 @@ class OZExternalSignerManager {
         rawSignature = await adapter.signAuthDigest(authDigest, publicKey);
       } catch (e) {
         throw SmartAccountTransactionException.signingFailed(
-          'Ed25519 adapter signing failed for verifier $verifierAddress: $e',
+          'Ed25519 adapter signing failed for verifier ${keyForMessage(verifierAddress)}: $e',
           cause: e,
         );
       }
@@ -607,10 +608,13 @@ class OZExternalSignerManager {
     );
     final keypair = _ed25519Signers[storeKey];
     if (keypair == null) {
-      final prefix = SmartAccountUtils.truncateForLog(verifierAddress);
+      final display = keyForMessage(verifierAddress);
+      final prefix = display == verifierAddress
+          ? '${SmartAccountUtils.truncateForLog(verifierAddress)}...'
+          : display;
       throw SmartAccountValidationException.invalidInput(
         'selectedSigners',
-        'Ed25519 signer (verifier=$prefix...) has no registered signing source. '
+        'Ed25519 signer (verifier=$prefix) has no registered signing source. '
             'Register an in-memory key via addEd25519FromRawKey(...), '
             'or supply an ed25519Adapter at construction.',
       );

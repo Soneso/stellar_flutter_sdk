@@ -1189,16 +1189,24 @@ void main() {
     test(
       'getCredentialsByContract_genericException_wrapsAsStorageReadFailed',
       () async {
-        final faulting = _FaultingStorageAdapter(
-          getByContractError: Exception('generic getByContract error'),
+        final input = KeyPair.random().secretSeed;
+        final manager = OZCredentialManager(
+          FakePipelineKit(
+            storage: _FaultingStorageAdapter(
+              getByContractError: Exception('storage failure'),
+            ),
+          ),
         );
-        final kit = FakePipelineKit(storage: faulting);
-        final manager = OZCredentialManager(kit);
-
-        await expectLater(
-          manager.getCredentialsByContract(_contractA),
-          throwsA(isA<SmartAccountStorageReadFailed>()),
-        );
+        Object? failure;
+        try {
+          await manager.getCredentialsByContract(input);
+        } catch (e) {
+          failure = e;
+        }
+        expect(failure.runtimeType == SmartAccountStorageReadFailed, isTrue);
+        final error = failure as SmartAccountStorageReadFailed;
+        expect(error.message.contains(input), isFalse);
+        expect(error.message.contains('a secret seed (S...)'), isTrue);
       },
     );
   });

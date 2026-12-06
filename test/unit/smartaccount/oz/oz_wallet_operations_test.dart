@@ -35,6 +35,28 @@ OZSmartAccountConfig _configWithoutProvider({String? indexerUrl}) {
 }
 
 void main() {
+  test('stored contract mismatch omits a secret seed', () async {
+    final input = KeyPair.random().secretSeed;
+    final kit = FakePipelineKit();
+    await kit.credentialManager.createPendingCredential(
+      credentialId: _credentialId,
+      publicKey: _bytes(65),
+      contractId: input,
+    );
+    Object? failure;
+    try {
+      await OZWalletOperations(
+        kit,
+      ).deployPendingCredential(credentialId: _credentialId);
+    } catch (e) {
+      failure = e;
+    }
+    expect(failure.runtimeType == SmartAccountCredentialInvalid, isTrue);
+    final error = failure as SmartAccountCredentialInvalid;
+    expect(error.message.contains(input), isFalse);
+    expect(error.message.contains('a secret seed (S...)'), isTrue);
+  });
+
   // -------------------------------------------------------------------------
   // OZCreateWalletResult value type
   // -------------------------------------------------------------------------

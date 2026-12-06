@@ -330,20 +330,22 @@ void main() {
     test(
       'getByContract PlatformException maps to SmartAccountStorageReadFailed',
       () async {
-        handler = (_) {
-          throw PlatformException(
-            code: 'STORAGE_READ_FAILED',
-            message: 'io error',
-          );
-        };
+        final input = KeyPair.random().secretSeed;
+        handler = (_) => throw PlatformException(
+          code: 'STORAGE_READ_FAILED',
+          message: 'io error',
+        );
+        Object? failure;
         try {
-          await newAdapter().getByContract(
-            'CBCD0000000000000000000000000000000000000000000000000000',
-          );
-          fail('expected SmartAccountStorageReadFailed');
-        } on SmartAccountStorageReadFailed catch (e) {
-          expect(e.cause, isA<PlatformException>());
+          await newAdapter().getByContract(input);
+        } catch (e) {
+          failure = e;
         }
+        expect(failure.runtimeType == SmartAccountStorageReadFailed, isTrue);
+        final error = failure as SmartAccountStorageReadFailed;
+        expect(error.message.contains(input), isFalse);
+        expect(error.message.contains('a secret seed (S...)'), isTrue);
+        expect(error.cause, isA<PlatformException>());
       },
     );
 

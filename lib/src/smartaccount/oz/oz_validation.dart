@@ -7,6 +7,7 @@ import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
 
+import '../../soroban/contract_address_guard.dart';
 import '../../key_pair.dart';
 import '../../util.dart';
 import '../../xdr/xdr.dart';
@@ -26,7 +27,7 @@ import 'oz_smart_account_types.dart';
 void requireContractAddress(String address, {required String fieldName}) {
   if (!StrKey.isValidContractId(address)) {
     throw SmartAccountInvalidAddress(
-      '$fieldName must be a valid contract address (C...), got: $address',
+      '$fieldName must be a valid contract address (C...), got: ${keyForMessage(address)}',
     );
   }
 }
@@ -83,7 +84,7 @@ void requireStellarAddress(String address, {required String fieldName}) {
       !StrKey.isValidContractId(address)) {
     throw SmartAccountInvalidAddress(
       '$fieldName must be a valid Stellar address (G... or C...), '
-      'got: $address',
+      'got: ${keyForMessage(address)}',
     );
   }
 }

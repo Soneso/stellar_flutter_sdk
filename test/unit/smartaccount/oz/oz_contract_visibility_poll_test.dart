@@ -354,6 +354,22 @@ void main() {
         ),
       );
       expect(adapter.capturedUrl, isNull);
+
+      final input = KeyPair.random().secretSeed;
+      Object? failure;
+      try {
+        await ops.waitForContractVisibleToRpc(
+          input,
+          null,
+          timeout: Duration.zero,
+        );
+      } catch (e) {
+        failure = e;
+      }
+      expect(failure.runtimeType == SmartAccountTransactionTimeout, isTrue);
+      final error = failure as SmartAccountTransactionTimeout;
+      expect(error.message.contains(input), isFalse);
+      expect(error.message.contains('a secret seed (S...)'), isTrue);
     });
 
     test('alreadyCancelledToken_throwsBeforeAnyPoll', () async {

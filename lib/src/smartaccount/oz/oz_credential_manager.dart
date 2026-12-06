@@ -393,7 +393,7 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
       rethrow;
     } catch (e) {
       throw SmartAccountStorageException.readFailed(
-        'contract:$contractId',
+        'contract:${keyForMessage(contractId)}',
         cause: e,
       );
     }
