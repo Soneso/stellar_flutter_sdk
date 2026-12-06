@@ -7,7 +7,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart' as dio;
-import 'package:flutter_test/flutter_test.dart' show Matcher, isA;
+import 'package:flutter_test/flutter_test.dart' show Matcher, isA, same;
 import 'package:stellar_flutter_sdk/src/account.dart';
 import 'package:stellar_flutter_sdk/src/key_pair.dart';
 import 'package:stellar_flutter_sdk/src/network.dart';
@@ -204,8 +204,11 @@ class FakePipelineKit implements OZSmartAccountWalletKitInterface {
   @override
   OZStorageAdapter getStorage() => _storage;
 
+  void Function()? onRequireConnected;
+
   @override
   Future<OZConnectedState> requireConnected() async {
+    onRequireConnected?.call();
     final cid = _connectedCredentialId;
     final ctr = _connectedContractId;
     if (ctr == null) {
@@ -301,6 +304,7 @@ class StubCredentialManager implements OZWalletCredentialManagerInterface {
   Object? getCredentialError;
   Object? markDeploymentFailedError;
   Object? deleteCredentialError;
+  void Function()? onDeleteCredential;
   Object? setPrimaryError;
 
   /// Records every `markDeploymentFailed` call so tests can assert on
@@ -379,6 +383,7 @@ class StubCredentialManager implements OZWalletCredentialManagerInterface {
   @override
   Future<void> deleteCredential({required String credentialId}) async {
     deletedCredentialIds.add(credentialId);
+    onDeleteCredential?.call();
     if (deleteCredentialError != null) throw deleteCredentialError!;
     _store.remove(credentialId);
   }
@@ -641,7 +646,7 @@ class MockSorobanServer extends SorobanServer {
   }
 
   T _materialise<T>(Object v, String methodName) {
-    if (v is Object Function()) {
+    if (v is Object? Function()) {
       return v() as T;
     }
     if (v is Exception || v is Error) {
@@ -904,6 +909,7 @@ class RecordingWebAuthnProvider implements WebAuthnProvider {
       );
     }
     final v = queue.removeAt(0);
+    if (v is Object Function()) return v() as T;
     if (v is Exception || v is Error) {
       throw v;
     }
@@ -1128,3 +1134,67 @@ FeeBumpTransaction wrapDeploymentFeeBump(Transaction submitted) =>
         .setBaseFee(submitted.fee + 100)
         .setFeeAccount(submitted.sourceAccount.accountId)
         .build();
+
+/// Matches the public cancellation failure and the original Dio cause.
+Matcher cancelledFailure(dio.DioException cause) =>
+    isA<SmartAccountTransactionSubmissionFailed>()
+        .having((e) => e.code.code, 'code', 5003)
+        .having(
+          (e) => e.message,
+          'message',
+          'Transaction submission failed: Operation cancelled',
+        )
+        .having((e) => e.cause, 'cause', same(cause));
+
+Future<Object?> captureError(Future<Object?> Function() call) async {
+  try {
+    await call();
+    return null;
+  } catch (e) {
+    return e;
+  }
+}
+
+Future<OZStoredSession> connectPrevious(
+  FakePipelineKit kit, {
+  required String contractId,
+}) async {
+  kit.setConnected(credentialId: 'previous', contractId: contractId);
+  final session = OZStoredSession(
+    credentialId: 'previous',
+    contractId: contractId,
+    connectedAt: 1,
+    expiresAt: 9999999999999,
+  );
+  await kit.getStorage().saveSession(session);
+  return session;
+}
+
+/// Keeps expired sessions visible so wallet expiration handling can be tested.
+class RecordingSessionStorage extends OZInMemoryStorageAdapter {
+  RecordingSessionStorage([this.onSave]);
+  final void Function()? onSave;
+  void Function()? onRead;
+  void Function()? onClear;
+  int clearAttempts = 0;
+  OZStoredSession? _recordedSession;
+
+  @override
+  Future<OZStoredSession?> getSession() async {
+    onRead?.call();
+    return _recordedSession;
+  }
+
+  @override
+  Future<void> clearSession() async {
+    clearAttempts++;
+    onClear?.call();
+    _recordedSession = null;
+  }
+
+  @override
+  Future<void> saveSession(OZStoredSession session) async {
+    onSave?.call();
+    _recordedSession = session;
+  }
+}

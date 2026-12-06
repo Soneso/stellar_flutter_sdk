@@ -11,6 +11,7 @@ import 'package:dio/dio.dart' as dio;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart' as http_testing;
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_validation.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 import '../../soroban/contract_address_guard_fixtures.dart';
@@ -2814,6 +2815,147 @@ void main() {
   // Cancellation tests (M-3)
   // -------------------------------------------------------------------------
   group('cancellation', () {
+    for (final stage in ['context rules', 'authentication']) {
+      test('submit_cancelled $stage stops prompt or lastUsed write', () async {
+        final h = await _harness();
+        final token = dio.CancelToken();
+        final credentials = h.kit.credentialManager as StubCredentialManager;
+        final before = credentials.peek(_credentialIdB64);
+        h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
+        h.soroban.simulateResponses.add(
+          _simResponseWithAuthEntry(
+            entry: _makeAddressCredsEntry(contractAddress: _contractA),
+          ),
+        );
+        h.soroban.ledgerEntriesDefault = walletInstanceLedgerEntries(
+          _contractA,
+        );
+        h.provider.authenticateResponses.add(() {
+          if (stage == 'authentication') token.cancel();
+          return _fakeAuthResult();
+        });
+        expect(
+          await captureError(
+            () => OZTransactionOperations(h.kit).submit(
+              hostFunction: XdrHostFunction.forInvokingContractWithArgs(
+                XdrInvokeContractArgs(
+                  Address.forContractId(_contractA).toXdr(),
+                  'noop',
+                  [],
+                ),
+              ),
+              auth: [],
+              cancelToken: token,
+              resolveContextRuleIds: (_, __) async {
+                if (stage == 'context rules') token.cancel();
+                return [0];
+              },
+            ),
+          ),
+          cancelledFailure(token.cancelError!),
+        );
+        expect(
+          h.provider.authenticateCalls,
+          hasLength(stage == 'context rules' ? 0 : 1),
+        );
+        expect(credentials.peek(_credentialIdB64), same(before));
+        expect(credentials.peek(_credentialIdB64)!.lastUsedAt, isNull);
+        expect(h.soroban.sendCalls, isEmpty);
+      });
+    }
+
+    test('authenticatePasskey_cancelledProvider_preservesTokenCause', () async {
+      final h = await _harness();
+      final token = dio.CancelToken();
+      h.provider.authenticateResponses.add(() {
+        token.cancel();
+        throw Exception('provider failed');
+      });
+      expect(
+        await captureError(
+          () =>
+              OZWalletOperations(h.kit).authenticatePasskey(cancelToken: token),
+        ),
+        cancelledFailure(token.cancelError!),
+      );
+    });
+
+    for (final method in [
+      'contractCall',
+      'adminContractCall',
+      'executeAndSubmit',
+      'submitWithIntent',
+      'fundWallet',
+    ]) {
+      test('${method}_cancelledConnectionRead_preservesTokenCause', () async {
+        final token = dio.CancelToken();
+        final kit = FakePipelineKit()
+          ..onRequireConnected = () {
+            token.cancel();
+          };
+        final ops = OZTransactionOperations(kit);
+        expect(
+          await captureError(
+            () => switch (method) {
+              'contractCall' => ops.contractCall(
+                target: _contractB,
+                targetFn: 'noop',
+                cancelToken: token,
+              ),
+              'adminContractCall' => ops.adminContractCall(
+                target: _contractB,
+                targetFn: 'noop',
+                cancelToken: token,
+              ),
+              'executeAndSubmit' => ops.executeAndSubmit(
+                target: _contractB,
+                targetFn: 'noop',
+                cancelToken: token,
+              ),
+              'submitWithIntent' => ops.submitWithIntent(
+                hostFunction: XdrHostFunction.forInvokingContractWithArgs(
+                  XdrInvokeContractArgs(
+                    Address.forContractId(_contractB).toXdr(),
+                    'noop',
+                    [],
+                  ),
+                ),
+                auth: [],
+                mutationIntent: OZMutationIntent.generic,
+                cancelToken: token,
+              ),
+              _ => ops.fundWallet(
+                nativeTokenContract: _contractB,
+                cancelToken: token,
+              ),
+            },
+          ),
+          cancelledFailure(token.cancelError!),
+        );
+      });
+    }
+
+    test('transfer_cancelledDecimals_preservesTokenCause', () async {
+      final h = await _harness();
+      final token = dio.CancelToken();
+      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
+      h.soroban.simulateResponses.add(() {
+        token.cancel();
+        throw Exception('decimals failed');
+      });
+      expect(
+        await captureError(
+          () => OZTransactionOperations(h.kit).transfer(
+            tokenContract: _contractB,
+            recipient: _contractB,
+            amount: '1',
+            cancelToken: token,
+          ),
+        ),
+        cancelledFailure(token.cancelError!),
+      );
+    });
+
     test('transfer_cancelledBeforeAwait_throwsSubmissionFailed', () async {
       final h = await _harness();
       h.soroban.getAccountResponses.add(

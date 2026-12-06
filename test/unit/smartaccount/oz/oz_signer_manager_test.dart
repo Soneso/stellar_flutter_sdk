@@ -629,37 +629,49 @@ void main() {
       },
     );
 
-    test(
-      'addNewPasskeySigner_registrationThrows_wrapsAsRegistrationFailed',
-      () async {
-        final webauthn = RecordingWebAuthnProvider();
-        webauthn.registerResponses.add(
-          WebAuthnException.registrationFailed('simulated failure'),
-        );
+    for (final error in [
+      WebAuthnException.registrationFailed('simulated failure'),
+      WebAuthnException.cancelled(),
+      Exception('provider failed'),
+    ]) {
+      test(
+        'addNewPasskeySigner_provider_${error.runtimeType}${error is WebAuthnException ? '' : '_guard'}',
+        () async {
+          final webauthn = RecordingWebAuthnProvider();
+          webauthn.registerResponses.add(error);
 
-        final kit = FakePipelineKit(
-          config: OZSmartAccountConfig(
-            rpcUrl: 'https://soroban-testnet.stellar.org',
-            networkPassphrase: Network.TESTNET.networkPassphrase,
-            accountWasmHash:
-                '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
-            webauthnVerifierAddress:
-                'CDCYWK73YTYFJZZSJ5V7EDFNHYBG4QN3VUNG2IGD27KJDDPNCZKBCBXK',
-            webauthnProvider: webauthn,
-          ),
-        );
-        kit.setConnected(
-          credentialId: _credentialIdB64,
-          contractId: _validContractId,
-        );
-        final mgr = OZSignerManager(kit);
+          final kit = FakePipelineKit(
+            config: OZSmartAccountConfig(
+              rpcUrl: 'https://soroban-testnet.stellar.org',
+              networkPassphrase: Network.TESTNET.networkPassphrase,
+              accountWasmHash:
+                  '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
+              webauthnVerifierAddress:
+                  'CDCYWK73YTYFJZZSJ5V7EDFNHYBG4QN3VUNG2IGD27KJDDPNCZKBCBXK',
+              webauthnProvider: webauthn,
+            ),
+          );
+          kit.setConnected(
+            credentialId: _credentialIdB64,
+            contractId: _validContractId,
+          );
+          final mgr = OZSignerManager(kit);
 
-        await expectLater(
-          () => mgr.addNewPasskeySigner(contextRuleId: 0, userName: 'user'),
-          throwsA(isA<WebAuthnRegistrationFailed>()),
-        );
-      },
-    );
+          await expectLater(
+            () => mgr.addNewPasskeySigner(contextRuleId: 0, userName: 'user'),
+            throwsA(
+              error is WebAuthnException
+                  ? same(error)
+                  : isA<WebAuthnRegistrationFailed>().having(
+                      (e) => e.cause,
+                      'cause',
+                      same(error),
+                    ),
+            ),
+          );
+        },
+      );
+    }
   });
 
   group('OZAddPasskeySignerResult equality and hashCode', () {

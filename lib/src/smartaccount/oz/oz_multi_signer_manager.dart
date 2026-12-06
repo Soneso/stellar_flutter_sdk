@@ -659,6 +659,7 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
             allowCredentials: allowCredentials,
           );
         } catch (e) {
+          if (e is WebAuthnException) rethrow;
           throw WebAuthnException.authenticationFailed(
             'WebAuthn authentication failed for passkey signer '
             '${signerIndex + 1}/${selectedSigners.length}: $e',

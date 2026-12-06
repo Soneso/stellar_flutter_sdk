@@ -123,9 +123,10 @@ class OZSignerManager {
   ///
   /// Throws [WebAuthnNotSupported] when no WebAuthn provider is configured,
   /// [SmartAccountWalletNotConnected] when no wallet is connected,
-  /// [WebAuthnRegistrationFailed] when the registration ceremony fails or
-  /// is cancelled, and [SmartAccountException] for downstream storage or
-  /// on-chain failures.
+  /// [WebAuthnCancelled] when the registration prompt is dismissed, and
+  /// [SmartAccountException] for downstream storage or on-chain failures.
+  /// Provider [WebAuthnException]s pass through unchanged; other registration
+  /// failures throw [WebAuthnRegistrationFailed].
   Future<OZAddPasskeySignerResult> addNewPasskeySigner({
     required int contextRuleId,
     required String userName,
@@ -155,6 +156,7 @@ class OZSignerManager {
         userName: userName,
       );
     } catch (e) {
+      if (e is WebAuthnException) rethrow;
       throw WebAuthnException.registrationFailed(e.toString(), cause: e);
     }
 

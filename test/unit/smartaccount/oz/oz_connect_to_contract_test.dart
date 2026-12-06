@@ -761,6 +761,65 @@ void main() {
   // connectToContract: cancellation
   // -------------------------------------------------------------------------
   group('connectToContract cancellation', () {
+    for (final stage in ['verify', 'clear']) {
+      test(
+        'cancelled $stage preserves remaining headless side effects',
+        () async {
+          final token = dio.CancelToken();
+          final storage = RecordingSessionStorage();
+          final mock = MockSorobanServer();
+          final kit = FakePipelineKit(sorobanServer: mock, storage: storage);
+          final session = OZStoredSession(
+            credentialId: 'previous',
+            contractId: _contractA,
+            connectedAt: 1,
+            expiresAt: 9999999999999,
+          );
+          await storage.saveSession(session);
+          mock.getContractDataResponses.add(() {
+            if (stage == 'verify') token.cancel();
+            return _existingInstanceEntry();
+          });
+          if (stage == 'clear') storage.onClear = token.cancel;
+          expect(
+            await captureError(
+              () => OZWalletOperations(
+                kit,
+              ).connectToContract(_contractA, cancelToken: token),
+            ),
+            cancelledFailure(token.cancelError!),
+          );
+          expect(
+            await storage.getSession(),
+            stage == 'verify' ? same(session) : isNull,
+          );
+          expect(storage.clearAttempts, stage == 'verify' ? 0 : 1);
+          await expectLater(
+            kit.requireConnected(),
+            throwsA(isA<SmartAccountWalletNotConnected>()),
+          );
+        },
+      );
+    }
+
+    test('connectToContract_cancelledLookup_preservesTokenCause', () async {
+      final token = dio.CancelToken();
+      final mock = MockSorobanServer();
+      mock.getContractDataResponses.add(() {
+        token.cancel();
+        throw Exception('lookup failed');
+      });
+      final kit = FakePipelineKit(sorobanServer: mock);
+      expect(
+        await captureError(
+          () => OZWalletOperations(
+            kit,
+          ).connectToContract(_contractA, cancelToken: token),
+        ),
+        cancelledFailure(token.cancelError!),
+      );
+    });
+
     test(
       'testConnectToContract_cancelledBeforeAwait_throwsSubmissionFailed',
       () async {

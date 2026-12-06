@@ -8,6 +8,7 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart' as dio;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_cancellation.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 import '../../soroban/simulation_contract_error_fixtures.dart';
@@ -264,19 +265,6 @@ TypeMatcher<SmartAccountTransactionSubmissionFailed> _submissionFailure(
       'Transaction submission failed: $reason',
     );
 
-Matcher _cancelled(dio.DioException cause) => _submissionFailure(
-  'Operation cancelled',
-).having((e) => e.cause, 'cause', same(cause));
-
-Future<Object?> _captureError(Future<Object?> Function() call) async {
-  try {
-    await call();
-    return null;
-  } catch (e) {
-    return e;
-  }
-}
-
 Future<void> _expectNoConnection(
   FakePipelineKit kit,
   List<OZSmartAccountEvent> events,
@@ -298,34 +286,11 @@ void _expectDeploymentFailure(
   expect(credential.deploymentError, reason);
 }
 
-Future<OZStoredSession> _connectPrevious(FakePipelineKit kit) async {
-  kit.setConnected(credentialId: 'previous', contractId: _contractA);
-  final session = OZStoredSession(
-    credentialId: 'previous',
-    contractId: _contractA,
-    connectedAt: 1,
-    expiresAt: 9999999999999,
-  );
-  await kit.getStorage().saveSession(session);
-  return session;
-}
-
 class _FailingSessionStorage extends OZInMemoryStorageAdapter {
   final error = StateError('session write failed');
 
   @override
   Future<void> saveSession(OZStoredSession session) async => throw error;
-}
-
-class _RecordingSessionStorage extends OZInMemoryStorageAdapter {
-  _RecordingSessionStorage(this.onSave);
-  final void Function() onSave;
-
-  @override
-  Future<void> saveSession(OZStoredSession session) async {
-    onSave();
-    await super.saveSession(session);
-  }
 }
 
 Future<void> _expectConnectedSession(
@@ -342,6 +307,47 @@ Future<void> _expectConnectedSession(
 }
 
 void main() {
+  test('createWallet_cancelledRegistration_savesPendingNotPrimary', () async {
+    final h = _DeploymentHarness();
+    final provider = h.kit.config.webauthnProvider as RecordingWebAuthnProvider;
+    final registration = provider.registerResponses.single;
+    final token = dio.CancelToken();
+    provider.registerResponses[0] = () {
+      token.cancel();
+      return registration;
+    };
+    expect(
+      await captureError(
+        () => OZWalletOperations(
+          h.kit,
+        ).createWallet(autoSubmit: true, cancelToken: token),
+      ),
+      cancelledFailure(token.cancelError!),
+    );
+    final stored = h.credentials.peek(_credentialIdB64)!;
+    expect(stored.deploymentStatus, OZCredentialDeploymentStatus.pending);
+    expect(stored.isPrimary, isFalse);
+    expect(h.credentials.markedFailures, isEmpty);
+    expect(h.mock.simulateCalls, isEmpty);
+    expect(h.mock.sendCalls, isEmpty);
+    await _expectNoConnection(h.kit, h.events);
+  });
+
+  test('cancelled boundary never invokes its body', () async {
+    final token = dio.CancelToken()..cancel();
+    var invoked = false;
+    expect(
+      await captureError(
+        () => ozEndCancelledCall(token, () async {
+          invoked = true;
+          return 42;
+        }),
+      ),
+      cancelledFailure(token.cancelError!),
+    );
+    expect(invoked, isFalse);
+  });
+
   group('deployment cancellation', () {
     for (final retry in [false, true]) {
       final method = retry ? 'deployPendingCredential' : 'createWallet';
@@ -409,8 +415,8 @@ void main() {
             };
           }
           expect(
-            await _captureError(() => run(h, token, autoSubmit: false)),
-            _cancelled(token.cancelError!),
+            await captureError(() => run(h, token, autoSubmit: false)),
+            cancelledFailure(token.cancelError!),
           );
           expectUnchanged(h, before);
           await _expectNoConnection(h.kit, h.events);
@@ -441,8 +447,8 @@ void main() {
               };
             }
             expect(
-              await _captureError(() => run(h, token)),
-              _cancelled(cancel ? token.cancelError! : error),
+              await captureError(() => run(h, token)),
+              cancelledFailure(cancel ? token.cancelError! : error),
             );
             expect(token.isCancelled, cancel);
             expectUnchanged(h, before);
@@ -458,7 +464,7 @@ void main() {
               ? StateError('session write failed')
               : Exception('session write failed');
           final h = _DeploymentHarness(
-            storage: _RecordingSessionStorage(() {
+            storage: RecordingSessionStorage(() {
               token.cancel();
               throw error;
             }),
@@ -466,8 +472,8 @@ void main() {
           final before = await prepare(h);
           h.confirmSubmitted();
           expect(
-            await _captureError(() => run(h, token)),
-            useError ? same(error) : _cancelled(token.cancelError!),
+            await captureError(() => run(h, token)),
+            useError ? same(error) : cancelledFailure(token.cancelError!),
           );
           expect((await h.kit.requireConnected()).contractId, h.contractId);
           expect(
@@ -481,13 +487,13 @@ void main() {
       test('${method}_cancelBeforeDeletion_keepsConnectedCredential', () async {
         final token = dio.CancelToken();
         final h = _DeploymentHarness(
-          storage: _RecordingSessionStorage(token.cancel),
+          storage: RecordingSessionStorage(token.cancel),
         );
         final before = await prepare(h);
         h.confirmSubmitted();
         expect(
-          await _captureError(() => run(h, token)),
-          _cancelled(token.cancelError!),
+          await captureError(() => run(h, token)),
+          cancelledFailure(token.cancelError!),
         );
         await _expectConnectedSession(h.kit, h.contractId);
         expect(
@@ -512,8 +518,8 @@ void main() {
         final funding = MockOZTransactionOperations(h.kit);
         h.kit.setTransactionOperations(funding);
         expect(
-          await _captureError(() => run(h, token, autoFund: true)),
-          _cancelled(token.cancelError!),
+          await captureError(() => run(h, token, autoFund: true)),
+          cancelledFailure(token.cancelError!),
         );
         await _expectConnectedSession(h.kit, h.contractId);
         expect(
@@ -550,7 +556,10 @@ void main() {
                 h.credentials.deleteCredentialError = error;
               }
             }
-            expect(await _captureError(() => run(h, token)), _cancelled(error));
+            expect(
+              await captureError(() => run(h, token)),
+              cancelledFailure(error),
+            );
             expect(token.isCancelled, isFalse);
             expect(
               h.mock.getTransactionCalls,
@@ -611,8 +620,8 @@ void main() {
             };
           }
           expect(
-            await _captureError(() => run(h, token)),
-            _cancelled(token.cancelError!),
+            await captureError(() => run(h, token)),
+            cancelledFailure(token.cancelError!),
           );
           expectUnchanged(h, before);
           await _expectNoConnection(h.kit, h.events);
@@ -635,9 +644,9 @@ void main() {
             );
             final h = _DeploymentHarness(relayer: relayer.client);
             final before = await prepare(h);
-            final error = await _captureError(() => run(h, token));
+            final error = await captureError(() => run(h, token));
             if (cancel) {
-              expect(error, _cancelled(token.cancelError!));
+              expect(error, cancelledFailure(token.cancelError!));
               expectUnchanged(h, before);
             } else {
               expect(
@@ -679,8 +688,8 @@ void main() {
       );
       h.credentials.setPrimaryError = error;
       expect(
-        await _captureError(() => OZWalletOperations(h.kit).createWallet()),
-        _cancelled(error),
+        await captureError(() => OZWalletOperations(h.kit).createWallet()),
+        cancelledFailure(error),
       );
       expect(h.mock.getAccountCalls, isEmpty);
       expect(h.credentials.markedFailures, isEmpty);
@@ -699,10 +708,10 @@ void main() {
           provider.registerResponses[0] = error;
           if (cancel) Future<void>.microtask(token.cancel);
           expect(
-            await _captureError(
+            await captureError(
               () => OZWalletOperations(h.kit).createWallet(cancelToken: token),
             ),
-            cancel ? _cancelled(token.cancelError!) : same(error),
+            cancel ? cancelledFailure(token.cancelError!) : same(error),
           );
           expect(provider.registerCalls, hasLength(1));
           expect(h.credentials.storedCredentialIds, isEmpty);
@@ -724,12 +733,12 @@ void main() {
         h.mock.sendResponses.add(_sendPending(hash: 'unfound'));
         h.mock.getTransactionDefault = Exception('RPC unavailable');
         expect(
-          await _captureError(
+          await captureError(
             () => OZWalletOperations(
               h.kit,
             ).createWallet(autoSubmit: true, cancelToken: token),
           ),
-          _cancelled(error),
+          cancelledFailure(error),
         );
         expect(token.isCancelled, isFalse);
         expect(h.mock.getTransactionCalls, hasLength(10));
@@ -752,12 +761,12 @@ void main() {
         return _notFound();
       };
       expect(
-        await _captureError(
+        await captureError(
           () => OZWalletOperations(
             h.kit,
           ).createWallet(autoSubmit: true, cancelToken: token),
         ),
-        _cancelled(token.cancelError!),
+        cancelledFailure(token.cancelError!),
       );
       expect(h.mock.getTransactionCalls, hasLength(10));
       expect(h.credentials.markedFailures, isEmpty);
@@ -953,7 +962,7 @@ void main() {
         final method = retry ? 'deployPendingCredential' : 'createWallet';
         test('${method}_cancelDuringConfirmation_fund_$autoFund', () async {
           final h = _DeploymentHarness();
-          final previous = await _connectPrevious(h.kit);
+          final previous = await connectPrevious(h.kit, contractId: _contractA);
           OZStoredCredential? failed;
           if (retry) {
             h.injectPending();
@@ -972,7 +981,7 @@ void main() {
               h.mock.sendCalls.last.toEnvelopeXdrBase64(),
             );
           };
-          final error = await _captureError(
+          final error = await captureError(
             () => retry
                 ? OZWalletOperations(h.kit).deployPendingCredential(
                     credentialId: _credentialIdB64,
@@ -987,7 +996,7 @@ void main() {
                     cancelToken: token,
                   ),
           );
-          expect(error, _cancelled(token.cancelError!));
+          expect(error, cancelledFailure(token.cancelError!));
           final connected = await h.kit.requireConnected();
           expect(connected.credentialId, 'previous');
           expect(connected.contractId, _contractA);
@@ -1085,7 +1094,7 @@ void main() {
         h.mock.getTransactionResponses.add(
           () => _confirmedEnvelope(confirmed.envelope),
         );
-        final error = await _captureError(
+        final error = await captureError(
           () => OZWalletOperations(h.kit).createWallet(autoSubmit: true),
         );
         final reason = scenario.reason(confirmed.reportedHash);
@@ -1108,7 +1117,7 @@ void main() {
       h.mock.getTransactionResponses.add(
         () => _confirmedEnvelope(confirmed.envelope),
       );
-      final error = await _captureError(
+      final error = await captureError(
         () => OZWalletOperations(h.kit).createWallet(autoSubmit: true),
       );
       final reason = _wrongCreationReason(confirmed.reportedHash);
@@ -1134,7 +1143,7 @@ void main() {
       );
       final h = _DeploymentHarness(relayer: relayer.client);
       h.mock.getTransactionResponses.add(() => _confirmedEnvelope(envelope));
-      final error = await _captureError(
+      final error = await captureError(
         () => OZWalletOperations(h.kit).createWallet(autoSubmit: true),
       );
       final reason =
@@ -1175,7 +1184,7 @@ void main() {
             : 'createWallet_failedPoll_keepsPreviousConnection',
         () async {
           final h = _DeploymentHarness();
-          final previous = await _connectPrevious(h.kit);
+          final previous = await connectPrevious(h.kit, contractId: _contractA);
           if (retry) h.injectPending();
           late String reason;
           if (retry) {
@@ -1198,7 +1207,7 @@ void main() {
                 ..status = GetTransactionResponse.STATUS_FAILED,
             );
           }
-          final error = await _captureError(
+          final error = await captureError(
             () => retry
                 ? OZWalletOperations(
                     h.kit,
@@ -1308,12 +1317,12 @@ void main() {
         token.cancel();
         return _sendPending(hash: _deploymentHash(h.mock.sendCalls.last));
       });
-      final error = await _captureError(
+      final error = await captureError(
         () => OZWalletOperations(
           h.kit,
         ).createWallet(autoSubmit: true, cancelToken: token),
       );
-      expect(error, _cancelled(token.cancelError!));
+      expect(error, cancelledFailure(token.cancelError!));
       expect(
         h.credentials.peek(_credentialIdB64)!.deploymentStatus,
         OZCredentialDeploymentStatus.pending,
@@ -1876,7 +1885,7 @@ void main() {
         webauthnProvider: provider,
       );
       final order = <String>[];
-      final storage = _RecordingSessionStorage(() => order.add('session'));
+      final storage = RecordingSessionStorage(() => order.add('session'));
       final kit = FakePipelineKit(
         storage: storage,
         config: config,

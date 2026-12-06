@@ -24,6 +24,7 @@ import '../core/smart_account_utils.dart';
 import '../core/web_authn_provider.dart';
 import 'oz_auth_digest_scheme.dart';
 import 'oz_base64url.dart';
+import 'oz_cancellation.dart';
 import 'oz_constants.dart';
 import 'oz_internal_pipeline_interfaces.dart';
 import 'oz_policy_manager.dart';
@@ -374,6 +375,20 @@ class OZConnectWalletOptions {
 /// - Standalone passkey authentication for pre-connection flows.
 /// - Retrying failed deployments via deploy-pending-credential.
 ///
+/// Methods taking a `cancelToken` end a cancelled call with
+/// [SmartAccountTransactionSubmissionFailed] (5003), with the message
+/// "Transaction submission failed: Operation cancelled" and the token's
+/// [dio.DioException] as cause, in place of a result or an [Exception]. An
+/// [Error] passes unchanged. After observing cancellation, the call starts no
+/// passkey prompt, connection, session write, credential write or deletion,
+/// or FAILED mark. Work already started may complete and is not undone;
+/// a submitted transaction stays submitted.
+///
+/// A completed registration is saved as a pending credential even when the
+/// token is cancelled during the ceremony. [createWallet] and
+/// [deployPendingCredential] emit no
+/// [OZSmartAccountEventTransactionSubmitted] for the deployment.
+///
 /// Requires a WebAuthn provider to be configured on the kit before any
 /// passkey-driven operation. The class works in tandem with the
 /// smart-account kit; consumers reach it via `kit.walletOperations`.
@@ -419,9 +434,8 @@ class OZWalletOperations {
   /// policy configuration (including structurally invalid install
   /// parameters) fails without creating an orphaned credential.
   ///
-  /// Cancelling the optional [cancelToken] during the call ends it with
-  /// [SmartAccountTransactionSubmissionFailed], whose cause is the token's
-  /// [dio.DioException], in place of its result or any other exception.
+  /// The optional [cancelToken] follows the cancellation rules of
+  /// [OZWalletOperations].
   /// Response failures throw [SmartAccountTransactionSimulationFailed] with
   /// diagnostic data. Its reported code is a heuristic selection; see
   /// [SimulateTransactionResponse.reportedContractError] for its limits.
@@ -439,25 +453,18 @@ class OZWalletOperations {
     OZSubmissionMethod? forceMethod,
     Map<String, OZPolicyInstallParams>? policies,
     dio.CancelToken? cancelToken,
-  }) async {
-    // Cancellation wins over results and exceptions, but leaves Errors intact.
-    try {
-      final result = await _createWallet(
-        userName: userName,
-        autoSubmit: autoSubmit,
-        autoFund: autoFund,
-        nativeTokenContract: nativeTokenContract,
-        forceMethod: forceMethod,
-        policies: policies,
-        cancelToken: cancelToken,
-      );
-      _checkCancellation(cancelToken);
-      return result;
-    } on Exception {
-      _checkCancellation(cancelToken);
-      rethrow;
-    }
-  }
+  }) => ozEndCancelledCall(
+    cancelToken,
+    () => _createWallet(
+      userName: userName,
+      autoSubmit: autoSubmit,
+      autoFund: autoFund,
+      nativeTokenContract: nativeTokenContract,
+      forceMethod: forceMethod,
+      policies: policies,
+      cancelToken: cancelToken,
+    ),
+  );
 
   Future<OZCreateWalletResult> _createWallet({
     required String userName,
@@ -494,7 +501,7 @@ class OZWalletOperations {
         entry.key: entry.value.toScVal(),
     };
 
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     final challengeData = _secureRandomBytes(32);
     final userIdData = _secureRandomBytes(32);
@@ -550,10 +557,11 @@ class OZWalletOperations {
     }
 
     // Best-effort: marking the credential as primary is metadata-only.
+    ozCheckCancellation(cancelToken);
     try {
       await _credentialManager.setPrimary(credentialIdBase64url);
     } catch (e) {
-      _checkCancellation(cancelToken, e);
+      ozCheckCancellation(cancelToken, e);
       // Non-critical — isPrimary is metadata only.
     }
 
@@ -561,7 +569,7 @@ class OZWalletOperations {
       OZSmartAccountEventCredentialCreated(credential: credential),
     );
 
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     final _DeployBuild deployment;
     try {
@@ -572,7 +580,7 @@ class OZWalletOperations {
         forceMethod: forceMethod,
       );
     } catch (e) {
-      _checkCancellation(cancelToken, e);
+      ozCheckCancellation(cancelToken, e);
       await _markDeploymentFailed(
         credentialId: credentialIdBase64url,
         error: e is SmartAccountException ? e.message : 'Build failed: $e',
@@ -588,7 +596,7 @@ class OZWalletOperations {
 
     String? transactionHash;
     if (autoSubmit) {
-      _checkCancellation(cancelToken);
+      ozCheckCancellation(cancelToken);
       transactionHash = await _submitDeployTransaction(
         transaction: deployment.transaction,
         expectedCreation: deployment.creationArgs,
@@ -597,8 +605,9 @@ class OZWalletOperations {
         cancelToken: cancelToken,
       );
       // A cancelled confirmation must leave the previous connection intact.
-      _checkCancellation(cancelToken);
+      ozCheckCancellation(cancelToken);
       await _connect(
+        cancelToken: cancelToken,
         credentialId: credentialIdBase64url,
         contractId: contractId,
       );
@@ -618,10 +627,14 @@ class OZWalletOperations {
           cancelToken,
         );
         // Cancellation must not trigger refusal cleanup of a completed connect.
-        _checkCancellation(cancelToken);
+        ozCheckCancellation(cancelToken);
         // The wallet is connected at this point; a refused wallet must not
         // stay connected.
-        await _requireAcceptedWalletCode(contractId, instanceEntry);
+        await _requireAcceptedWalletCode(
+          contractId,
+          instanceEntry,
+          cancelToken,
+        );
         await _kit.transactionOperations.fundWallet(
           nativeTokenContract: tokenContract,
           forceMethod: forceMethod,
@@ -630,13 +643,13 @@ class OZWalletOperations {
       }
 
       // Keep the credential if cancellation precedes deletion.
-      _checkCancellation(cancelToken);
+      ozCheckCancellation(cancelToken);
       try {
         await _credentialManager.deleteCredential(
           credentialId: credentialIdBase64url,
         );
       } catch (e) {
-        _checkCancellation(cancelToken, e);
+        ozCheckCancellation(cancelToken, e);
         // Non-critical — credential is transitional after successful deploy.
       }
     }
@@ -669,9 +682,8 @@ class OZWalletOperations {
   /// a contract ID, or through the passkey prompt, throws
   /// [SmartAccountWalletNotFound] with a recovery hint.
   ///
-  /// The optional [cancelToken] can be cancelled to abort an in-flight
-  /// network request; cancellation surfaces from any network step that
-  /// observes the cancellation between awaits.
+  /// The optional [cancelToken] follows the cancellation rules of
+  /// [OZWalletOperations].
   ///
   /// Throws [SmartAccountWalletCodeNotAccepted] if the smart account runs code
   /// that is not in `acceptedWasmHashes`, or no WASM code. A session restore
@@ -682,8 +694,16 @@ class OZWalletOperations {
   Future<OZConnectWalletResult?> connectWallet({
     OZConnectWalletOptions options = const OZConnectWalletOptions(),
     dio.CancelToken? cancelToken,
+  }) => ozEndCancelledCall(
+    cancelToken,
+    () => _connectWallet(options: options, cancelToken: cancelToken),
+  );
+
+  Future<OZConnectWalletResult?> _connectWallet({
+    required OZConnectWalletOptions options,
+    required dio.CancelToken? cancelToken,
   }) async {
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     if (options.credentialId != null || options.contractId != null) {
       return _connectWithCredentials(
@@ -722,11 +742,13 @@ class OZWalletOperations {
         } on SmartAccountWalletNotFound {
           // The stored contract is not on-chain. Clear the stale session and
           // fall through to the WebAuthn fallback below.
+          ozCheckCancellation(cancelToken);
           await _clearRestoredSession(session.contractId);
         } on SmartAccountWalletCodeNotAccepted {
           // A wallet whose code is not accepted is treated like a missing one.
           // The session is cleared and the caller sees the error on the next
           // explicit connect.
+          ozCheckCancellation(cancelToken);
           await _clearRestoredSession(session.contractId);
         }
       }
@@ -738,6 +760,7 @@ class OZWalletOperations {
             credentialId: session.credentialId,
           ),
         );
+        ozCheckCancellation(cancelToken);
         try {
           await _kit.getStorage().clearSession();
         } catch (_) {
@@ -761,6 +784,7 @@ class OZWalletOperations {
     final challengeData = _secureRandomBytes(32);
 
     final WebAuthnAuthenticationResult authenticationResult;
+    ozCheckCancellation(cancelToken);
     try {
       authenticationResult = await webauthnProvider.authenticate(
         challenge: challengeData,
@@ -777,7 +801,7 @@ class OZWalletOperations {
       authenticationResult.credentialId,
     );
 
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     final storedCredential = await _resolveViaStorage(credentialIdBase64url);
     String? contractId = storedCredential?.contractId;
@@ -788,7 +812,7 @@ class OZWalletOperations {
       );
     }
 
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     if (contractId == null) {
       final indexerResolution = await _resolveViaIndexer(credentialIdBase64url);
@@ -799,6 +823,7 @@ class OZWalletOperations {
           return _finalizeConnect(
             credentialIdBase64url: credentialIdBase64url,
             finalContractId: contractId,
+            cancelToken: cancelToken,
           );
         case _IndexerResolvedAmbiguous(:final candidates):
           return OZConnectWalletAmbiguous(
@@ -811,6 +836,7 @@ class OZWalletOperations {
     return _finalizeConnect(
       credentialIdBase64url: credentialIdBase64url,
       finalContractId: contractId,
+      cancelToken: cancelToken,
       storedDeploymentFailed:
           storedCredential?.deploymentStatus ==
           OZCredentialDeploymentStatus.failed,
@@ -853,8 +879,8 @@ class OZWalletOperations {
   ///
   /// Does NOT save a session and does NOT touch the credential manager.
   ///
-  /// The optional [cancelToken] can be cancelled to abort before the on-chain
-  /// verification; cancellation surfaces as a [SmartAccountTransactionException].
+  /// The optional [cancelToken] follows the cancellation rules of
+  /// [OZWalletOperations].
   ///
   /// Throws [SmartAccountInvalidAddress] when [contractId] is not a valid
   /// C-address, and [SmartAccountWalletException.notFound] when no contract
@@ -865,8 +891,16 @@ class OZWalletOperations {
   Future<OZConnectToContractResult> connectToContract(
     String contractId, {
     dio.CancelToken? cancelToken,
+  }) => ozEndCancelledCall(
+    cancelToken,
+    () => _connectToContract(contractId, cancelToken: cancelToken),
+  );
+
+  Future<OZConnectToContractResult> _connectToContract(
+    String contractId, {
+    required dio.CancelToken? cancelToken,
   }) async {
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     // 1. Validate the address shape (CRC16-checked C-address).
     requireContractAddress(contractId, fieldName: 'contractId');
@@ -875,12 +909,13 @@ class OZWalletOperations {
     final instanceEntry = await _verifyContractExists(contractId);
     // The address alone does not identify the code. An upgrade or a deployment
     // by another party can put other code at it.
-    await _requireAcceptedWalletCode(contractId, instanceEntry);
+    await _requireAcceptedWalletCode(contractId, instanceEntry, cancelToken);
 
     // 3. Clear any persisted session so a later silent connectWallet() restore
     //    cannot resurrect a stale passkey session that contradicts this
     //    headless in-memory state. Best-effort; a storage failure must not
     //    leave the kit unconnected.
+    ozCheckCancellation(cancelToken);
     try {
       await _kit.getStorage().clearSession();
     } catch (_) {
@@ -889,6 +924,7 @@ class OZWalletOperations {
 
     // 4. Set the headless connected state: the contract address is bound but
     //    no passkey credential is present, so credentialId reads as null.
+    ozCheckCancellation(cancelToken);
     await _kit.setHeadlessConnectedState(contractId: contractId);
 
     // 5. Emit the dedicated headless event. No WalletConnected event (its
@@ -907,6 +943,7 @@ class OZWalletOperations {
   Future<OZConnectWalletConnected> _finalizeConnect({
     required String credentialIdBase64url,
     required String finalContractId,
+    required dio.CancelToken? cancelToken,
     bool storedDeploymentFailed = false,
   }) async {
     // End-of-cascade verify. Redundant for the derivation/indexer arms
@@ -921,8 +958,13 @@ class OZWalletOperations {
       }
       rethrow;
     }
-    await _requireAcceptedWalletCode(finalContractId, instanceEntry);
+    await _requireAcceptedWalletCode(
+      finalContractId,
+      instanceEntry,
+      cancelToken,
+    );
 
+    ozCheckCancellation(cancelToken);
     try {
       await _credentialManager.deleteCredential(
         credentialId: credentialIdBase64url,
@@ -931,7 +973,9 @@ class OZWalletOperations {
       // Non-critical — credential is transitional once connected.
     }
 
+    ozCheckCancellation(cancelToken);
     await _connect(
+      cancelToken: cancelToken,
       credentialId: credentialIdBase64url,
       contractId: finalContractId,
     );
@@ -958,14 +1002,25 @@ class OZWalletOperations {
   /// 3. Authenticate for multi-signer operations that need a signature but
   ///    not a connected wallet state.
   ///
-  /// The optional [cancelToken] can be cancelled to abort an in-flight
-  /// request; cancellation is observed between the credential-lookup
-  /// awaits and surfaces as a [SmartAccountTransactionException] from
-  /// [_checkCancellation].
+  /// The optional [cancelToken] follows the cancellation rules of
+  /// [OZWalletOperations].
   Future<OZAuthenticatePasskeyResult> authenticatePasskey({
     Uint8List? challenge,
     List<String>? credentialIds,
     dio.CancelToken? cancelToken,
+  }) => ozEndCancelledCall(
+    cancelToken,
+    () => _authenticatePasskey(
+      challenge: challenge,
+      credentialIds: credentialIds,
+      cancelToken: cancelToken,
+    ),
+  );
+
+  Future<OZAuthenticatePasskeyResult> _authenticatePasskey({
+    required Uint8List? challenge,
+    required List<String>? credentialIds,
+    required dio.CancelToken? cancelToken,
   }) async {
     final webauthnProvider = _kit.config.webauthnProvider;
     if (webauthnProvider == null) {
@@ -975,7 +1030,7 @@ class OZWalletOperations {
       );
     }
 
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     final challengeData = challenge ?? _secureRandomBytes(32);
 
@@ -983,7 +1038,7 @@ class OZWalletOperations {
     if (credentialIds != null) {
       allowCredentials = <WebAuthnAllowCredential>[];
       for (final rawCredIdStr in credentialIds) {
-        _checkCancellation(cancelToken);
+        ozCheckCancellation(cancelToken);
         // why: storage entries are keyed under the unpadded Base64URL form
         // produced by the connect path. Normalise here so a padded caller
         // input still hits the matching storage entry for transport hints.
@@ -1001,7 +1056,7 @@ class OZWalletOperations {
       }
     }
 
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     final WebAuthnAuthenticationResult authenticationResult;
     try {
@@ -1115,6 +1170,9 @@ class OZWalletOperations {
   /// an empty one) to override it. At most [OZConstants.maxPolicies].
   /// Constructor arguments are not part of the contract-address preimage,
   /// so the derived address is unchanged by the policies.
+  ///
+  /// The optional [cancelToken] follows the cancellation rules of
+  /// [OZWalletOperations].
   /// Response failures throw [SmartAccountTransactionSimulationFailed] with
   /// diagnostic data. Its reported code is a heuristic selection; see
   /// [SimulateTransactionResponse.reportedContractError] for its limits.
@@ -1132,25 +1190,18 @@ class OZWalletOperations {
     OZSubmissionMethod? forceMethod,
     Map<String, OZPolicyInstallParams>? policies,
     dio.CancelToken? cancelToken,
-  }) async {
-    // Cancellation wins over results and exceptions, but leaves Errors intact.
-    try {
-      final result = await _deployPendingCredential(
-        credentialId: credentialId,
-        autoSubmit: autoSubmit,
-        autoFund: autoFund,
-        nativeTokenContract: nativeTokenContract,
-        forceMethod: forceMethod,
-        policies: policies,
-        cancelToken: cancelToken,
-      );
-      _checkCancellation(cancelToken);
-      return result;
-    } on Exception {
-      _checkCancellation(cancelToken);
-      rethrow;
-    }
-  }
+  }) => ozEndCancelledCall(
+    cancelToken,
+    () => _deployPendingCredential(
+      credentialId: credentialId,
+      autoSubmit: autoSubmit,
+      autoFund: autoFund,
+      nativeTokenContract: nativeTokenContract,
+      forceMethod: forceMethod,
+      policies: policies,
+      cancelToken: cancelToken,
+    ),
+  );
 
   Future<OZDeployPendingResult> _deployPendingCredential({
     required String credentialId,
@@ -1182,7 +1233,7 @@ class OZWalletOperations {
     // ozStripBase64UrlPadding.
     credentialId = ozStripBase64UrlPadding(credentialId);
 
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     final credential = await _credentialManager.getCredential(credentialId);
     if (credential == null) {
@@ -1232,7 +1283,7 @@ class OZWalletOperations {
         forceMethod: forceMethod,
       );
     } catch (e) {
-      _checkCancellation(cancelToken, e);
+      ozCheckCancellation(cancelToken, e);
       await _markDeploymentFailed(
         credentialId: credentialId,
         error: e is SmartAccountException ? e.message : 'Build failed: $e',
@@ -1253,7 +1304,7 @@ class OZWalletOperations {
       );
     }
 
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     final hash = await _submitDeployTransaction(
       transaction: deployment.transaction,
@@ -1263,8 +1314,12 @@ class OZWalletOperations {
       cancelToken: cancelToken,
     );
     // A cancelled confirmation must leave the previous connection intact.
-    _checkCancellation(cancelToken);
-    await _connect(credentialId: credentialId, contractId: contractId);
+    ozCheckCancellation(cancelToken);
+    await _connect(
+      credentialId: credentialId,
+      contractId: contractId,
+      cancelToken: cancelToken,
+    );
 
     if (autoFund) {
       // Wait for RPC visibility of the deployed instance before fundWallet
@@ -1274,10 +1329,10 @@ class OZWalletOperations {
         cancelToken,
       );
       // Cancellation must not trigger refusal cleanup of a completed connect.
-      _checkCancellation(cancelToken);
+      ozCheckCancellation(cancelToken);
       // The wallet is connected at this point; a refused wallet must not
       // stay connected.
-      await _requireAcceptedWalletCode(contractId, instanceEntry);
+      await _requireAcceptedWalletCode(contractId, instanceEntry, cancelToken);
       await _kit.transactionOperations.fundWallet(
         nativeTokenContract: nativeTokenContract!,
         forceMethod: forceMethod,
@@ -1286,11 +1341,11 @@ class OZWalletOperations {
     }
 
     // Keep the credential if cancellation precedes deletion.
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
     try {
       await _credentialManager.deleteCredential(credentialId: credentialId);
     } catch (e) {
-      _checkCancellation(cancelToken, e);
+      ozCheckCancellation(cancelToken, e);
       // Non-critical — credential is transitional after a successful deploy.
     }
 
@@ -1324,7 +1379,7 @@ class OZWalletOperations {
     String? finalContractId = contractId;
     var storedDeploymentFailed = false;
 
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     if (credentialId != null && finalContractId == null) {
       // Storage stage: fetch the credential only when no explicit address is given.
@@ -1355,7 +1410,7 @@ class OZWalletOperations {
         finalContractId = await _resolveViaDerivation(credentialIdBytes);
       }
 
-      _checkCancellation(cancelToken);
+      ozCheckCancellation(cancelToken);
 
       if (finalContractId == null) {
         final indexerResolution = await _resolveViaIndexer(credentialId);
@@ -1380,6 +1435,7 @@ class OZWalletOperations {
     return _finalizeConnect(
       credentialIdBase64url: credentialId,
       finalContractId: finalContractId,
+      cancelToken: cancelToken,
       storedDeploymentFailed: storedDeploymentFailed,
     );
   }
@@ -1552,6 +1608,7 @@ class OZWalletOperations {
   Future<void> _requireAcceptedWalletCode(
     String contractId,
     LedgerEntry instanceEntry,
+    dio.CancelToken? cancelToken,
   ) async {
     final XdrLedgerEntryData data;
     try {
@@ -1566,6 +1623,7 @@ class OZWalletOperations {
     try {
       ozCheckAcceptedWalletCode(_kit.config, contractId, executable);
     } on SmartAccountWalletCodeNotAccepted {
+      ozCheckCancellation(cancelToken);
       await _kit.dropRefusedWallet(contractId);
       rethrow;
     }
@@ -1602,6 +1660,7 @@ class OZWalletOperations {
   }
 
   Future<void> _connect({
+    required dio.CancelToken? cancelToken,
     required String credentialId,
     required String contractId,
   }) async {
@@ -1615,6 +1674,8 @@ class OZWalletOperations {
         credentialId: credentialId,
       ),
     );
+    // Event listeners can cancel after the connection is established.
+    ozCheckCancellation(cancelToken);
     await _saveSession(credentialId: credentialId, contractId: contractId);
   }
 
@@ -1890,7 +1951,7 @@ class OZWalletOperations {
       try {
         sendResult = await _kit.sorobanServer.sendTransaction(transaction);
       } catch (e) {
-        _checkCancellation(cancelToken, e);
+        ozCheckCancellation(cancelToken, e);
         await _markDeploymentFailed(
           credentialId: credentialIdBase64url,
           error: 'Failed to send transaction: $e',
@@ -1947,7 +2008,7 @@ class OZWalletOperations {
       try {
         txStatus = await _kit.sorobanServer.getTransaction(transactionHash);
       } catch (e) {
-        _checkCancellation(cancelToken, e);
+        ozCheckCancellation(cancelToken, e);
         if (attempt < 10) continue;
         await _markDeploymentFailed(
           credentialId: credentialIdBase64url,
@@ -2007,14 +2068,14 @@ class OZWalletOperations {
     required dio.CancelToken? cancelToken,
   }) async {
     // Cancellation preserves the credential's status until marking has started.
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
     try {
       await _credentialManager.markDeploymentFailed(
         credentialId: credentialId,
         error: error,
       );
     } catch (e) {
-      _checkCancellation(cancelToken, e);
+      ozCheckCancellation(cancelToken, e);
       // Non-critical: failure-marking is best-effort.
     }
   }
@@ -2160,7 +2221,7 @@ class OZWalletOperations {
     final deadline = DateTime.now().add(timeout);
     Object? lastError;
     while (true) {
-      _checkCancellation(cancelToken);
+      ozCheckCancellation(cancelToken);
       try {
         checkContractDataOwnerAsFormat(contractId);
         final entry = await _kit.sorobanServer.getContractData(
@@ -2172,7 +2233,7 @@ class OZWalletOperations {
           return entry;
         }
       } on Exception catch (e) {
-        _checkCancellation(cancelToken, e);
+        ozCheckCancellation(cancelToken, e);
         // Transient RPC exceptions are treated as "not yet visible" and
         // retried until the deadline; the most recent one is surfaced as the
         // timeout cause. The production caller always passes a freshly-deployed
@@ -2187,7 +2248,7 @@ class OZWalletOperations {
       }
       await _cancellableDelay(pollInterval, cancelToken);
     }
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
     final timeoutLabel = timeout.inSeconds >= 1
         ? '${timeout.inSeconds}s'
         : '${timeout.inMilliseconds}ms';
@@ -2202,34 +2263,8 @@ class OZWalletOperations {
 
   // Private: cancellation plumbing
 
-  /// Throws [SmartAccountTransactionSubmissionFailed] for a cancelled token
-  /// or a Dio cancellation: [error] itself or the first Dio cancellation along
-  /// its [SmartAccountException.cause] chain. The token's cancellation takes
-  /// precedence over the caught error.
-  /// Called between awaits and in catches to preserve cancellation even when
-  /// a dependency wraps it or does not observe the token itself.
-  void _checkCancellation(dio.CancelToken? cancelToken, [Object? error]) {
-    if (cancelToken != null && cancelToken.isCancelled) {
-      throw SmartAccountTransactionException.submissionFailed(
-        'Operation cancelled',
-        cause: cancelToken.cancelError,
-      );
-    }
-    var cause = error;
-    while (cause != null) {
-      if (cause is dio.DioException &&
-          cause.type == dio.DioExceptionType.cancel) {
-        throw SmartAccountTransactionException.submissionFailed(
-          'Operation cancelled',
-          cause: cause,
-        );
-      }
-      cause = cause is SmartAccountException ? cause.cause : null;
-    }
-  }
-
   /// Sleeps for [duration] while observing [cancelToken]. Throws via
-  /// [_checkCancellation] when the wait races a cancellation.
+  /// [ozCheckCancellation] when the wait races a cancellation.
   Future<void> _cancellableDelay(
     Duration duration,
     dio.CancelToken? cancelToken,
@@ -2240,14 +2275,14 @@ class OZWalletOperations {
     }
     final end = DateTime.now().add(duration);
     while (DateTime.now().isBefore(end)) {
-      _checkCancellation(cancelToken);
+      ozCheckCancellation(cancelToken);
       final remaining = end.difference(DateTime.now());
       final step = remaining < const Duration(milliseconds: 100)
           ? remaining
           : const Duration(milliseconds: 100);
       await Future<void>.delayed(step);
     }
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
   }
 
   /// Draws from the shared cached CSPRNG via [OZSecureNonce.bytes].

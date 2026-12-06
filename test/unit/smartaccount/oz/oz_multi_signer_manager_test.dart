@@ -53,6 +53,56 @@ OZMultiSignerManager _manager(FakePipelineKit kit) => OZMultiSignerManager(kit);
 OZSelectedSignerPasskey _passkeyStub() => const OZSelectedSignerPasskey();
 
 void main() {
+  for (final error in [
+    WebAuthnException.authenticationFailed('provider message'),
+    WebAuthnException.cancelled(),
+    Exception('provider failed'),
+  ]) {
+    test(
+      'multiSigner_provider_${error.runtimeType}${error is WebAuthnException ? '' : '_guard'}',
+      () async {
+        final deployer = KeyPair.random();
+        final mock = MockSorobanServer();
+        mock.getAccountDefault = Account(deployer.accountId, BigInt.one);
+        final entry = _makeAddressCredsEntry(contractAddress: _validContractId);
+        final simulation = SimulateTransactionResponse(<String, dynamic>{});
+        simulation.results = [
+          SimulateTransactionResult('', [entry.toBase64EncodedXdrString()]),
+        ];
+        mock.simulateDefault = simulation;
+        mock.ledgerEntriesDefault = walletInstanceLedgerEntries(
+          _validContractId,
+        );
+        final provider = RecordingWebAuthnProvider()
+          ..authenticateResponses.add(error);
+        final kit = FakePipelineKit(sorobanServer: mock, deployer: deployer)
+          ..setConnected(credentialId: 'cred', contractId: _validContractId);
+        kit.replaceConfig(kit.config.copyWith(webauthnProvider: provider));
+        await expectLater(
+          OZMultiSignerManager(kit).submitWithMultipleSigners(
+            hostFunction: _stubHostFunction(),
+            selectedSigners: [
+              OZSelectedSignerPasskey(keyData: _passkeyKeyDataLocal(seed: 1)),
+            ],
+            resolveContextRuleIds: (_, __) async => [0],
+          ),
+          throwsA(
+            error is WebAuthnException
+                ? same(error)
+                : isA<WebAuthnAuthenticationFailed>()
+                      .having((e) => e.cause, 'cause', same(error))
+                      .having(
+                        (e) => e.message,
+                        'message',
+                        contains('passkey signer 1/1'),
+                      ),
+          ),
+        );
+        expect(provider.authenticateCalls, hasLength(1));
+      },
+    );
+  }
+
   group('multiSignerExecuteAndSubmit not-connected', () {
     test('notConnected_throwsWalletNotConnected', () async {
       final manager = _manager(_buildKit());

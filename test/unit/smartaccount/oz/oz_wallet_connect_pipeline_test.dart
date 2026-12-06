@@ -5,6 +5,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:dio/dio.dart' as dio;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
@@ -57,6 +58,173 @@ LedgerEntry _fakeLedgerEntry() =>
     walletInstanceLedgerEntries(_contractA).entries!.single;
 
 void main() {
+  group('connect cancellation side effects', () {
+    for (final stage in [
+      'missing restore',
+      'refused read',
+      'expired',
+      'session read',
+      'verify',
+      'delete',
+      'refused clear',
+      'connected event',
+    ]) {
+      test(stage, () async {
+        final token = dio.CancelToken();
+        final mock = MockSorobanServer();
+        final storage = RecordingSessionStorage();
+        final provider = RecordingWebAuthnProvider();
+        final credentials = StubCredentialManager();
+        final kit = FakePipelineKit(
+          sorobanServer: mock,
+          storage: storage,
+          credentialManager: credentials,
+        );
+        kit.replaceConfig(kit.config.copyWith(webauthnProvider: provider));
+        var previous = await connectPrevious(kit, contractId: _contractA);
+        final events = <OZSmartAccountEvent>[];
+        kit.events.addListener(events.add);
+        var options = const OZConnectWalletOptions();
+        if (stage == 'missing restore') {
+          mock.getContractDataResponses.add(() {
+            token.cancel();
+            return null;
+          });
+        } else if (stage == 'refused read' || stage == 'refused clear') {
+          mock.getContractDataResponses.add(() {
+            if (stage == 'refused read') token.cancel();
+            return walletInstanceLedgerEntries(
+              _contractA,
+              executable: XdrContractExecutable.forWasm(_bytes(32, 99)),
+            ).entries!.single;
+          });
+          if (stage == 'refused clear') {
+            storage.onClear = () {
+              if (storage.clearAttempts == 1) {
+                token.cancel();
+                throw Exception('clear failed');
+              }
+            };
+          }
+        } else if (stage == 'expired') {
+          previous = OZStoredSession(
+            credentialId: previous.credentialId,
+            contractId: previous.contractId,
+            connectedAt: 0,
+            expiresAt: 1,
+          );
+          await storage.saveSession(previous);
+          kit.events.on<OZSmartAccountEventSessionExpired>(
+            (_) => token.cancel(),
+          );
+        } else if (stage == 'session read') {
+          await storage.clearSession();
+          storage.onRead = token.cancel;
+          options = const OZConnectWalletOptions(prompt: true);
+        } else {
+          options = const OZConnectWalletOptions(
+            credentialId: _credentialIdB64,
+            contractId: _contractA,
+          );
+          mock.getContractDataResponses.add(() {
+            if (stage == 'verify') token.cancel();
+            return _fakeLedgerEntry();
+          });
+          if (stage == 'delete') credentials.onDeleteCredential = token.cancel;
+          if (stage == 'connected event') {
+            kit.events.on<OZSmartAccountEventWalletConnected>(
+              (_) => token.cancel(),
+            );
+          }
+        }
+        expect(
+          await captureError(
+            () => OZWalletOperations(
+              kit,
+            ).connectWallet(options: options, cancelToken: token),
+          ),
+          cancelledFailure(token.cancelError!),
+        );
+        expect(provider.authenticateCalls, isEmpty);
+        expect(
+          await storage.getSession(),
+          stage == 'session read' ? isNull : same(previous),
+        );
+        if (stage == 'refused clear') {
+          expect(storage.clearAttempts, 1);
+          await expectLater(
+            kit.requireConnected(),
+            throwsA(isA<SmartAccountWalletNotConnected>()),
+          );
+        } else {
+          expect(
+            (await kit.requireConnected()).credentialId,
+            stage == 'connected event' ? _credentialIdB64 : 'previous',
+          );
+        }
+        expect(
+          events.whereType<OZSmartAccountEventWalletConnected>(),
+          hasLength(stage == 'connected event' ? 1 : 0),
+        );
+        expect(
+          credentials.deletedCredentialIds,
+          stage == 'delete' || stage == 'connected event'
+              ? [_credentialIdB64]
+              : isEmpty,
+        );
+      });
+    }
+
+    test(
+      'guard: active token swallows dependency cancellation during deletion',
+      () async {
+        final token = dio.CancelToken();
+        final credentials = StubCredentialManager()
+          ..deleteCredentialError = dio.DioException.requestCancelled(
+            requestOptions: dio.RequestOptions(),
+            reason: 'dependency',
+          );
+        final mock = MockSorobanServer()
+          ..getContractDataResponses.add(_fakeLedgerEntry());
+        final kit = FakePipelineKit(
+          sorobanServer: mock,
+          credentialManager: credentials,
+        );
+        final result = await OZWalletOperations(kit).connectWallet(
+          options: const OZConnectWalletOptions(
+            credentialId: _credentialIdB64,
+            contractId: _contractA,
+          ),
+          cancelToken: token,
+        );
+        expect(result, isA<OZConnectWalletConnected>());
+        expect(token.isCancelled, isFalse);
+      },
+    );
+  });
+
+  test('connectWallet_cancelledLookup_preservesTokenCause', () async {
+    final token = dio.CancelToken();
+    final mock = MockSorobanServer();
+    mock.getContractDataResponses.add(() {
+      token.cancel();
+      throw Exception('lookup failed');
+    });
+    final kit = FakePipelineKit(sorobanServer: mock);
+    expect(
+      await captureError(
+        () => OZWalletOperations(kit).connectWallet(
+          options: const OZConnectWalletOptions(
+            credentialId: _credentialIdB64,
+            contractId: _contractA,
+          ),
+          cancelToken: token,
+        ),
+      ),
+      cancelledFailure(token.cancelError!),
+    );
+  });
+
   group('OZConnectWalletConnected equality and copyWith', () {
     test('equalInstances_areEqual', () {
       const a = OZConnectWalletConnected(

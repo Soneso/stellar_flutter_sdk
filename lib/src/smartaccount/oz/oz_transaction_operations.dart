@@ -23,6 +23,7 @@ import '../core/smart_account_utils.dart';
 import 'oz_address_strkey.dart';
 import 'oz_auth_digest_scheme.dart';
 import 'oz_base64url.dart';
+import 'oz_cancellation.dart';
 import 'oz_constants.dart';
 import 'oz_internal_pipeline_interfaces.dart';
 import 'oz_relayer_client.dart';
@@ -133,6 +134,20 @@ typedef OZResolveContextRuleIds =
 /// - Transaction polling and confirmation.
 /// - Testnet wallet funding via Friendbot.
 ///
+/// Methods taking a `cancelToken` end a cancelled call with
+/// [SmartAccountTransactionSubmissionFailed] (5003), with the message
+/// "Transaction submission failed: Operation cancelled" and the token's
+/// [dio.DioException] as cause, in place of a result or an [Exception]. An
+/// [Error] passes unchanged. After observing cancellation, the call starts no
+/// passkey prompt, connection, session write, credential write or deletion,
+/// or FAILED mark. Work already started may complete and is not undone;
+/// a submitted transaction stays submitted.
+///
+/// [OZSmartAccountEventTransactionSubmitted] carries the submitted hash for
+/// [transfer], [contractCall], [adminContractCall], [executeAndSubmit],
+/// [submit] and manager methods that submit. [fundWallet] emits no such event;
+/// a cancelled funding call may have funded the wallet.
+///
 /// ## Fee sponsoring
 ///
 /// When a relayer URL is configured via `config.relayerUrl`, transactions
@@ -202,9 +217,8 @@ class OZTransactionOperations {
   /// supported i128 range, and [SmartAccountTransactionException] /
   /// [WebAuthnException] for downstream failures.
   ///
-  /// The optional [cancelToken] can be cancelled to abort an in-flight
-  /// request. Cancellation surfaces as a [SmartAccountTransactionException] from any
-  /// network step that observes the cancellation between awaits.
+  /// The optional [cancelToken] follows the cancellation rules of
+  /// [OZTransactionOperations].
   ///
   /// Refuses an authorization entry of the smart account that calls a wallet
   /// mutation function on it; use `adminContractCall` or
@@ -217,8 +231,29 @@ class OZTransactionOperations {
     OZSubmissionMethod? forceMethod,
     OZResolveContextRuleIds? resolveContextRuleIds,
     dio.CancelToken? cancelToken,
+  }) => ozEndCancelledCall(
+    cancelToken,
+    () => _transfer(
+      tokenContract: tokenContract,
+      recipient: recipient,
+      amount: amount,
+      decimals: decimals,
+      forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
+      cancelToken: cancelToken,
+    ),
+  );
+
+  Future<OZTransactionResult> _transfer({
+    required String tokenContract,
+    required String recipient,
+    required String amount,
+    required int? decimals,
+    required OZSubmissionMethod? forceMethod,
+    required OZResolveContextRuleIds? resolveContextRuleIds,
+    required dio.CancelToken? cancelToken,
   }) async {
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     final connected = await _kit.requireConnected();
 
@@ -304,10 +339,10 @@ class OZTransactionOperations {
   /// function name. [targetArgs] is the pre-encoded list of arguments
   /// (defaulting to an empty list). [forceMethod] optionally overrides the
   /// auto-detected submission method. [resolveContextRuleIds] optionally
-  /// supplies a per-entry callback resolving the context rule IDs. The
-  /// optional [cancelToken] can be cancelled to abort an in-flight
-  /// request; cancellation surfaces as a [SmartAccountTransactionException] from any
-  /// network step that observes the cancellation between awaits.
+  /// supplies a per-entry callback resolving the context rule IDs.
+  ///
+  /// The optional [cancelToken] follows the cancellation rules of
+  /// [OZTransactionOperations].
   ///
   /// Refuses an authorization entry of the smart account that calls a wallet
   /// mutation function on it; use `adminContractCall` or
@@ -319,14 +354,17 @@ class OZTransactionOperations {
     OZSubmissionMethod? forceMethod,
     OZResolveContextRuleIds? resolveContextRuleIds,
     dio.CancelToken? cancelToken,
-  }) => _contractCallWithIntent(
-    target: target,
-    targetFn: targetFn,
-    targetArgs: targetArgs,
-    mutationIntent: OZMutationIntent.generic,
-    forceMethod: forceMethod,
-    resolveContextRuleIds: resolveContextRuleIds,
-    cancelToken: cancelToken,
+  }) => ozEndCancelledCall(
+    cancelToken,
+    () => _contractCallWithIntent(
+      target: target,
+      targetFn: targetFn,
+      targetArgs: targetArgs,
+      mutationIntent: OZMutationIntent.generic,
+      forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
+      cancelToken: cancelToken,
+    ),
   );
 
   /// Calls [targetFn] on [target] on the admin signing path.
@@ -346,10 +384,10 @@ class OZTransactionOperations {
   /// function name. [targetArgs] is the pre-encoded list of arguments
   /// (defaulting to an empty list). [forceMethod] optionally overrides the
   /// auto-detected submission method. [resolveContextRuleIds] optionally
-  /// supplies a per-entry callback resolving the context rule IDs. The
-  /// optional [cancelToken] can be cancelled to abort an in-flight
-  /// request; cancellation surfaces as a [SmartAccountTransactionException]
-  /// from any network step that observes the cancellation between awaits.
+  /// supplies a per-entry callback resolving the context rule IDs.
+  ///
+  /// The optional [cancelToken] follows the cancellation rules of
+  /// [OZTransactionOperations].
   ///
   /// Throws [SmartAccountInvalidInput] (code 7003) when an authorization entry
   /// of the smart account nests or repeats such a call, has such a call as its
@@ -362,14 +400,17 @@ class OZTransactionOperations {
     OZSubmissionMethod? forceMethod,
     OZResolveContextRuleIds? resolveContextRuleIds,
     dio.CancelToken? cancelToken,
-  }) => _contractCallWithIntent(
-    target: target,
-    targetFn: targetFn,
-    targetArgs: targetArgs,
-    mutationIntent: OZMutationIntent.admin,
-    forceMethod: forceMethod,
-    resolveContextRuleIds: resolveContextRuleIds,
-    cancelToken: cancelToken,
+  }) => ozEndCancelledCall(
+    cancelToken,
+    () => _contractCallWithIntent(
+      target: target,
+      targetFn: targetFn,
+      targetArgs: targetArgs,
+      mutationIntent: OZMutationIntent.admin,
+      forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
+      cancelToken: cancelToken,
+    ),
   );
 
   Future<OZTransactionResult> _contractCallWithIntent({
@@ -381,7 +422,7 @@ class OZTransactionOperations {
     OZResolveContextRuleIds? resolveContextRuleIds,
     dio.CancelToken? cancelToken,
   }) async {
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     await _kit.requireConnected();
 
@@ -415,10 +456,10 @@ class OZTransactionOperations {
   ///
   /// Builds an invocation of the smart account contract that calls the
   /// target on the smart account's behalf. The smart account's authorization
-  /// rules (context rules, signers, policies) apply. The optional
-  /// [cancelToken] can be cancelled to abort an in-flight request;
-  /// cancellation surfaces as a [SmartAccountTransactionException] from any network
-  /// step that observes the cancellation between awaits.
+  /// rules (context rules, signers, policies) apply.
+  ///
+  /// The optional [cancelToken] follows the cancellation rules of
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> executeAndSubmit({
     required String target,
     required String targetFn,
@@ -426,8 +467,27 @@ class OZTransactionOperations {
     OZSubmissionMethod? forceMethod,
     OZResolveContextRuleIds? resolveContextRuleIds,
     dio.CancelToken? cancelToken,
+  }) => ozEndCancelledCall(
+    cancelToken,
+    () => _executeAndSubmit(
+      target: target,
+      targetFn: targetFn,
+      targetArgs: targetArgs,
+      forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
+      cancelToken: cancelToken,
+    ),
+  );
+
+  Future<OZTransactionResult> _executeAndSubmit({
+    required String target,
+    required String targetFn,
+    required List<XdrSCVal> targetArgs,
+    required OZSubmissionMethod? forceMethod,
+    required OZResolveContextRuleIds? resolveContextRuleIds,
+    required dio.CancelToken? cancelToken,
   }) async {
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     final connected = await _kit.requireConnected();
 
@@ -490,9 +550,8 @@ class OZTransactionOperations {
   /// for relayer Mode 1, which lets the relayer supply its own channel
   /// account.
   ///
-  /// The optional [cancelToken] can be cancelled to abort an in-flight
-  /// network request; on cancellation the method throws a
-  /// [SmartAccountTransactionException] wrapping a [dio.DioExceptionType.cancel].
+  /// The optional [cancelToken] follows the cancellation rules of
+  /// [OZTransactionOperations].
   /// Response failures throw [SmartAccountTransactionSimulationFailed] with
   /// diagnostic data. Its reported code is a heuristic selection; see
   /// [SimulateTransactionResponse.reportedContractError] for its limits.
@@ -520,8 +579,27 @@ class OZTransactionOperations {
     OZResolveContextRuleIds? resolveContextRuleIds,
     dio.CancelToken? cancelToken,
     required OZMutationIntent mutationIntent,
+  }) => ozEndCancelledCall(
+    cancelToken,
+    () => _submitWithIntent(
+      hostFunction: hostFunction,
+      auth: auth,
+      forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
+      cancelToken: cancelToken,
+      mutationIntent: mutationIntent,
+    ),
+  );
+
+  Future<OZTransactionResult> _submitWithIntent({
+    required XdrHostFunction hostFunction,
+    required List<XdrSorobanAuthorizationEntry> auth,
+    required OZSubmissionMethod? forceMethod,
+    required OZResolveContextRuleIds? resolveContextRuleIds,
+    required dio.CancelToken? cancelToken,
+    required OZMutationIntent mutationIntent,
   }) async {
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     // Snapshot before the first await so caller mutations cannot diverge from
     // what the guard checks and what gets submitted.
@@ -547,7 +625,7 @@ class OZTransactionOperations {
     final deployer = await _kit.getDeployer();
     final deployerAccount = await _fetchAccount(deployer.accountId);
 
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     final operation = InvokeHostFunctionOperation(
       HostFunction.fromXdr(frozenHostFunction),
@@ -566,7 +644,7 @@ class OZTransactionOperations {
     final simulation = await _simulateInitial(initialTransaction);
     final simulatedAuthEntries = _extractAuthEntries(simulation);
 
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     final signedAuthEntries = await _signSimulationAuthEntries(
       simulatedAuthEntries: simulatedAuthEntries,
@@ -580,6 +658,7 @@ class OZTransactionOperations {
     );
 
     if (signedAuthEntries.isNotEmpty) {
+      ozCheckCancellation(cancelToken);
       try {
         await _kit.credentialManager.updateLastUsed(credentialId);
       } catch (_) {
@@ -594,7 +673,7 @@ class OZTransactionOperations {
       ),
     );
 
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     // why: rebuild against a refreshed deployer-account sequence so the
     // re-simulated transaction reflects the latest sequence number.
@@ -734,7 +813,7 @@ class OZTransactionOperations {
       entryIndex < simulatedAuthEntries.length;
       entryIndex++
     ) {
-      _checkCancellation(cancelToken);
+      ozCheckCancellation(cancelToken);
       final entry = simulatedAuthEntries[entryIndex];
 
       // Pass SOURCE_ACCOUNT entries through unchanged.
@@ -840,6 +919,7 @@ class OZTransactionOperations {
         signingState.authDigestScheme!,
       )).authDigest;
 
+      ozCheckCancellation(cancelToken);
       final authResult = await webauthnProvider.authenticate(
         challenge: authDigest,
         allowCredentials: <WebAuthnAllowCredential>[
@@ -998,10 +1078,8 @@ class OZTransactionOperations {
   /// [SmartAccountTransactionException] when Friendbot funding, balance lookup, or
   /// submission fails. Only valid on testnet — Friendbot is testnet-only.
   ///
-  /// The optional [cancelToken] can be cancelled to abort the operation;
-  /// cancellation is observed before/after each major awaitable step,
-  /// including the Soroban RPC account-visibility poll that follows
-  /// Friendbot funding (see [waitForAccountVisibleToRpc]).
+  /// The optional [cancelToken] follows the cancellation rules of
+  /// [OZTransactionOperations].
   /// Response failures throw [SmartAccountTransactionSimulationFailed] with
   /// diagnostic data. Its reported code is a heuristic selection; see
   /// [SimulateTransactionResponse.reportedContractError] for its limits.
@@ -1009,8 +1087,21 @@ class OZTransactionOperations {
     required String nativeTokenContract,
     OZSubmissionMethod? forceMethod,
     dio.CancelToken? cancelToken,
+  }) => ozEndCancelledCall(
+    cancelToken,
+    () => _fundWallet(
+      nativeTokenContract: nativeTokenContract,
+      forceMethod: forceMethod,
+      cancelToken: cancelToken,
+    ),
+  );
+
+  Future<String> _fundWallet({
+    required String nativeTokenContract,
+    required OZSubmissionMethod? forceMethod,
+    required dio.CancelToken? cancelToken,
   }) async {
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     final connected = await _kit.requireConnected();
 
@@ -1021,7 +1112,7 @@ class OZTransactionOperations {
 
     final tempKeypair = KeyPair.random();
 
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     final funded = await FriendBot.fundTestAccount(tempKeypair.accountId);
     if (!funded) {
@@ -1131,7 +1222,7 @@ class OZTransactionOperations {
     }
     final expirationLedger = ledgerSeq + Util.ledgersPerHour;
 
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     // Check credential addresses and refuse wallet mutations before
     // _convertAndSignAuthEntries signs with the temporary key.
@@ -1210,7 +1301,7 @@ class OZTransactionOperations {
   }
 
   /// Sleeps for [duration] while observing [cancelToken]. Throws via
-  /// [_checkCancellation] when the wait races a cancellation.
+  /// [ozCheckCancellation] when the wait races a cancellation.
   Future<void> _cancellableDelay(
     Duration duration,
     dio.CancelToken? cancelToken,
@@ -1223,14 +1314,14 @@ class OZTransactionOperations {
     // promptly without spinning the event loop hot.
     final end = DateTime.now().add(duration);
     while (DateTime.now().isBefore(end)) {
-      _checkCancellation(cancelToken);
+      ozCheckCancellation(cancelToken);
       final remaining = end.difference(DateTime.now());
       final step = remaining < const Duration(milliseconds: 100)
           ? remaining
           : const Duration(milliseconds: 100);
       await Future<void>.delayed(step);
     }
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
   }
 
   // Private helpers
@@ -1455,7 +1546,7 @@ class OZTransactionOperations {
       transaction.sign(signer, Network(_kit.config.networkPassphrase));
     }
 
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     if (useRelayer) {
       final relayer = _kit.relayerClient;
@@ -1554,7 +1645,7 @@ class OZTransactionOperations {
         hash,
         maxAttempts: 30,
         sleepStrategy: (_) {
-          _checkCancellation(cancelToken);
+          ozCheckCancellation(cancelToken);
           return const Duration(seconds: 3);
         },
       );
@@ -1597,19 +1688,6 @@ class OZTransactionOperations {
   /// and this single-signer pipeline draw nonces from the exact same
   /// generator; see [OZSecureNonce] for the implementation rationale.
   XdrInt64 _generateNonce() => OZSecureNonce.generate();
-
-  /// Throws a [SmartAccountTransactionException] when [cancelToken] has been
-  /// cancelled. Called between long-running awaits in the pipeline so
-  /// callers can abort in flight even when the wrapped network calls
-  /// themselves don't expose cancellation.
-  void _checkCancellation(dio.CancelToken? cancelToken) {
-    if (cancelToken != null && cancelToken.isCancelled) {
-      throw SmartAccountTransactionException.submissionFailed(
-        'Operation cancelled',
-        cause: cancelToken.cancelError,
-      );
-    }
-  }
 
   /// Polls the Soroban RPC until the account identified by [accountId] is
   /// visible as a classic account ledger entry, then returns.
@@ -1654,7 +1732,7 @@ class OZTransactionOperations {
     final deadline = DateTime.now().add(timeout);
     Object? lastError;
     while (true) {
-      _checkCancellation(cancelToken);
+      ozCheckCancellation(cancelToken);
       try {
         final account = await _kit.sorobanServer.getAccount(accountId);
         if (account != null) {
