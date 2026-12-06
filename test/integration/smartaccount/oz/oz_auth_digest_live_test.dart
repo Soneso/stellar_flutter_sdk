@@ -47,6 +47,7 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 import '../../../tests_util.dart';
 import '../../../unit/smartaccount/oz/oz_auth_digest_fixtures.dart';
+import 'oz_indexer_probe.dart';
 
 /// An account build with the spending-limit policy its rules use.
 class _AccountBuild {
@@ -647,6 +648,11 @@ Future<void> _smoke() async {
   final indexer = OZIndexerClient.forNetwork(_network.networkPassphrase);
   expect(indexer, isNotNull, reason: 'testnet must have a default indexer');
   try {
+    final skipReason = await probeTestnetIndexer();
+    if (skipReason != null) {
+      markTestSkipped(skipReason);
+      return;
+    }
     await _awaitIndexed(
       'smoke-indexer-address',
       ed25519Wallet,
