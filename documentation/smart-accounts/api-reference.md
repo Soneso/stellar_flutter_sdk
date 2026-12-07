@@ -1391,7 +1391,7 @@ class OZAddPasskeySignerResult {
 
 Manages multi-signature smart-account operations. Accessed via `kit.multiSignerManager`.
 
-Signatures are collected sequentially in the order supplied via `selectedSigners`. Dismissing a passkey prompt throws `WebAuthnCancelled`; remaining signers are not prompted. Each `OZSelectedSignerPasskey` triggers one WebAuthn authentication prompt; each `OZSelectedSignerWallet` signs via the configured `OZExternalWalletAdapter`; each `OZSelectedSignerEd25519` calls `OZExternalSignerManager.signEd25519AuthDigest(...)` using the signing source registered for that `(verifierAddress, publicKey)` pair. The connected passkey is not added implicitly; include an `OZSelectedSignerPasskey` referencing it when it should sign.
+For each auth entry, every `OZSelectedSignerPasskey` signs first, then every `OZSelectedSignerWallet`, then every `OZSelectedSignerEd25519`, each kind in list order. Dismissing a passkey prompt throws `WebAuthnCancelled`; remaining signers are not prompted. Each `OZSelectedSignerPasskey` triggers one WebAuthn authentication prompt; each `OZSelectedSignerWallet` signs via the configured `OZExternalWalletAdapter`; each `OZSelectedSignerEd25519` calls `OZExternalSignerManager.signEd25519AuthDigest(...)` using the signing source registered for that `(verifierAddress, publicKey)` pair. The connected passkey is not added implicitly; include an `OZSelectedSignerPasskey` referencing it when it should sign.
 
 The code check of [OZTransactionOperations](#oztransactionoperations) runs here too, with the same errors, before the kit asks the first signer.
 

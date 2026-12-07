@@ -1172,7 +1172,7 @@ kit.externalSigners.addEd25519FromRawKey(
 
 ### Signing order and prompts
 
-Signatures are collected in the order `selectedSigners` is supplied. Each `OZSelectedSignerPasskey` triggers one WebAuthn prompt; the SDK passes its `credentialIdBytes` + `transports` as `allowCredentials` so the OS routes to the correct passkey. If a passkey prompt is cancelled, the call fails fast with `WebAuthnCancelled` and remaining signers are not prompted.
+For each auth entry, every `OZSelectedSignerPasskey` signs first, then every `OZSelectedSignerWallet`, then every `OZSelectedSignerEd25519`, each kind in list order. Each `OZSelectedSignerPasskey` triggers one WebAuthn prompt; the SDK passes its `credentialIdBytes` + `transports` as `allowCredentials` so the OS routes to the correct passkey. If a passkey prompt is cancelled, the call fails fast with `WebAuthnCancelled` and remaining signers are not prompted.
 
 ### Add-before-remove (signer set safety)
 
