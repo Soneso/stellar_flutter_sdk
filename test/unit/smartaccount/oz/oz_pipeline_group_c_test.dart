@@ -302,44 +302,27 @@ _harness({
   );
 }
 
-/// Queues the responses one `fundWallet` run consumes: the balance read, the
-/// funding transfer carrying a source-account auth entry, the latest ledger,
-/// the post-signing re-simulation, the send and the poll.
+/// A mock that answers one `fundWallet` run on [_contractB], sending as [hash]
+/// (see [queueFundWalletAnswers]).
 MockSorobanServer _fundWalletMock({required String hash}) {
   final mock = MockSorobanServer();
-  // Every account lookup answers with the account that was requested, so the
-  // temporary keypair fundWallet generates internally resolves.
-  mock.getAccountDefault = () =>
-      Account(mock.getAccountCalls.last, BigInt.from(7));
-
-  final balanceStroops = BigInt.from(1005) * BigInt.from(Util.stroopsPerXlm);
-  mock.simulateResponses.add(
-    _simResponseWithValue(Util.bigIntToI128ScVal(balanceStroops)),
-  );
-  mock.simulateResponses.add(
-    _simResponseWithAuthEntry(
-      entry: _sourceAccountTransferEntry(),
-      minResourceFee: 100,
-    ),
-  );
-  mock.latestLedgerResponses.add(_latestLedger(4000));
-  mock.simulateResponses.add(_simResponseEmpty(minResourceFee: 120));
-  mock.sendResponses.add(_sendPending(hash: hash));
-  mock.pollResponses.add(_txSuccess(ledger: 4100));
+  queueFundWalletAnswers(mock, nativeTokenContract: _contractB, hash: hash);
   return mock;
 }
 
-/// Builds a connected kit over [mock] whose config carries [useUpgradedAuth],
-/// submitting through [relayer] when one is given.
+/// Builds a connected kit over [mock] whose config carries [useUpgradedAuth]
+/// and [network] (testnet by default), submitting through [relayer] when one
+/// is given.
 FakePipelineKit _fundWalletKit({
   required MockSorobanServer mock,
   bool useUpgradedAuth = true,
   RecordingRelayerClient? relayer,
+  Network? network,
 }) {
   return FakePipelineKit(
     config: OZSmartAccountConfig(
       rpcUrl: 'https://soroban-testnet.stellar.org',
-      networkPassphrase: Network.TESTNET.networkPassphrase,
+      networkPassphrase: (network ?? Network.TESTNET).networkPassphrase,
       accountWasmHash:
           '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
       webauthnVerifierAddress: _contractA,
@@ -351,9 +334,15 @@ FakePipelineKit _fundWalletKit({
 }
 
 /// Runs `fundWallet` with Friendbot stubbed out, returning the funded amount.
-Future<String> _runFundWallet(OZTransactionOperations ops) {
+Future<String> _runFundWallet(
+  OZTransactionOperations ops, {
+  OZSubmissionMethod? forceMethod,
+}) {
   return http.runWithClient(
-    () => ops.fundWallet(nativeTokenContract: _contractB),
+    () => ops.fundWallet(
+      nativeTokenContract: _contractB,
+      forceMethod: forceMethod,
+    ),
     () => http_testing.MockClient((request) async => http.Response('{}', 200)),
   );
 }
@@ -1713,9 +1702,13 @@ void main() {
                 )
               : null;
           final result = await http.runWithClient(
-            () => OZTransactionOperations(
-              _fundWalletKit(mock: mock, relayer: relayer?.client),
-            ).fundWalletWithResult(nativeTokenContract: _contractB),
+            () =>
+                OZTransactionOperations(
+                  _fundWalletKit(mock: mock, relayer: relayer?.client),
+                ).fundWalletWithResult(
+                  nativeTokenContract: _contractB,
+                  forceMethod: useRelayer ? OZSubmissionMethod.relayer : null,
+                ),
             () => http_testing.MockClient(
               (request) async => http.Response('{}', 200),
             ),
@@ -1788,6 +1781,58 @@ void main() {
       final ops = OZTransactionOperations(kit);
       await expectLater(
         () => ops.fundWallet(nativeTokenContract: _contractA),
+        throwsA(isA<SmartAccountWalletNotConnected>()),
+      );
+    });
+
+    for (final (name, network) in [
+      ('mainnet', Network.PUBLIC),
+      ('futurenet', Network.FUTURENET),
+    ]) {
+      test('fundWallet_$name refused before any request', () async {
+        final mock = _fundWalletMock(hash: 'unused');
+        final friendbotRequests = <http.BaseRequest>[];
+
+        final error = await http.runWithClient(
+          () => captureError(
+            () => OZTransactionOperations(
+              _fundWalletKit(mock: mock, network: network),
+            ).fundWallet(nativeTokenContract: _contractB),
+          ),
+          () => http_testing.MockClient((request) async {
+            friendbotRequests.add(request);
+            return http.Response('{}', 200);
+          }),
+        );
+
+        expect(
+          error,
+          isA<SmartAccountTransactionSubmissionFailed>()
+              .having((e) => e.code.code, 'code', 5003)
+              .having(
+                (e) => e.message,
+                'message',
+                'Transaction submission failed: fundWallet only works on testnet',
+              ),
+        );
+        expect(friendbotRequests, isEmpty);
+        expect(mock.getAccountCalls, isEmpty);
+        expect(mock.simulateCalls, isEmpty);
+        expect(mock.sendCalls, isEmpty);
+      });
+    }
+
+    test('fundWallet_disconnectedOnMainnet_throwsNotConnected', () async {
+      final kit = _fundWalletKit(
+        mock: MockSorobanServer(),
+        network: Network.PUBLIC,
+      );
+      await kit.disconnect();
+
+      await expectLater(
+        () => OZTransactionOperations(
+          kit,
+        ).fundWallet(nativeTokenContract: _contractB),
         throwsA(isA<SmartAccountWalletNotConnected>()),
       );
     });
@@ -2197,6 +2242,78 @@ void main() {
       expect(relayerHarness.adapter.capturedUrls, isEmpty);
       // RPC path must have been used.
       expect(h.soroban.sendCalls.length, equals(1));
+    });
+
+    for (final forceMethod in <OZSubmissionMethod?>[
+      null,
+      OZSubmissionMethod.rpc,
+      OZSubmissionMethod.relayer,
+    ]) {
+      final relayed = forceMethod == OZSubmissionMethod.relayer;
+      test('fundWallet_relayerConfigured_force=${forceMethod?.name} '
+          'sends through ${relayed ? 'the relayer' : 'RPC'}', () async {
+        const resourceFee = 345;
+        final relayerHarness = buildRelayerHarness();
+        final mock = _fundWalletMock(hash: 'fund-route');
+        mock.simulateResponses[2] = _simResponseEmpty(
+          minResourceFee: resourceFee,
+        );
+
+        final funded = await _runFundWallet(
+          OZTransactionOperations(
+            _fundWalletKit(mock: mock, relayer: relayerHarness.client),
+          ),
+          forceMethod: forceMethod,
+        );
+
+        expect(funded, equals('1000'));
+        if (relayed) {
+          expect(mock.sendCalls, isEmpty);
+          final body =
+              jsonDecode(relayerHarness.adapter.capturedBodies.single!)
+                  as Map<String, dynamic>;
+          expect(body.keys, containsAll(['func', 'auth']));
+        } else {
+          expect(relayerHarness.adapter.capturedUrls, isEmpty);
+          // The temporary account is the first account fundWallet looks up.
+          final tempAccountId = mock.getAccountCalls.first;
+          final sent = mock.sendCalls.single;
+          expect(sent.sourceAccount.accountId, equals(tempAccountId));
+          expect(
+            sent.fee,
+            equals(AbstractTransaction.MIN_BASE_FEE + resourceFee),
+          );
+          expect(
+            KeyPair.fromAccountId(tempAccountId).verify(
+              sent.hash(Network.TESTNET),
+              sent.signatures.single.signature.signature,
+            ),
+            isTrue,
+            reason: 'the temporary account must sign the envelope',
+          );
+        }
+      });
+    }
+
+    test('fundWallet_forceRelayerWithoutRelayer_throwsNotConfigured', () async {
+      final mock = _fundWalletMock(hash: 'unused');
+
+      final error = await captureError(
+        () => _runFundWallet(
+          OZTransactionOperations(_fundWalletKit(mock: mock)),
+          forceMethod: OZSubmissionMethod.relayer,
+        ),
+      );
+
+      expect(
+        error,
+        isA<SmartAccountTransactionSubmissionFailed>().having(
+          (e) => e.message,
+          'message',
+          'Transaction submission failed: Relayer is not configured',
+        ),
+      );
+      expect(mock.sendCalls, isEmpty);
     });
   });
 
@@ -3812,6 +3929,7 @@ void main() {
             OZTransactionOperations(
               _fundWalletKit(mock: mock, relayer: relayerHarness?.client),
             ),
+            forceMethod: relayed ? OZSubmissionMethod.relayer : null,
           );
 
           expect(funded, equals('1000'));

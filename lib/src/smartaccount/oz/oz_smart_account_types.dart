@@ -324,8 +324,10 @@ final class OZExternalSigner extends OZSmartAccountSigner {
 /// Determines how a transaction is submitted to the network.
 ///
 /// By default the SDK uses the relayer when one is configured, otherwise it
-/// submits directly via Soroban RPC. Pass a [OZSubmissionMethod] value as the
-/// `forceMethod` parameter on transaction methods to override this default.
+/// submits directly via Soroban RPC. Wallet funding (`fundWallet` and
+/// `autoFund`) goes through the RPC by default. Pass a [OZSubmissionMethod]
+/// value as the `forceMethod` parameter on transaction methods to override
+/// these defaults.
 ///
 /// Example:
 ///

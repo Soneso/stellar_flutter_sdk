@@ -8,6 +8,8 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart' as dio;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart' as http_testing;
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_cancellation.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
@@ -132,7 +134,9 @@ class _DeploymentHarness {
     OZStorageAdapter? storage,
     KeyPair? deployer,
     bool explicitDeployer = false,
-  }) : deployer = deployer ?? KeyPair.random() {
+    Network? network,
+  }) : deployer = deployer ?? KeyPair.random(),
+       network = network ?? Network.TESTNET {
     provider.registerResponses.add(
       WebAuthnRegistrationResult(
         credentialId: base64Url.decode(base64Url.normalize(_credentialIdB64)),
@@ -145,7 +149,7 @@ class _DeploymentHarness {
     kit = FakePipelineKit(
       config: OZSmartAccountConfig(
         rpcUrl: 'https://rpc.invalid',
-        networkPassphrase: Network.TESTNET.networkPassphrase,
+        networkPassphrase: this.network.networkPassphrase,
         accountWasmHash:
             '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
@@ -162,6 +166,7 @@ class _DeploymentHarness {
   }
 
   final KeyPair deployer;
+  final Network network;
   final provider = RecordingWebAuthnProvider();
   final mock = MockSorobanServer();
   final credentials = StubCredentialManager();
@@ -184,7 +189,7 @@ class _DeploymentHarness {
 
   void confirmSubmitted() {
     mock.sendResponses.add(
-      () => _sendPending(hash: _deploymentHash(mock.sendCalls.last)),
+      () => _sendPending(hash: _deploymentHash(mock.sendCalls.last, network)),
     );
     mock.getTransactionResponses.add(
       () => _confirmedEnvelope(mock.sendCalls.last.toEnvelopeXdrBase64()),
@@ -192,8 +197,8 @@ class _DeploymentHarness {
   }
 }
 
-String _deploymentHash(AbstractTransaction transaction) =>
-    Util.bytesToHex(transaction.hash(Network.TESTNET));
+String _deploymentHash(AbstractTransaction transaction, [Network? network]) =>
+    Util.bytesToHex(transaction.hash(network ?? Network.TESTNET));
 
 GetTransactionResponse _confirmedEnvelope(String envelope) =>
     _txSuccess()..envelopeXdr = envelope;
@@ -1324,6 +1329,133 @@ void main() {
         expect(h.credentials.peek(_credentialIdB64), isNotNull);
         await _expectConnectedSession(h.kit, h.contractId);
       });
+
+      for (final forceMethod in <OZSubmissionMethod?>[
+        null,
+        OZSubmissionMethod.relayer,
+      ]) {
+        final relayed = forceMethod == OZSubmissionMethod.relayer;
+        test('${method}_autoFund_relayerConfigured_force=${forceMethod?.name} '
+            'funds through ${relayed ? 'the relayer' : 'RPC'}', () async {
+          late String deployment;
+          final relayer = buildRelayerHarness(
+            responseForBody: (body) {
+              final request = jsonDecode(body!) as Map<String, dynamic>;
+              if (request['xdr'] == null) {
+                return jsonEncode({'success': true, 'hash': 'fund-relayer'});
+              }
+              final submitted = decodeRelayerTransaction(body);
+              deployment = submitted.toEnvelopeXdrBase64();
+              return jsonEncode({
+                'success': true,
+                'hash': _deploymentHash(submitted),
+              });
+            },
+          );
+          final h = _DeploymentHarness(relayer: relayer.client);
+          if (retry) h.injectPending();
+          h.mock.getTransactionResponses.add(
+            () => _confirmedEnvelope(deployment),
+          );
+          h.mock.getContractDataDefault = _visibleInstanceEntry();
+          queueFundWalletAnswers(
+            h.mock,
+            nativeTokenContract: _contractA,
+            hash: 'fund-rpc',
+          );
+          final friendbotAddresses = <String>[];
+
+          final result = await http.runWithClient(
+            () => retry
+                ? TestWalletOperations(h.kit).deployPendingCredential(
+                    credentialId: _credentialIdB64,
+                    autoFund: true,
+                    nativeTokenContract: _contractA,
+                    forceMethod: forceMethod,
+                  )
+                : TestWalletOperations(h.kit).createWallet(
+                    autoSubmit: true,
+                    autoFund: true,
+                    nativeTokenContract: _contractA,
+                    forceMethod: forceMethod,
+                  ),
+            () => http_testing.MockClient((request) async {
+              friendbotAddresses.add(request.url.queryParameters['addr']!);
+              return http.Response('{}', 200);
+            }),
+          );
+
+          final fund = result is OZCreateWalletResult
+              ? result.fundResult
+              : (result as OZDeployPendingResult).fundResult;
+          expect(fund!.success, isTrue);
+          final bodies = relayer.adapter.capturedBodies
+              .map((body) => jsonDecode(body!) as Map<String, dynamic>)
+              .toList();
+          // The deployment is the first relayer request on both routes.
+          expect(bodies.first.keys, contains('xdr'));
+          if (relayed) {
+            expect(fund.transactionHash, 'fund-relayer');
+            expect(bodies, hasLength(2));
+            expect(bodies.last.keys, containsAll(['func', 'auth']));
+            expect(h.mock.sendCalls, isEmpty);
+          } else {
+            expect(fund.transactionHash, 'fund-rpc');
+            expect(bodies, hasLength(1));
+            expect(
+              h.mock.sendCalls.single.sourceAccount.accountId,
+              friendbotAddresses.single,
+            );
+          }
+        });
+      }
+
+      test(
+        '${method}_autoFund_mainnet_returnsWalletWithFundingError',
+        () async {
+          final h = _DeploymentHarness(network: Network.PUBLIC);
+          if (retry) h.injectPending();
+          h.confirmSubmitted();
+          h.mock.getContractDataDefault = _visibleInstanceEntry();
+          final friendbotRequests = <http.BaseRequest>[];
+
+          final result = await http.runWithClient(
+            () => retry
+                ? TestWalletOperations(h.kit).deployPendingCredential(
+                    credentialId: _credentialIdB64,
+                    autoFund: true,
+                    nativeTokenContract: _contractA,
+                  )
+                : TestWalletOperations(h.kit).createWallet(
+                    autoSubmit: true,
+                    autoFund: true,
+                    nativeTokenContract: _contractA,
+                  ),
+            () => http_testing.MockClient((request) async {
+              friendbotRequests.add(request);
+              return http.Response('{}', 200);
+            }),
+          );
+
+          final fund = result is OZCreateWalletResult
+              ? result.fundResult
+              : (result as OZDeployPendingResult).fundResult;
+          expect(fund!.success, isFalse);
+          expect(fund.transactionHash, isNull);
+          expect(
+            fund.error,
+            isA<SmartAccountTransactionSubmissionFailed>().having(
+              (e) => e.message,
+              'message',
+              'Transaction submission failed: fundWallet only works on testnet',
+            ),
+          );
+          expect(friendbotRequests, isEmpty);
+          // The wallet's own visibility check still runs before the funding.
+          expect(h.mock.getContractDataCalls, hasLength(1));
+          await _expectConnectedSession(h.kit, h.contractId);
+        },
+      );
 
       test('${method}_deleteFailure_keepsConnection', () async {
         final h = _DeploymentHarness();

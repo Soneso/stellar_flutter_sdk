@@ -774,6 +774,70 @@ class MockSorobanServer extends SorobanServer {
   }
 }
 
+/// Queues on [mock] the answers one `fundWallet` run consumes after
+/// Friendbot: account lookups that return the requested account, so the
+/// temporary account resolves; a balance read of 1005 XLM; the transfer
+/// simulation with a source-account entry for `transfer` on
+/// [nativeTokenContract] and a resource fee of 100; the latest ledger 4000;
+/// the re-simulation with a resource fee of 120; the RPC send as [hash]; and
+/// a successful poll at ledger 4100.
+void queueFundWalletAnswers(
+  MockSorobanServer mock, {
+  required String nativeTokenContract,
+  required String hash,
+}) {
+  mock.getAccountDefault = () =>
+      Account(mock.getAccountCalls.last, BigInt.from(7));
+  final balance = Util.bigIntToI128ScVal(
+    BigInt.from(1005) * BigInt.from(Util.stroopsPerXlm),
+  );
+  final transferEntry = XdrSorobanAuthorizationEntry(
+    XdrSorobanCredentials.forSourceAccount(),
+    XdrSorobanAuthorizedInvocation(
+      XdrSorobanAuthorizedFunction.forInvokeContractArgs(
+        XdrInvokeContractArgs(
+          XdrSCAddress.forContractId(nativeTokenContract),
+          'transfer',
+          const <XdrSCVal>[],
+        ),
+      ),
+      const <XdrSorobanAuthorizedInvocation>[],
+    ),
+  );
+  mock.simulateResponses.addAll(<SimulateTransactionResponse>[
+    SimulateTransactionResponse(<String, dynamic>{})
+      ..results = <SimulateTransactionResult>[
+        SimulateTransactionResult(
+          balance.toBase64EncodedXdrString(),
+          <String>[],
+        ),
+      ],
+    SimulateTransactionResponse(<String, dynamic>{})
+      ..results = <SimulateTransactionResult>[
+        SimulateTransactionResult('', <String>[
+          transferEntry.toBase64EncodedXdrString(),
+        ]),
+      ]
+      ..minResourceFee = 100,
+    SimulateTransactionResponse(<String, dynamic>{})
+      ..results = <SimulateTransactionResult>[]
+      ..minResourceFee = 120,
+  ]);
+  mock.latestLedgerResponses.add(
+    GetLatestLedgerResponse(<String, dynamic>{})..sequence = 4000,
+  );
+  mock.sendResponses.add(
+    SendTransactionResponse(<String, dynamic>{})
+      ..hash = hash
+      ..status = SendTransactionResponse.STATUS_PENDING,
+  );
+  mock.pollResponses.add(
+    GetTransactionResponse(<String, dynamic>{})
+      ..status = GetTransactionResponse.STATUS_SUCCESS
+      ..ledger = 4100,
+  );
+}
+
 /// The WASM hash of the stellar-accounts 0.8.0 build, which signs the
 /// preimage digest.
 const String v080AccountWasmHash =

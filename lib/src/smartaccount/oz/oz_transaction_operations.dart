@@ -1112,15 +1112,20 @@ class OZTransactionOperations {
   /// Creates a temporary Stellar keypair, funds it through Friendbot, then
   /// transfers the temporary account's balance (minus a small reserve) to
   /// the smart account via the supplied SEP-41 native-token contract.
-  /// Supports relayer fee sponsoring by converting source-account auth
-  /// entries on the transfer to address credentials carrying the temp
-  /// account's address and signed by the temp keypair;
-  /// [OZSmartAccountConfig.useUpgradedAuth] selects the ADDRESS_V2 or the
-  /// legacy ADDRESS arm.
+  /// Converts source-account auth entries on the transfer to address
+  /// credentials carrying the temp account's address and signed by the temp
+  /// keypair; [OZSmartAccountConfig.useUpgradedAuth] selects the ADDRESS_V2
+  /// or the legacy ADDRESS arm.
+  ///
+  /// The transfer goes through the RPC with the temporary account as source
+  /// and fee payer, also when a relayer is configured, because a relayer
+  /// sponsors only calls from wallet contracts; [forceMethod] overrides the
+  /// route.
   ///
   /// Returns the funded amount as a decimal XLM string. Throws
   /// [SmartAccountTransactionException] when Friendbot funding, balance lookup, or
-  /// submission fails. Only valid on testnet — Friendbot is testnet-only.
+  /// submission fails. Throws [SmartAccountTransactionSubmissionFailed] before
+  /// any request when the kit's network passphrase is not the testnet one.
   ///
   /// The optional [cancelToken] follows the cancellation rules of
   /// [OZTransactionOperations].
@@ -1187,6 +1192,13 @@ class OZTransactionOperations {
     ozCheckCancellation(cancelToken);
 
     final connected = await _kit.requireConnected();
+
+    // Friendbot creates the temporary account on testnet only.
+    if (_kit.config.networkPassphrase != Network.TESTNET.networkPassphrase) {
+      throw SmartAccountTransactionException.submissionFailed(
+        'fundWallet only works on testnet',
+      );
+    }
 
     requireContractAddress(
       nativeTokenContract,
@@ -1361,8 +1373,10 @@ class OZTransactionOperations {
 
     _applySimulationToTransaction(signedTransaction, reSimulation);
 
-    final submissionMethod = ozResolveSubmissionMethod(_kit, forceMethod);
-    final useRelayer = submissionMethod == OZSubmissionMethod.relayer;
+    // A relayer sponsors only calls from wallet contracts and refuses this
+    // transfer from a classic account, so the temporary account pays its own
+    // fee through the RPC unless the caller forces the relayer.
+    final useRelayer = forceMethod == OZSubmissionMethod.relayer;
 
     final result = await _submitOrRelay(
       transaction: signedTransaction,
