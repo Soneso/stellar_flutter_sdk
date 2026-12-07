@@ -287,7 +287,7 @@ An indexer is an optional service that maps credential IDs to contract addresses
 
 Without an indexer, the SDK derives the contract address from the credential ID and the deployer's public key. This works when the deployer keypair is known (including the default deployer). But if a custom deployer was used and the client does not have the deployer keypair, it cannot derive the address.
 
-With an indexer, `connectWallet()` falls back to it when derivation under the configured deployer does not find an on-chain contract -- typically because the passkey was added as a signer to an existing wallet rather than deploying its own. If the indexer reports the passkey on more than one contract, `connectWallet()` returns `OZConnectWalletAmbiguous(candidates: ..., credentialId: ...)` so the app can let the user pick.
+With an indexer, `connectWallet()` falls back to it when derivation under the configured deployer does not find an on-chain contract -- typically because the passkey was added as a signer to an existing wallet rather than deploying its own. If the indexer reports the passkey on more than one contract that is on-chain, `connectWallet()` returns `OZConnectWalletAmbiguous(candidates: ..., credentialId: ...)` so the app can let the user pick.
 
 SDK configuration:
 ```dart

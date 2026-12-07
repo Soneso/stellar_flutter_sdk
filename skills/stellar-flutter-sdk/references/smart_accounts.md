@@ -457,7 +457,7 @@ The instance entry that every connect reads for the on-chain verification also h
 
 ### Tri-state result
 
-`OZConnectWalletResult` is a sealed type with two arms. `OZConnectWalletConnected` means a single contract resolved (kit state set, session saved). `OZConnectWalletAmbiguous` means the indexer reported multiple contracts where the passkey is a signer; kit state is NOT set — let the user pick a contract and reconnect with the chosen `contractId`.
+`OZConnectWalletResult` is a sealed type with two arms. `OZConnectWalletConnected` means a single contract resolved (kit state set, session saved). `OZConnectWalletAmbiguous` means two or more on-chain contracts reported by the indexer have the passkey as a signer; kit state is NOT set — let the user pick a contract and reconnect with the chosen `contractId`.
 
 ```dart
 sealed class OZConnectWalletResult {
@@ -558,7 +558,7 @@ When resolving via `credentialId` (or after WebAuthn) without an explicit `contr
 3. Indexer fallback (if configured): contracts where the passkey is a registered signer.
    - 0 contracts: throws `SmartAccountWalletNotFound`.
    - 1 contract: verify on-chain and return `OZConnectWalletConnected`.
-   - N > 1: return `OZConnectWalletAmbiguous`; kit state is NOT set.
+   - N > 1: keep the contracts that are on-chain; none throws `SmartAccountWalletNotFound`, one returns `OZConnectWalletConnected`, two or more return `OZConnectWalletAmbiguous`; kit state is NOT set.
 
 When an explicit `contractId` is supplied the cascade is bypassed and only on-chain verification runs.
 

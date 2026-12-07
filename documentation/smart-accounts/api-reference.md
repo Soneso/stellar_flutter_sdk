@@ -513,7 +513,7 @@ Connection cascade (when a credential ID is available, either supplied or freshl
 
 1. Storage: a `pending` or `failed` entry supplies its stored contract address, and the kit connects when that contract is on-chain. A `failed` entry without an address, or whose contract is not on-chain, throws `SmartAccountWalletException.notFound` with a hint to retry with `deployPendingCredential` or to call `deleteCredential`.
 2. Deterministic derivation under the configured deployer, with on-chain verification.
-3. Indexer lookup: zero results throw `SmartAccountWalletException.notFound`; one result is verified and returned as `OZConnectWalletConnected`; multiple results are returned as `OZConnectWalletAmbiguous` without setting the connected state.
+3. Indexer lookup: zero results throw `SmartAccountWalletException.notFound`; one result is verified and returned as `OZConnectWalletConnected`; of multiple results, the kit keeps those whose contract is on-chain: none throws `SmartAccountWalletException.notFound`, one is returned as `OZConnectWalletConnected`, two or more are returned as `OZConnectWalletAmbiguous` without setting the connected state.
 
 Every connect checks the code of the wallet in the instance entry it reads to verify the contract, so the check adds no request ([Accepted account builds](README.md#accepted-account-builds)). A session restore does not throw for a refused wallet: it clears the stored session and continues as for a wallet that is not on-chain. It then returns `null` with `prompt: false` and goes on to WebAuthn with `prompt: true`.
 
