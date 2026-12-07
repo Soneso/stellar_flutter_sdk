@@ -46,6 +46,8 @@ class MockOZTransactionOperations extends OZTransactionOperations {
   );
 
   String fundWalletDefault = '100.0000000';
+  OZFundWalletResult? fundResultDefault;
+  void Function()? onFund;
 
   /// Defaults to `XdrSCVal.forVoid()` so call sites that only need to assert
   /// the call happened do not need to wire a richer fixture.
@@ -170,6 +172,26 @@ class MockOZTransactionOperations extends OZTransactionOperations {
       ),
     );
     return executeAndSubmitDefault;
+  }
+
+  @override
+  Future<OZFundWalletResult> fundWalletWithResult({
+    required String nativeTokenContract,
+    OZSubmissionMethod? forceMethod,
+    dio.CancelToken? cancelToken,
+  }) async {
+    onFund?.call();
+    final amount = await fundWallet(
+      nativeTokenContract: nativeTokenContract,
+      forceMethod: forceMethod,
+      cancelToken: cancelToken,
+    );
+    return fundResultDefault ??
+        OZFundWalletResult(
+          success: true,
+          amount: amount,
+          transactionHash: 'funding-hash',
+        );
   }
 
   @override

@@ -88,6 +88,56 @@ void main() {
   }
 
   group('save / get', () {
+    test(
+      'deployment hash crosses save get and update channel payloads',
+      () async {
+        Map<String, Object?>? wire;
+        handler = (call) {
+          final args = (call.arguments as Map).cast<String, Object?>();
+          if (call.method == 'storage.save') {
+            wire = (args['credential'] as Map).cast<String, Object?>();
+            expect(wire!['deploymentTransactionHash'], 'deployment-hash');
+          } else if (call.method == 'storage.update') {
+            final updates = (args['updates'] as Map).cast<String, Object?>();
+            wire!.addAll(updates);
+          } else if (call.method == 'storage.get') {
+            return wire;
+          }
+          return null;
+        };
+        final adapter = newAdapter();
+        await adapter.save(
+          sampleCredential().copyWith(
+            deploymentTransactionHash: 'deployment-hash',
+          ),
+        );
+        expect(
+          (await adapter.get('cred-001'))!.deploymentTransactionHash,
+          'deployment-hash',
+        );
+        await adapter.update(
+          'cred-001',
+          const OZStoredCredentialUpdate(deploymentTransactionHash: 'next'),
+        );
+        expect(
+          (await adapter.get('cred-001'))!.deploymentTransactionHash,
+          'next',
+        );
+        await adapter.update(
+          'cred-001',
+          const OZStoredCredentialUpdate(nickname: 'renamed'),
+        );
+        expect(
+          (await adapter.get('cred-001'))!.deploymentTransactionHash,
+          'next',
+        );
+        wire!.remove('deploymentTransactionHash');
+        expect(
+          (await adapter.get('cred-001'))!.deploymentTransactionHash,
+          isNull,
+        );
+      },
+    );
     test('save round trip marshals credential map', () async {
       final credential = sampleCredential();
       handler = (call) {

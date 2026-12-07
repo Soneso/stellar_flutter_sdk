@@ -229,11 +229,12 @@ abstract class OZWalletCredentialManagerInterface
     bool? backedUp,
   });
 
-  /// Marks the credential's deployment status as `failed` with the supplied
-  /// error message.
-  Future<void> markDeploymentFailed({
+  /// Records a deployment outcome without clearing an older hash when absent.
+  Future<void> recordDeploymentOutcome({
     required String credentialId,
     required String error,
+    required OZCredentialDeploymentStatus status,
+    String? transactionHash,
   });
 
   /// Marks the credential as the primary credential for its contract.

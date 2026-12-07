@@ -1681,6 +1681,89 @@ void main() {
   });
 
   group('fundWallet conversion', () {
+    test('internal funding cancellation is not a funding result', () async {
+      final mock = _fundWalletMock(hash: 'fund-cancel');
+      final cancellation = dio.DioException.requestCancelled(
+        requestOptions: dio.RequestOptions(path: '/poll'),
+        reason: 'cancelled',
+      );
+      mock.pollResponses[0] = cancellation;
+      final error = await http.runWithClient(
+        () => captureError(
+          () => OZTransactionOperations(
+            _fundWalletKit(mock: mock),
+          ).fundWalletWithResult(nativeTokenContract: _contractB),
+        ),
+        () => http_testing.MockClient(
+          (request) async => http.Response('{}', 200),
+        ),
+      );
+      expect(error, cancelledFailure(cancellation));
+    });
+    for (final useRelayer in [false, true]) {
+      test(
+        'internal funding outcome preserves hash when polling throws relayer=$useRelayer',
+        () async {
+          final mock = _fundWalletMock(hash: 'fund-poll-error');
+          final cause = StateError('poll transport failed');
+          mock.pollResponses[0] = cause;
+          final relayer = useRelayer
+              ? buildRelayerHarness(
+                  responseBody: '{"success":true,"hash":"fund-poll-error"}',
+                )
+              : null;
+          final result = await http.runWithClient(
+            () => OZTransactionOperations(
+              _fundWalletKit(mock: mock, relayer: relayer?.client),
+            ).fundWalletWithResult(nativeTokenContract: _contractB),
+            () => http_testing.MockClient(
+              (request) async => http.Response('{}', 200),
+            ),
+          );
+          expect(result.success, isFalse);
+          expect(result.transactionHash, 'fund-poll-error');
+          expect(result.amount, isNull);
+          expect(result.error!.code.code, 5003);
+          expect(result.error!.message, contains('poll transport failed'));
+          expect(result.error!.cause, same(cause));
+          if (useRelayer) {
+            expect(relayer!.adapter.capturedBodies, hasLength(1));
+            final body =
+                jsonDecode(relayer.adapter.capturedBodies.single!)
+                    as Map<String, dynamic>;
+            expect(body.keys, containsAll(['func', 'auth']));
+            expect(mock.sendCalls, isEmpty);
+          }
+        },
+      );
+    }
+    for (final success in [true, false]) {
+      test(
+        'internal funding outcome preserves submission hash success=$success',
+        () async {
+          final mock = _fundWalletMock(hash: 'fund-outcome');
+          if (!success) {
+            mock.pollResponses[0] = GetTransactionResponse({})
+              ..status = GetTransactionResponse.STATUS_FAILED;
+          }
+          final result = await http.runWithClient(
+            () => OZTransactionOperations(
+              _fundWalletKit(mock: mock),
+            ).fundWalletWithResult(nativeTokenContract: _contractB),
+            () => http_testing.MockClient(
+              (request) async => http.Response('{}', 200),
+            ),
+          );
+          expect(result.success, success);
+          expect(result.transactionHash, 'fund-outcome');
+          expect(result.amount, success ? '1000' : isNull);
+          expect(
+            result.error,
+            success ? isNull : isA<SmartAccountTransactionSubmissionFailed>(),
+          );
+        },
+      );
+    }
     test(
       'fundWallet_invalidNativeTokenContract_throwsInvalidAddress',
       () async {
@@ -2371,7 +2454,7 @@ void main() {
       const reason =
           'The confirmed deployment transaction is unavailable (transaction ReportedHash)';
       await expectLater(
-        OZWalletOperations(
+        TestWalletOperations(
           kit,
         ).deployPendingCredential(credentialId: _credentialIdB64),
         throwsA(
@@ -2386,9 +2469,13 @@ void main() {
       );
       expect(
         credentials.peek(_credentialIdB64)!.deploymentStatus,
-        OZCredentialDeploymentStatus.failed,
+        OZCredentialDeploymentStatus.pending,
       );
       expect(credentials.peek(_credentialIdB64)!.deploymentError, reason);
+      expect(
+        credentials.peek(_credentialIdB64)!.deploymentTransactionHash,
+        'ReportedHash',
+      );
       await expectLater(
         kit.requireConnected(),
         throwsA(isA<SmartAccountWalletNotConnected>()),
@@ -2491,6 +2578,8 @@ void main() {
         );
         expect(result.contractId, equals(derived));
         expect(result.signedTransactionXdr, isNotEmpty);
+        expect(result.relayerPayload, isNull);
+        expect(result.fundResult, isNull);
         expect(result.transactionHash, isNull);
         await expectLater(
           kit.requireConnected(),
@@ -2585,9 +2674,9 @@ void main() {
           throwsA(isA<SmartAccountTransactionSimulationFailed>()),
         );
         // Failure must be recorded against the credential.
-        expect(credentials.markedFailures, isNotEmpty);
+        expect(credentials.recordedOutcomes, isNotEmpty);
         expect(
-          credentials.markedFailures.last.credentialId,
+          credentials.recordedOutcomes.last.credentialId,
           equals(_credentialIdB64),
         );
       },

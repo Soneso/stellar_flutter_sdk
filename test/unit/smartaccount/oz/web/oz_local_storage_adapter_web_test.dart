@@ -151,12 +151,36 @@ void main() {
       final adapter = OZLocalStorageAdapter.withStorage(
         storage: _makeFakeStorage(),
       );
-      final cred = _credential();
+      final cred = _credential().copyWith(
+        deploymentTransactionHash: 'deploy-hash',
+      );
+      await adapter.save(_credential());
+      expect(
+        (await adapter.get(cred.credentialId))!.deploymentTransactionHash,
+        isNull,
+      );
       await adapter.save(cred);
       final loaded = await adapter.get(cred.credentialId);
       expect(loaded, isNotNull);
       expect(loaded!.credentialId, cred.credentialId);
       expect(loaded.publicKey, cred.publicKey);
+      expect(loaded.deploymentTransactionHash, 'deploy-hash');
+      await adapter.update(
+        cred.credentialId,
+        const OZStoredCredentialUpdate(nickname: 'renamed'),
+      );
+      expect(
+        (await adapter.get(cred.credentialId))!.deploymentTransactionHash,
+        'deploy-hash',
+      );
+      await adapter.update(
+        cred.credentialId,
+        const OZStoredCredentialUpdate(deploymentTransactionHash: 'next'),
+      );
+      expect(
+        (await adapter.get(cred.credentialId))!.deploymentTransactionHash,
+        'next',
+      );
     });
 
     test('test_save_and_get_session_round_trip', () async {

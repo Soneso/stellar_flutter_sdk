@@ -222,6 +222,9 @@ class OZPlatformStorageAdapter implements OZStorageAdapter {
     if (updates.deploymentStatus != null) {
       map['deploymentStatus'] = updates.deploymentStatus!.name;
     }
+    if (updates.deploymentTransactionHash != null) {
+      map['deploymentTransactionHash'] = updates.deploymentTransactionHash;
+    }
     if (updates.deploymentError != null) {
       map['deploymentError'] = updates.deploymentError;
     }

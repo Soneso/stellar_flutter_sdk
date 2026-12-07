@@ -312,7 +312,7 @@ void main() {
             'a valid per-call override must supersede the invalid config default',
       );
       // The explicit empty override encodes the empty ScMap.
-      final args = _constructorArgs(result.signedTransactionXdr);
+      final args = _constructorArgs(result.signedTransactionXdr!);
       expect(args, hasLength(2));
       expect(
         OZPolicyManager.scValToXdrBytes(args[1]),
@@ -371,7 +371,7 @@ void main() {
 
     test('testCreateWallet_noPolicies_encodesEmptyMap', () async {
       final result = await createWallet();
-      final args = _constructorArgs(result.signedTransactionXdr);
+      final args = _constructorArgs(result.signedTransactionXdr!);
       expect(args, hasLength(2));
       expect(args[0].discriminant, equals(XdrSCValType.SCV_VEC));
       expect(
@@ -387,7 +387,7 @@ void main() {
     test('testCreateWallet_perCallPolicies_reachConstructorArgs', () async {
       final p = _policies(2);
       final result = await createWallet(policies: p);
-      final args = _constructorArgs(result.signedTransactionXdr);
+      final args = _constructorArgs(result.signedTransactionXdr!);
       expect(
         OZPolicyManager.scValToXdrBytes(args[1]),
         equals(_expectedPoliciesBytes(p)),
@@ -399,7 +399,7 @@ void main() {
       () async {
         final p = _policies(1);
         final result = await createWallet(defaultPolicies: p);
-        final args = _constructorArgs(result.signedTransactionXdr);
+        final args = _constructorArgs(result.signedTransactionXdr!);
         expect(
           OZPolicyManager.scValToXdrBytes(args[1]),
           equals(_expectedPoliciesBytes(p)),
@@ -417,7 +417,7 @@ void main() {
         defaultPolicies: configDefault,
       );
       final encoded = OZPolicyManager.scValToXdrBytes(
-        _constructorArgs(result.signedTransactionXdr)[1],
+        _constructorArgs(result.signedTransactionXdr!)[1],
       );
       expect(encoded, equals(_expectedPoliciesBytes(perCall)));
       expect(encoded, isNot(equals(_expectedPoliciesBytes(configDefault))));
@@ -457,7 +457,7 @@ void main() {
         policies: p,
       );
 
-      final args = _constructorArgs(result.signedTransactionXdr);
+      final args = _constructorArgs(result.signedTransactionXdr!);
       expect(
         OZPolicyManager.scValToXdrBytes(args[1]),
         equals(_expectedPoliciesBytes(p)),
@@ -481,7 +481,7 @@ void main() {
       };
 
       final result = await createWallet(policies: reversed);
-      final policiesScVal = _constructorArgs(result.signedTransactionXdr)[1];
+      final policiesScVal = _constructorArgs(result.signedTransactionXdr!)[1];
 
       final entries = policiesScVal.map!;
       expect(entries, hasLength(3));

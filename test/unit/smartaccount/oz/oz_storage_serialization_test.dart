@@ -4,8 +4,46 @@
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_storage_serialization.dart';
+import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 void main() {
+  test('deployment hash survives serialization and partial updates', () async {
+    final old = SerializableCredential.fromJson({
+      'credentialId': 'hash-record',
+      'publicKeyHex': '04aa',
+      'createdAt': 1,
+    }).toStoredCredential();
+    expect(old.deploymentTransactionHash, isNull);
+    final stored = old.applyUpdate(
+      const OZStoredCredentialUpdate(deploymentTransactionHash: 'first'),
+    );
+    final json = stored.toSerializable().toJson();
+    expect(json['deploymentTransactionHash'], 'first');
+    final restored = SerializableCredential.fromJson(json).toStoredCredential();
+    expect(restored.deploymentTransactionHash, 'first');
+    expect(restored, stored);
+    expect(restored.hashCode, stored.hashCode);
+    expect(restored, isNot(old));
+    expect(restored.hashCode, isNot(old.hashCode));
+    final adapter = OZInMemoryStorageAdapter();
+    await adapter.save(restored);
+    await adapter.update(
+      old.credentialId,
+      const OZStoredCredentialUpdate(nickname: 'renamed'),
+    );
+    expect(
+      (await adapter.get(old.credentialId))!.deploymentTransactionHash,
+      'first',
+    );
+    await adapter.update(
+      old.credentialId,
+      const OZStoredCredentialUpdate(deploymentTransactionHash: 'second'),
+    );
+    expect(
+      (await adapter.get(old.credentialId))!.deploymentTransactionHash,
+      'second',
+    );
+  });
   group('_statusFromName via SerializableCredential.toStoredCredential', () {
     test('knownStatus_pending_roundTrips', () {
       final cred = SerializableCredential(

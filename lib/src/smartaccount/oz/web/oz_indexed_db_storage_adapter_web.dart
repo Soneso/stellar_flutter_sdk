@@ -626,6 +626,10 @@ class OZIndexedDBStorageAdapter implements OZStorageAdapter {
       credential.deploymentStatus.name.toJS,
     );
     obj.setProperty(
+      'deploymentTransactionHash'.toJS,
+      credential.deploymentTransactionHash?.toJS,
+    );
+    obj.setProperty(
       'deploymentError'.toJS,
       credential.deploymentError == null
           ? null
@@ -671,6 +675,12 @@ class OZIndexedDBStorageAdapter implements OZStorageAdapter {
       'deploymentStatus'.toJS,
     )).toDart;
     final deploymentStatus = _statusFromName(statusName);
+    final deploymentHashRaw = obj.getProperty<JSAny?>(
+      'deploymentTransactionHash'.toJS,
+    );
+    final deploymentTransactionHash = deploymentHashRaw is JSString
+        ? deploymentHashRaw.toDart
+        : null;
     final deploymentErrorRaw = obj.getProperty<JSAny?>('deploymentError'.toJS);
     final deploymentError = deploymentErrorRaw is JSString
         ? deploymentErrorRaw.toDart
@@ -697,6 +707,7 @@ class OZIndexedDBStorageAdapter implements OZStorageAdapter {
       contractId: contractId,
       deploymentStatus: deploymentStatus,
       deploymentError: deploymentError,
+      deploymentTransactionHash: deploymentTransactionHash,
       createdAt: createdAt,
       lastUsedAt: lastUsedAt,
       nickname: nickname,

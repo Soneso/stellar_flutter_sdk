@@ -10,7 +10,6 @@ import 'package:dio/dio.dart' as dio;
 import 'package:flutter_test/flutter_test.dart' show Matcher, isA, same;
 import 'package:stellar_flutter_sdk/src/account.dart';
 import 'package:stellar_flutter_sdk/src/key_pair.dart';
-import 'package:stellar_flutter_sdk/src/network.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/core/allow_credential.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/core/smart_account_errors.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/core/smart_account_utils.dart';
@@ -20,6 +19,7 @@ import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_smart_account_events.
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_smart_account_types.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_storage_adapter.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_transaction_operations.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_wallet_operations.dart';
 import 'package:stellar_flutter_sdk/src/soroban/soroban_server.dart';
 import 'package:stellar_flutter_sdk/src/transaction.dart';
 import 'package:stellar_flutter_sdk/src/util.dart';
@@ -302,14 +302,14 @@ class StubCredentialManager implements OZWalletCredentialManagerInterface {
 
   Object? createPendingError;
   Object? getCredentialError;
-  Object? markDeploymentFailedError;
+  Object? recordDeploymentOutcomeError;
   Object? deleteCredentialError;
   void Function()? onDeleteCredential;
   Object? setPrimaryError;
 
-  /// Records every `markDeploymentFailed` call so tests can assert on
-  /// failure propagation.
-  final List<({String credentialId, String error})> markedFailures =
+  /// Records every `recordDeploymentOutcome` call so tests can assert on
+  /// outcome propagation.
+  final List<({String credentialId, String error})> recordedOutcomes =
       <({String credentialId, String error})>[];
 
   /// Records every `deleteCredential` call.
@@ -356,17 +356,21 @@ class StubCredentialManager implements OZWalletCredentialManagerInterface {
   }
 
   @override
-  Future<void> markDeploymentFailed({
+  Future<void> recordDeploymentOutcome({
     required String credentialId,
     required String error,
+    required OZCredentialDeploymentStatus status,
+    String? transactionHash,
   }) async {
-    markedFailures.add((credentialId: credentialId, error: error));
-    if (markDeploymentFailedError != null) throw markDeploymentFailedError!;
+    recordedOutcomes.add((credentialId: credentialId, error: error));
+    if (recordDeploymentOutcomeError != null)
+      throw recordDeploymentOutcomeError!;
     final existing = _store[credentialId];
     if (existing != null) {
       _store[credentialId] = existing.copyWith(
-        deploymentStatus: OZCredentialDeploymentStatus.failed,
+        deploymentStatus: status,
         deploymentError: error,
+        deploymentTransactionHash: transactionHash,
       );
     }
   }
@@ -1196,5 +1200,26 @@ class RecordingSessionStorage extends OZInMemoryStorageAdapter {
   Future<void> saveSession(OZStoredSession session) async {
     onSave?.call();
     _recordedSession = session;
+  }
+}
+
+/// Wallet operations whose polling and visibility waits advance a fake clock.
+class TestWalletOperations extends OZWalletOperations {
+  TestWalletOperations(OZSmartAccountWalletKitInterface kit)
+    : this._(kit, _PipelineClock());
+
+  TestWalletOperations._(
+    OZSmartAccountWalletKitInterface kit,
+    _PipelineClock clock,
+  ) : super.withTiming(kit, now: clock.now, delay: clock.delay);
+}
+
+class _PipelineClock {
+  DateTime _now = DateTime.utc(2026);
+
+  DateTime now() => _now;
+
+  Future<void> delay(Duration duration) async {
+    _now = _now.add(duration);
   }
 }

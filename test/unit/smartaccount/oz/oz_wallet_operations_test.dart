@@ -35,6 +35,91 @@ OZSmartAccountConfig _configWithoutProvider({String? indexerUrl}) {
 }
 
 void main() {
+  test('deployment result equality includes carriers and funding outcomes', () {
+    final payload = OZRelayerDeploymentPayload(func: 'func', auth: ['auth']);
+    final samePayload = OZRelayerDeploymentPayload(
+      func: 'func',
+      auth: ['auth'],
+    );
+    final error = SmartAccountTransactionSubmissionFailed('funding failed');
+    final fund = OZFundWalletResult(
+      success: false,
+      transactionHash: 'fund',
+      error: error,
+    );
+    final sameFund = OZFundWalletResult(
+      success: false,
+      transactionHash: 'fund',
+      error: SmartAccountTransactionSubmissionFailed('funding failed'),
+    );
+    expect(payload, samePayload);
+    expect(payload.hashCode, samePayload.hashCode);
+    expect(fund, sameFund);
+    expect(fund.hashCode, sameFund.hashCode);
+    for (final other in [
+      OZFundWalletResult(success: false, error: error),
+      OZFundWalletResult(
+        success: false,
+        transactionHash: 'fund',
+        error: SmartAccountTransactionTimeout(message: 'funding failed'),
+      ),
+      OZFundWalletResult(
+        success: false,
+        transactionHash: 'fund',
+        error: SmartAccountTransactionException.submissionFailed('other'),
+      ),
+      const OZFundWalletResult(
+        success: true,
+        amount: '10',
+        transactionHash: 'fund',
+      ),
+    ]) {
+      expect(fund, isNot(other));
+      expect(fund.hashCode, isNot(other.hashCode));
+    }
+    Object result(
+      bool retry,
+      OZRelayerDeploymentPayload? carrier,
+      OZFundWalletResult? funding,
+    ) => retry
+        ? OZDeployPendingResult(
+            contractId: 'contract',
+            signedTransactionXdr: carrier == null ? 'xdr' : null,
+            relayerPayload: carrier,
+            fundResult: funding,
+          )
+        : OZCreateWalletResult(
+            credentialId: 'credential',
+            contractId: 'contract',
+            publicKey: Uint8List(65),
+            signedTransactionXdr: carrier == null ? 'xdr' : null,
+            relayerPayload: carrier,
+            fundResult: funding,
+          );
+    for (final retry in [false, true]) {
+      final a = result(retry, payload, fund);
+      final b = result(retry, samePayload, sameFund);
+      expect(a, b);
+      expect(a.hashCode, b.hashCode);
+      for (final other in [
+        result(retry, null, fund),
+        result(retry, payload, null),
+        result(
+          retry,
+          OZRelayerDeploymentPayload(func: 'other', auth: ['auth']),
+          fund,
+        ),
+        result(
+          retry,
+          OZRelayerDeploymentPayload(func: 'func', auth: ['other']),
+          fund,
+        ),
+      ]) {
+        expect(a, isNot(other));
+        expect(a.hashCode, isNot(other.hashCode));
+      }
+    }
+  });
   test('stored contract mismatch omits a secret seed', () async {
     final input = KeyPair.random().secretSeed;
     final kit = FakePipelineKit();

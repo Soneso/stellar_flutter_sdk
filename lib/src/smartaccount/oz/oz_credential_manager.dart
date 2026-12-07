@@ -24,6 +24,7 @@ import 'oz_storage_adapter.dart';
 ///
 /// - `pending` -> deploy success -> credential DELETED from storage
 /// - `pending` -> deploy failure -> `failed` (with `deploymentError` set)
+/// - Uncertain confirmation -> `pending` (with error and transaction hash)
 /// - `pending` -> sync discovers contract on-chain -> credential DELETED
 /// - `failed` -> [deleteCredential] -> credential DELETED from storage
 ///
@@ -177,19 +178,17 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
     return credential;
   }
 
-  /// Marks a credential as failed deployment.
+  /// Records the deployment outcome and retains an older hash when none is supplied.
   ///
-  /// Updates the credential's deployment status to `failed` and records the
-  /// supplied [error] message. Marked [internal] because failure marking is
-  /// driven by the wallet-operations layer, not by consumer code.
-  ///
-  /// Throws [SmartAccountCredentialNotFound] when the credential does not exist and
-  /// [SmartAccountStorageWriteFailed] when the update fails.
+  /// Throws [SmartAccountCredentialNotFound] when the credential does not exist
+  /// and [SmartAccountStorageWriteFailed] when the update fails.
   @override
   @internal
-  Future<void> markDeploymentFailed({
+  Future<void> recordDeploymentOutcome({
     required String credentialId,
     required String error,
+    required OZCredentialDeploymentStatus status,
+    String? transactionHash,
   }) async {
     final existing = await _storage.get(credentialId);
     if (existing == null) {
@@ -197,8 +196,9 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
     }
 
     final update = OZStoredCredentialUpdate(
-      deploymentStatus: OZCredentialDeploymentStatus.failed,
+      deploymentStatus: status,
       deploymentError: error,
+      deploymentTransactionHash: transactionHash,
     );
 
     try {

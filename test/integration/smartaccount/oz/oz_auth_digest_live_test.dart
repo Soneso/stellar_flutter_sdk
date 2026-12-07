@@ -4,7 +4,7 @@
 
 // Live gate for signing on OpenZeppelin stellar-accounts wallets on testnet.
 //
-// Every case deploys a wallet of its own from a Friendbot-funded deployer,
+// Signing cases deploy a wallet of their own from a Friendbot-funded deployer,
 // with one signer on the Default rule, and funds it with native asset through
 // the asset contract before it signs. A case passes only when the network
 // accepts the signatures the SDK produced, so a passing transfer proves that
@@ -64,7 +64,7 @@ const String _webauthnVerifier =
 const String _ed25519Verifier =
     'CAW2Z46INPO5VIJEILMYSSEOLBVJIIII5GOE3TN5EUURSRM2FJCF7AJ6';
 const String _relayerUrl =
-    'https://smart-account-relayer-proxy.soneso.workers.dev';
+    'https://smart-account-relayer-proxy-next.soneso.workers.dev';
 
 const String _v080WasmHash =
     'c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1';
@@ -103,6 +103,51 @@ final Network _network = Network.TESTNET;
 final Random _random = Random.secure();
 
 void main() {
+  test(
+    'shared default deployer through v0.11.0 relayer',
+    timeout: _liveTimeout,
+    () async {
+      final kit = _kit(
+        _v080,
+        null,
+        webauthnProvider: _SoftwareP256WebAuthnProvider(),
+        relayerUrl: _relayerUrl,
+      );
+      try {
+        final created = await kit.walletOperations.createWallet(
+          autoSubmit: true,
+        );
+        expect(created.transactionHash, isNotEmpty);
+        expect(created.signedTransactionXdr, isNull);
+        expect(created.relayerPayload, isNotNull);
+        final instance = await kit.walletOperations.waitForContractVisibleToRpc(
+          created.contractId,
+          null,
+        );
+        expect(
+          Util.bytesToHex(
+            instance
+                .ledgerEntryDataXdr
+                .contractData!
+                .val
+                .instance!
+                .executable
+                .wasmHash!
+                .hash,
+          ),
+          _v080WasmHash,
+        );
+        _result(
+          'shared-relayer-deploy',
+          _v080,
+          created.contractId,
+          hash: created.transactionHash,
+        );
+      } finally {
+        await kit.close();
+      }
+    },
+  );
   // 0.8.0 cases
 
   test('v080 case A', timeout: _liveTimeout, () => _caseA(_v080));
@@ -609,10 +654,9 @@ Future<void> _smoke() async {
     await passkeyKit.close();
   }
 
-  // An Ed25519 wallet deployed through the relayer and one transfer through
-  // it.
+  // The proxy sponsors only passkey wallet deployments, so this Ed25519 wallet
+  // deploys through the RPC and its transfer runs through the relayer.
   final ed25519Kit = _kit(_v080, deployer, relayerUrl: _relayerUrl);
-  final relayer = OZRelayerClient(_relayerUrl);
   final String ed25519Wallet;
   try {
     final publicKey = ed25519Kit.externalSigners.addEd25519FromRawKey(
@@ -621,7 +665,7 @@ Future<void> _smoke() async {
     );
     ed25519Wallet = await _deployWallet(deployer, _v080, <OZSmartAccountSigner>[
       OZExternalSigner(_ed25519Verifier, publicKey),
-    ], relayer: relayer);
+    ]);
     await ed25519Kit.walletOperations.connectToContract(ed25519Wallet);
     await ed25519Kit.transactionOperations.fundWallet(
       nativeTokenContract: _nativeAssetContract(),
@@ -639,7 +683,6 @@ Future<void> _smoke() async {
     );
     _requireSuccess('smoke-relayer-transfer', _v080, ed25519Wallet, transfer);
   } finally {
-    await relayer.close();
     await ed25519Kit.close();
   }
 
@@ -826,7 +869,7 @@ String _nativeAssetContract() {
 
 OZSmartAccountKit _kit(
   _AccountBuild build,
-  KeyPair deployer, {
+  KeyPair? deployer, {
   WebAuthnProvider? webauthnProvider,
   String? relayerUrl,
   Map<String, OZAuthDigestScheme>? authDigestSchemes,
@@ -852,14 +895,13 @@ OZSmartAccountKit _kit(
 );
 
 /// Deploys a wallet of [build] whose Default rule holds [signers], from
-/// [deployer] with a random salt, directly or through [relayer], and returns
+/// [deployer] with a random salt, through the RPC, and returns
 /// its address once it is confirmed.
 Future<String> _deployWallet(
   KeyPair deployer,
   _AccountBuild build,
-  List<OZSmartAccountSigner> signers, {
-  OZRelayerClient? relayer,
-}) async {
+  List<OZSmartAccountSigner> signers,
+) async {
   final salt = _randomBytes(32);
   final deployerAddress = Address.forAccountId(deployer.accountId);
   final hostFunction = CreateContractWithConstructorHostFunction(
@@ -884,7 +926,6 @@ Future<String> _deployWallet(
         .setMaxOperationFee(AbstractTransaction.MIN_BASE_FEE)
         .addOperation(InvokeHostFunctionOperation(hostFunction))
         .addMemo(Memo.none())
-        // The relayer refuses transactions valid for more than 60 seconds.
         .addPreconditions(
           TransactionPreconditions()
             ..timeBounds = TimeBounds(
@@ -912,39 +953,17 @@ Future<String> _deployWallet(
     final auth = simulation.getSorobanAuth();
     if (auth != null) transaction.setSorobanAuth(auth);
 
-    final String hash;
-    if (relayer == null) {
-      transaction.addResourceFee(minResourceFee!);
-      transaction.sign(deployer, _network);
-      final sent = await server.sendTransaction(transaction);
-      expect(
-        sent.hash,
-        isNotNull,
-        reason:
-            'the deployment of $walletId must be accepted, got: '
-            '${sent.status} ${sent.error?.message} ${sent.errorResultXdr}',
-      );
-      hash = sent.hash!;
-    } else {
-      // The relayer wraps the transaction in a fee bump, so its own fee is
-      // the resource fee.
-      transaction.fee = minResourceFee!;
-      transaction.sign(deployer, _network);
-      final response = await relayer.sendXdr(transaction.toEnvelopeXdr());
-      expect(
-        response.success,
-        isTrue,
-        reason:
-            'the relayer must accept the deployment of $walletId, got: '
-            '${response.error}',
-      );
-      expect(
-        response.hash,
-        isNotNull,
-        reason: 'the relayer must report the deployment hash',
-      );
-      hash = response.hash!;
-    }
+    transaction.addResourceFee(minResourceFee!);
+    transaction.sign(deployer, _network);
+    final sent = await server.sendTransaction(transaction);
+    expect(
+      sent.hash,
+      isNotNull,
+      reason:
+          'the deployment of $walletId must be accepted, got: '
+          '${sent.status} ${sent.error?.message} ${sent.errorResultXdr}',
+    );
+    final hash = sent.hash!;
     final confirmed = await server.pollTransaction(hash, maxAttempts: 60);
     expect(
       confirmed.status,
@@ -953,10 +972,7 @@ Future<String> _deployWallet(
           'the deployment $hash of $walletId must succeed, got: '
           '${confirmed.status}',
     );
-    print(
-      'RESULT case=deploy build=${build.label} wallet=$walletId tx=$hash'
-      '${relayer != null ? ' via=relayer' : ''}',
-    );
+    print('RESULT case=deploy build=${build.label} wallet=$walletId tx=$hash');
   } finally {
     server.close();
   }

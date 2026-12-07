@@ -38,6 +38,49 @@ import 'oz_submission_routing.dart';
 import 'oz_transaction_timeout.dart';
 import 'oz_validation.dart';
 
+/// Outcome of funding a deployed wallet, separate from its deployment.
+class OZFundWalletResult {
+  /// Constructs a funding outcome. Failed outcomes carry [error]; successful
+  /// outcomes carry the decimal XLM [amount].
+  const OZFundWalletResult({
+    required this.success,
+    this.amount,
+    this.transactionHash,
+    this.error,
+  });
+
+  /// Whether funding succeeded.
+  final bool success;
+
+  /// Decimal XLM amount, present only on success.
+  final String? amount;
+
+  /// Non-empty funding transaction hash when submission returned one.
+  final String? transactionHash;
+
+  /// Funding failure, present only on failure.
+  final SmartAccountException? error;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is OZFundWalletResult &&
+          success == other.success &&
+          amount == other.amount &&
+          transactionHash == other.transactionHash &&
+          error?.code == other.error?.code &&
+          error?.message == other.error?.message;
+
+  @override
+  int get hashCode => Object.hash(
+    success,
+    amount,
+    transactionHash,
+    error?.code,
+    error?.message,
+  );
+}
+
 /// Result of a transaction submission and polling operation.
 ///
 /// Contains the outcome of a transaction after it has been submitted to the
@@ -1088,19 +1131,58 @@ class OZTransactionOperations {
     required String nativeTokenContract,
     OZSubmissionMethod? forceMethod,
     dio.CancelToken? cancelToken,
-  }) => ozEndCancelledCall(
-    cancelToken,
-    () => _fundWallet(
+  }) => ozEndCancelledCall(cancelToken, () async {
+    final result = await _fundWallet(
       nativeTokenContract: nativeTokenContract,
       forceMethod: forceMethod,
       cancelToken: cancelToken,
-    ),
-  );
+    );
+    if (!result.success) throw result.error!;
+    return result.amount!;
+  });
 
-  Future<String> _fundWallet({
+  /// Preserves SDK funding errors and wraps other causes with submission code 5003.
+  @internal
+  static SmartAccountException fundingError(Object cause) =>
+      cause is SmartAccountException
+      ? cause
+      : SmartAccountTransactionException.submissionFailed(
+          'Wallet funding failed: $cause',
+          cause: cause,
+        );
+
+  /// Funds a wallet while retaining the submission hash on failure.
+  @internal
+  Future<OZFundWalletResult> fundWalletWithResult({
+    required String nativeTokenContract,
+    OZSubmissionMethod? forceMethod,
+    dio.CancelToken? cancelToken,
+  }) async {
+    String? transactionHash;
+    try {
+      final result = await _fundWallet(
+        nativeTokenContract: nativeTokenContract,
+        forceMethod: forceMethod,
+        cancelToken: cancelToken,
+        onSubmitted: (hash) => transactionHash = hash,
+      );
+      ozCheckCancellation(cancelToken);
+      return result;
+    } catch (e) {
+      ozCheckCancellation(cancelToken, e);
+      return OZFundWalletResult(
+        success: false,
+        transactionHash: transactionHash,
+        error: fundingError(e),
+      );
+    }
+  }
+
+  Future<OZFundWalletResult> _fundWallet({
     required String nativeTokenContract,
     required OZSubmissionMethod? forceMethod,
     required dio.CancelToken? cancelToken,
+    void Function(String)? onSubmitted,
   }) async {
     ozCheckCancellation(cancelToken);
 
@@ -1290,15 +1372,24 @@ class OZTransactionOperations {
       useRelayer: useRelayer,
       emitEvents: false,
       cancelToken: cancelToken,
+      onSubmitted: onSubmitted,
     );
 
     if (!result.success) {
-      throw SmartAccountTransactionException.submissionFailed(
-        'Funding transaction failed: ${result.error ?? 'unknown error'}',
+      return OZFundWalletResult(
+        success: false,
+        transactionHash: result.hash?.isNotEmpty == true ? result.hash : null,
+        error: SmartAccountTransactionException.submissionFailed(
+          'Funding transaction failed: ${result.error ?? 'unknown error'}',
+        ),
       );
     }
 
-    return _formatXlmString(transferStroops);
+    return OZFundWalletResult(
+      success: true,
+      amount: _formatXlmString(transferStroops),
+      transactionHash: result.hash?.isNotEmpty == true ? result.hash : null,
+    );
   }
 
   /// Sleeps for [duration] while observing [cancelToken]. Throws via
@@ -1540,6 +1631,7 @@ class OZTransactionOperations {
     required bool useRelayer,
     bool emitEvents = true,
     dio.CancelToken? cancelToken,
+    void Function(String)? onSubmitted,
   }) async {
     final hasSourceAuth = _shouldUseRelayerMode2(signedAuthEntries);
 
@@ -1571,6 +1663,9 @@ class OZTransactionOperations {
         );
       }
 
+      if (relayerResponse.hash?.isNotEmpty == true) {
+        onSubmitted?.call(relayerResponse.hash!);
+      }
       if (emitEvents && relayerResponse.hash != null) {
         _kit.events.emit(
           OZSmartAccountEventTransactionSubmitted(
@@ -1601,6 +1696,9 @@ class OZTransactionOperations {
       );
     }
 
+    if (sendResult.hash?.isNotEmpty == true) {
+      onSubmitted?.call(sendResult.hash!);
+    }
     final status = sendResult.status;
     if (status == SendTransactionResponse.STATUS_ERROR) {
       return OZTransactionResult(

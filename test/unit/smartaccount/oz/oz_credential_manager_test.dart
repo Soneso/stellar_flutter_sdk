@@ -85,9 +85,27 @@ void main() {
         publicKey: _testPublicKey(),
         contractId: _contractB,
       );
-      await ctx.manager.markDeploymentFailed(
+      await ctx.manager.recordDeploymentOutcome(
+        status: OZCredentialDeploymentStatus.failed,
         credentialId: 'cred-failed',
         error: 'Insufficient balance',
+      );
+      await ctx.manager.recordDeploymentOutcome(
+        credentialId: 'cred-pending',
+        error: 'Confirmation unavailable',
+        status: OZCredentialDeploymentStatus.pending,
+        transactionHash: 'pending-hash',
+      );
+      await ctx.manager.recordDeploymentOutcome(
+        credentialId: 'cred-failed',
+        error: 'Failed on-chain',
+        status: OZCredentialDeploymentStatus.failed,
+        transactionHash: 'failed-hash',
+      );
+      await ctx.manager.recordDeploymentOutcome(
+        status: OZCredentialDeploymentStatus.failed,
+        credentialId: 'cred-failed',
+        error: 'Retry rejected',
       );
 
       final pending = await ctx.manager.getPendingCredentials();
@@ -97,6 +115,14 @@ void main() {
 
       final failed = pending.firstWhere((c) => c.credentialId == 'cred-failed');
       expect(failed.deploymentStatus, OZCredentialDeploymentStatus.failed);
+      expect(failed.deploymentTransactionHash, 'failed-hash');
+      expect(failed.deploymentError, 'Retry rejected');
+      final uncertain = pending.firstWhere(
+        (c) => c.credentialId == 'cred-pending',
+      );
+      expect(uncertain.deploymentStatus, OZCredentialDeploymentStatus.pending);
+      expect(uncertain.deploymentTransactionHash, 'pending-hash');
+      expect(uncertain.deploymentError, 'Confirmation unavailable');
     });
 
     test('returns an empty list when no pending credentials exist', () async {
@@ -660,13 +686,14 @@ void main() {
     );
   });
 
-  group('OZCredentialManager.markDeploymentFailed fault injection', () {
+  group('OZCredentialManager.recordDeploymentOutcome fault injection', () {
     test(
       'credential not found throws SmartAccountCredentialNotFound',
       () async {
         final ctx = _newKitWithManager();
         await expectLater(
-          ctx.manager.markDeploymentFailed(
+          ctx.manager.recordDeploymentOutcome(
+            status: OZCredentialDeploymentStatus.failed,
             credentialId: 'missing-cred',
             error: 'some error',
           ),
@@ -691,7 +718,8 @@ void main() {
         final manager = OZCredentialManager(kit);
 
         await expectLater(
-          manager.markDeploymentFailed(
+          manager.recordDeploymentOutcome(
+            status: OZCredentialDeploymentStatus.failed,
             credentialId: 'fault-cred',
             error: 'deploy failed',
           ),
@@ -716,7 +744,8 @@ void main() {
         final manager = OZCredentialManager(kit);
 
         await expectLater(
-          manager.markDeploymentFailed(
+          manager.recordDeploymentOutcome(
+            status: OZCredentialDeploymentStatus.failed,
             credentialId: 'fault-generic',
             error: 'deploy failed',
           ),

@@ -16,7 +16,7 @@ import '../core/smart_account_errors.dart';
 /// [pending] disappears from storage once its smart-account contract has
 /// been deployed.
 enum OZCredentialDeploymentStatus {
-  /// Credential created but smart account contract not yet deployed.
+  /// Credential created but smart account deployment not yet confirmed.
   pending,
 
   /// Deployment transaction failed.
@@ -42,6 +42,7 @@ class OZStoredCredential {
     this.contractId,
     this.deploymentStatus = OZCredentialDeploymentStatus.pending,
     this.deploymentError,
+    this.deploymentTransactionHash,
     int? createdAt,
     this.lastUsedAt,
     this.nickname,
@@ -67,8 +68,11 @@ class OZStoredCredential {
   /// Current deployment status of the smart account contract.
   final OZCredentialDeploymentStatus deploymentStatus;
 
-  /// Error message captured when deployment failed.
+  /// Error message captured when deployment failed or confirmation is uncertain.
   final String? deploymentError;
+
+  /// Transaction hash recorded at the deployment outcome, when known.
+  final String? deploymentTransactionHash;
 
   /// Timestamp (milliseconds since epoch) when this credential was created.
   final int createdAt;
@@ -114,6 +118,7 @@ class OZStoredCredential {
     bool setContractId = false,
     OZCredentialDeploymentStatus? deploymentStatus,
     String? deploymentError,
+    String? deploymentTransactionHash,
     bool setDeploymentError = false,
     int? createdAt,
     int? lastUsedAt,
@@ -133,6 +138,8 @@ class OZStoredCredential {
       publicKey: publicKey ?? this.publicKey,
       contractId: setContractId ? contractId : (contractId ?? this.contractId),
       deploymentStatus: deploymentStatus ?? this.deploymentStatus,
+      deploymentTransactionHash:
+          deploymentTransactionHash ?? this.deploymentTransactionHash,
       deploymentError: setDeploymentError
           ? deploymentError
           : (deploymentError ?? this.deploymentError),
@@ -154,6 +161,7 @@ class OZStoredCredential {
   OZStoredCredential applyUpdate(OZStoredCredentialUpdate updates) => copyWith(
     deploymentStatus: updates.deploymentStatus,
     deploymentError: updates.deploymentError,
+    deploymentTransactionHash: updates.deploymentTransactionHash,
     contractId: updates.contractId,
     lastUsedAt: updates.lastUsedAt,
     nickname: updates.nickname,
@@ -172,6 +180,8 @@ class OZStoredCredential {
     if (contractId != other.contractId) return false;
     if (deploymentStatus != other.deploymentStatus) return false;
     if (deploymentError != other.deploymentError) return false;
+    if (deploymentTransactionHash != other.deploymentTransactionHash)
+      return false;
     if (createdAt != other.createdAt) return false;
     if (lastUsedAt != other.lastUsedAt) return false;
     if (nickname != other.nickname) return false;
@@ -189,6 +199,7 @@ class OZStoredCredential {
     result = 31 * result + (contractId?.hashCode ?? 0);
     result = 31 * result + deploymentStatus.hashCode;
     result = 31 * result + (deploymentError?.hashCode ?? 0);
+    result = 31 * result + (deploymentTransactionHash?.hashCode ?? 0);
     result = 31 * result + createdAt.hashCode;
     result = 31 * result + (lastUsedAt?.hashCode ?? 0);
     result = 31 * result + (nickname?.hashCode ?? 0);
@@ -282,6 +293,7 @@ class OZStoredCredentialUpdate {
   const OZStoredCredentialUpdate({
     this.deploymentStatus,
     this.deploymentError,
+    this.deploymentTransactionHash,
     this.contractId,
     this.lastUsedAt,
     this.nickname,
@@ -293,6 +305,9 @@ class OZStoredCredentialUpdate {
 
   final OZCredentialDeploymentStatus? deploymentStatus;
   final String? deploymentError;
+
+  /// Transaction hash recorded at the deployment outcome, when known.
+  final String? deploymentTransactionHash;
   final String? contractId;
   final int? lastUsedAt;
   final String? nickname;

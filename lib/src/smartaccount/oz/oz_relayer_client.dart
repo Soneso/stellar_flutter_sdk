@@ -254,9 +254,9 @@ class OZRelayerClient {
   /// Submits a complete signed transaction envelope.
   ///
   /// Use this for transactions that require source-account authorization
-  /// (e.g. deployment). The relayer fee-bumps the signed transaction,
-  /// preserving the inner signature. All failures are surfaced in the
-  /// returned [OZRelayerResponse]; this method does not throw.
+  /// (e.g. deployment with a custom deployer). The relayer fee-bumps the
+  /// signed transaction, preserving the inner signature. All failures are
+  /// surfaced in the returned [OZRelayerResponse]; this method does not throw.
   ///
   /// The optional [perRequestTimeoutMs] overrides the client-level default
   /// timeout for this request only.

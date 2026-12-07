@@ -307,9 +307,10 @@ class OZSmartAccountConfig {
   ///
   /// When `null` a deterministic deployer is derived from
   /// `SHA256("openzeppelin-smart-account-kit")`. Production apps typically
-  /// use a custom deployer for attribution and traceability. The deployer
-  /// only pays for deployment transactions; it does not control user
-  /// wallets.
+  /// use a custom deployer for attribution and traceability. A custom deployer
+  /// supplies the deployment sequence and pays fees on the RPC route. The
+  /// shared default signs only the deployment authorization and needs a relayer
+  /// for automatic submission. Neither controls user wallets.
   final KeyPair? deployerKeypair;
 
   /// Session expiry time in milliseconds. Sessions enable silent
@@ -454,10 +455,10 @@ class OZSmartAccountConfig {
   /// Derives an Ed25519 keypair from
   /// `SHA-256("openzeppelin-smart-account-kit")`. The seed string is fixed
   /// by the contract spec so the resulting account ID is reproducible and
-  /// recognisable on-chain. The deployer only pays deployment fees and does
-  /// not control user wallets. Suitable for testing and simple deployments;
-  /// production apps typically use a custom deployer for attribution and
-  /// traceability.
+  /// recognisable on-chain. The shared deployer signs only the deployment
+  /// authorization entry and requires a relayer for automatic submission.
+  /// It never supplies the deployment transaction sequence or fees and does
+  /// not control user wallets.
   ///
   /// Throws [SmartAccountConfigurationException] if seed generation fails.
   static Future<KeyPair> createDefaultDeployer() async {
@@ -477,6 +478,11 @@ class OZSmartAccountConfig {
       );
     }
   }
+
+  /// Recognizes the shared deployer by its resolved account identity.
+  @internal
+  static Future<bool> isSharedDeployer(KeyPair deployer) async =>
+      deployer.accountId == (await createDefaultDeployer()).accountId;
 
   /// Returns a [OZSmartAccountConfigBuilder] for fluent construction. See the
   /// class-level doc for a usage example.
