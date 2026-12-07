@@ -77,6 +77,8 @@ Context-rule IDs and on-chain signer/policy IDs are plain Dart `int` (the contra
 
 Runs a WebAuthn registration ceremony, persists the credential locally, emits a `CredentialCreated` event, then submits the on-chain `add_signer` call. Requires `webauthnProvider` in config (throws `WebAuthnNotSupported` otherwise).
 
+Provider `WebAuthnException`s pass through unchanged, including `WebAuthnCancelled` when the user dismisses the registration prompt. Other registration failures throw `WebAuthnRegistrationFailed`.
+
 ```dart
 import 'dart:typed_data';
 
@@ -1170,7 +1172,7 @@ kit.externalSigners.addEd25519FromRawKey(
 
 ### Signing order and prompts
 
-Signatures are collected in the order `selectedSigners` is supplied. Each `OZSelectedSignerPasskey` triggers one WebAuthn prompt; the SDK passes its `credentialIdBytes` + `transports` as `allowCredentials` so the OS routes to the correct passkey. If a passkey prompt is cancelled, the call fails fast with `WebAuthnAuthenticationFailed` and remaining signers are not prompted.
+Signatures are collected in the order `selectedSigners` is supplied. Each `OZSelectedSignerPasskey` triggers one WebAuthn prompt; the SDK passes its `credentialIdBytes` + `transports` as `allowCredentials` so the OS routes to the correct passkey. If a passkey prompt is cancelled, the call fails fast with `WebAuthnCancelled` and remaining signers are not prompted.
 
 ### Add-before-remove (signer set safety)
 

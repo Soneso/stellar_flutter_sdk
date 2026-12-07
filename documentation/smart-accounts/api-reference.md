@@ -517,9 +517,11 @@ Connection cascade (when a credential ID is available, either supplied or freshl
 
 Every connect checks the code of the wallet in the instance entry it reads to verify the contract, so the check adds no request ([Accepted account builds](README.md#accepted-account-builds)). A session restore does not throw for a refused wallet: it clears the stored session and continues as for a wallet that is not on-chain. It then returns `null` with `prompt: false` and goes on to WebAuthn with `prompt: true`.
 
+An RPC lookup failure propagates unchanged and keeps the stored session for retry, including when the server returns a JSON-RPC error response.
+
 **Returns:** `null` when no session exists and `prompt` is `false`; otherwise an `OZConnectWalletConnected` (single-contract success, state set and session saved) or `OZConnectWalletAmbiguous` (caller must let the user pick a contract and reconnect with `credentialId` + the chosen `contractId`).
 
-**Throws:** `SmartAccountValidationException.invalidInput` when `contractId` is supplied without `credentialId`; `WebAuthnException` family on WebAuthn failures; `SmartAccountWalletException.notFound` when no on-chain contract is resolved; `SmartAccountTransactionException` on XDR or simulation failures during derivation / verification. It throws `SmartAccountWalletCodeNotAccepted` when the wallet runs code that is not in `acceptedWasmHashes`, before the kit connects and before it deletes a stored credential.
+**Throws:** `SmartAccountValidationException.invalidInput` when `contractId` is supplied without `credentialId`; `WebAuthnException` family on WebAuthn failures; `SmartAccountWalletException.notFound` when no on-chain contract is resolved or a resolved contract address is invalid; `SmartAccountTransactionSubmissionFailed` when the instance entry cannot be decoded. It throws `SmartAccountWalletCodeNotAccepted` when the wallet runs code that is not in `acceptedWasmHashes`, before the kit connects and before it deletes a stored credential. Token cancellation follows [Cancellation semantics](#cancellation-semantics).
 
 #### connectToContract
 
@@ -536,7 +538,7 @@ A headless connection holds no credential, so the single-passkey operations (`su
 
 **Returns:** `OZConnectToContractResult`, carrying the connected `contractId`.
 
-**Throws:** `SmartAccountInvalidAddress` for a malformed `C…` address; `SmartAccountWalletException.notFound` when no contract exists at `contractId`; `SmartAccountTransactionException` on cancellation or contract-verification failure; `SmartAccountWalletCodeNotAccepted` when the contract runs code that is not in [`acceptedWasmHashes`](README.md#accepted-account-builds), checked in the instance entry the verification reads, before the kit connects.
+**Throws:** `SmartAccountInvalidAddress` for a malformed `C…` address; `SmartAccountWalletException.notFound` when no contract exists at `contractId`; `SmartAccountTransactionSubmissionFailed` on token cancellation or an undecodable instance entry; `SmartAccountWalletCodeNotAccepted` when the contract runs code that is not in [`acceptedWasmHashes`](README.md#accepted-account-builds), checked in the instance entry the verification reads, before the kit connects. RPC lookup failures propagate unchanged.
 
 #### authenticatePasskey
 
@@ -557,7 +559,7 @@ Triggers a WebAuthn authentication ceremony without modifying the kit's connecti
 
 **Returns:** An `OZAuthenticatePasskeyResult` carrying the credential ID, the normalised (64-byte compact, low-S) `OZWebAuthnSignature`, and the 65-byte public key when the credential is in local storage (empty otherwise).
 
-**Throws:** `WebAuthnException.notSupported` when no provider is configured; `WebAuthnException.authenticationFailed` on ceremony failure; `SmartAccountCredentialException.invalid` when the provider returns a signature for a credential outside the requested allow-list; `SmartAccountValidationException.invalidInput` when signature normalisation fails.
+**Throws:** `WebAuthnException.notSupported` when no provider is configured; the provider's `WebAuthnException` on ceremony failure, including `WebAuthnCancelled` on dismissal; `WebAuthnAuthenticationFailed` for other ceremony failures; `SmartAccountCredentialException.invalid` when the provider returns a signature for a credential outside the requested allow-list; `SmartAccountValidationException.invalidInput` when signature normalisation fails. Token cancellation follows [Cancellation semantics](#cancellation-semantics).
 
 #### deployPendingCredential
 
@@ -1042,7 +1044,7 @@ Credential state machine:
 - `pending` or `failed` → sync discovers contract on-chain → credential **deleted from storage**.
 - `failed` → `deleteCredential` → credential **deleted from storage**.
 
-After the removal, the kit reconnects through sessions or the indexer. A deploy transaction that the app submits itself and a successful `deployPendingCredential` call with `autoSubmit: false` keep the credential and its status. A `createWallet` or `deployPendingCredential` call canceled through `cancelToken` keeps them too, apart from a status update or deletion that had already started. In `createWallet`, `deployPendingCredential`, and `connectWallet`, marking and deleting are best effort: a failed storage write leaves the stored entry as it was and does not change the result of the call. A canceled `createWallet` or `deployPendingCredential` call still ends with the cancellation error described under the `cancelToken` of [`createWallet`](#createwallet). To remove a credential that stayed although its contract is on-chain, call [`sync`](#sync).
+After the removal, the kit reconnects through sessions or the indexer. A deploy transaction that the app submits itself and a successful `deployPendingCredential` call with `autoSubmit: false` keep the credential and its status. A call canceled through `cancelToken` keeps them too, apart from a status update or deletion that had already started. In `createWallet`, `deployPendingCredential`, and `connectWallet`, marking and deleting are best effort: a failed storage write leaves the stored entry as it was and does not change the result of the call. A canceled `createWallet` or `deployPendingCredential` call still ends with the cancellation error described under the `cancelToken` of [`createWallet`](#createwallet). To remove a credential that stayed although its contract is on-chain, call [`sync`](#sync).
 
 #### createPendingCredential
 
@@ -1283,6 +1285,8 @@ Future<OZAddPasskeySignerResult> addNewPasskeySigner({
 
 Registers a new WebAuthn passkey and adds it as a signer to `contextRuleId` in one flow. Triggers a WebAuthn registration ceremony, stores the credential locally as pending, emits `OZSmartAccountEventCredentialCreated`, then delegates to `addPasskey` for the on-chain signer addition.
 
+Provider `WebAuthnException`s pass through unchanged, including `WebAuthnCancelled` when the user dismisses the registration prompt. Other registration failures throw `WebAuthnRegistrationFailed`.
+
 Returns an `OZAddPasskeySignerResult` carrying the new credential ID, the 65-byte uncompressed public key, and the on-chain `OZTransactionResult`.
 
 #### addPasskey
@@ -1387,7 +1391,7 @@ class OZAddPasskeySignerResult {
 
 Manages multi-signature smart-account operations. Accessed via `kit.multiSignerManager`.
 
-Signatures are collected sequentially in the order supplied via `selectedSigners`, enabling fail-fast behaviour on user cancellation. Each `OZSelectedSignerPasskey` triggers one WebAuthn authentication prompt; each `OZSelectedSignerWallet` signs via the configured `OZExternalWalletAdapter`; each `OZSelectedSignerEd25519` calls `OZExternalSignerManager.signEd25519AuthDigest(...)` using the signing source registered for that `(verifierAddress, publicKey)` pair. The connected passkey is not added implicitly; include an `OZSelectedSignerPasskey` referencing it when it should sign.
+Signatures are collected sequentially in the order supplied via `selectedSigners`. Dismissing a passkey prompt throws `WebAuthnCancelled`; remaining signers are not prompted. Each `OZSelectedSignerPasskey` triggers one WebAuthn authentication prompt; each `OZSelectedSignerWallet` signs via the configured `OZExternalWalletAdapter`; each `OZSelectedSignerEd25519` calls `OZExternalSignerManager.signEd25519AuthDigest(...)` using the signing source registered for that `(verifierAddress, publicKey)` pair. The connected passkey is not added implicitly; include an `OZSelectedSignerPasskey` referencing it when it should sign.
 
 The code check of [OZTransactionOperations](#oztransactionoperations) runs here too, with the same errors, before the kit asks the first signer.
 
@@ -2670,7 +2674,7 @@ The decoded result type returned by `decode`, `decodeFromSimulationException`, a
 
 Every cancellable async method accepts an optional `dio.CancelToken`. Cancellation surfaces as:
 
-- `SmartAccountTransactionException.submissionFailed('Operation cancelled', cause: <DioException of type cancel>)` for kit-level transaction operations. `createWallet` and `deployPendingCredential` throw it in place of their result or another exception whenever the token is canceled before they return; [`createWallet`](#createwallet) lists what a canceled call keeps.
+- `SmartAccountTransactionSubmissionFailed` (5003), with message `Transaction submission failed: Operation cancelled` and the token's `DioException` as `cause`, for `OZWalletOperations` and `OZTransactionOperations` methods taking a token. Cancellation before return replaces the result or another `Exception`; Dart `Error`s pass through unchanged. Once cancellation is observed, the call starts no passkey prompt, connection, session write or credential update/deletion. Work already started may complete, and submitted transactions stay submitted. A completed registration is saved as a pending credential even when cancellation occurs during the ceremony.
 - `OZRelayerResponse(success: false, error: 'Request cancelled')` for the relayer client; the relayer never throws after construction.
 - `SmartAccountIndexerException.requestFailed('Request cancelled')` for the indexer client.
 

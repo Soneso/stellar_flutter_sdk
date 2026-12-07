@@ -406,7 +406,7 @@ Throws `WebAuthnException`, `SmartAccountValidationException`, `SmartAccountTran
 
 With `autoSubmit: true`, both methods connect the kit to the new wallet once the network confirms the wallet creation, then emit `OZSmartAccountEventWalletConnected` and save the session. An error before the connect, including a failed confirmation check, leaves the kit's previous connection and session as they were. A failed session save, or a funding error, keeps the kit connected to the new wallet. The exception is a wallet whose code is not in `acceptedWasmHashes`: automatic funding then throws `SmartAccountWalletCodeNotAccepted`, disconnects the kit from that wallet, and removes its stored session. When the app cancels the call before this code check, the check does not run and a connection the call has made stays.
 
-When the app cancels `cancelToken` before the call returns, both methods throw `SmartAccountTransactionSubmissionFailed` (5003), even when the call already has its result. The message is `Transaction submission failed: Operation cancelled`, and `cause` holds the token's `DioException`. A catch for `SmartAccountTransactionSubmissionFailed` receives it; `cancelToken.isCancelled` tells it apart from a failed submission. A canceled call does not mark the credential `failed`, start connecting the kit, or delete the credential. A connection or a credential update that has already started may complete, and a submitted transaction stays submitted.
+A catch for `SmartAccountTransactionSubmissionFailed` receives it; `cancelToken.isCancelled` tells it apart from a failed submission.
 
 See [WebAuthn Setup](./smart_accounts_webauthn.md) for platform providers.
 
@@ -450,6 +450,8 @@ class OZConnectWalletOptions {
 | `credentialId` [+ `contractId`] | Direct connect, skip session and WebAuthn | `OZConnectWalletConnected` on success; throws `SmartAccountWalletNotFound` if the contract does not exist on-chain |
 
 When `credentialId` (or `contractId`) is supplied the method takes the direct path; when neither is set and `fresh` is false it attempts silent restore, returning `null` when no valid session exists and `prompt` is false.
+
+RPC lookup failures propagate unchanged, including JSON-RPC error responses; an RPC failure during session restore keeps the stored session for retry. Contract lookup treats invalid addresses as missing wallets (`SmartAccountWalletNotFound`).
 
 The instance entry that every connect reads for the on-chain verification also holds the WASM hash, so the code check adds no request. Code that is not in `acceptedWasmHashes` throws `SmartAccountWalletCodeNotAccepted` before the kit connects and before it deletes a stored credential. The refused connect removes the stored session when it names that wallet. It disconnects the kit only when the kit holds a connection to that wallet; a connection to another wallet and its session stay.
 
@@ -1033,7 +1035,7 @@ pending, failed --[sync discovers contract on-chain]--> deleted from storage
 failed          --[deleteCredential]--> deleted from storage
 ```
 
-The public key stays on-chain as part of the context-rule signers. A transaction you submit yourself and a successful `deployPendingCredential(autoSubmit: false)` call keep the credential and its status. A `createWallet` or `deployPendingCredential` call canceled through `cancelToken` keeps them too, apart from a status update or deletion that had already started. In `createWallet`, `deployPendingCredential`, and `connectWallet`, marking and deleting are best effort: a failed storage write leaves the stored entry as it was and does not change the result of the call. A canceled `createWallet` or `deployPendingCredential` call still ends with the cancellation error described under [Failures](#failures). To remove a credential that stayed although its contract is on-chain, call `sync` ([Syncing with on-chain state](#syncing-with-on-chain-state)).
+The public key stays on-chain as part of the context-rule signers. A transaction you submit yourself and a successful `deployPendingCredential(autoSubmit: false)` call keep the credential and its status. A call canceled through `cancelToken` keeps them too, apart from a status update or deletion that had already started. In `createWallet`, `deployPendingCredential`, and `connectWallet`, marking and deleting are best effort: a failed storage write leaves the stored entry as it was and does not change the result of the call. A canceled `createWallet` or `deployPendingCredential` call still ends with the cancellation error described under [Failures](#failures). To remove a credential that stayed although its contract is on-chain, call `sync` ([Syncing with on-chain state](#syncing-with-on-chain-state)).
 
 ### Operations
 
@@ -1100,7 +1102,7 @@ class OZSyncResult {
 }
 ```
 
-`false` does not prove the contract is missing: `sync` also returns `false` when the credential has no contract id or the RPC read fails, and a failed read emits `OZSmartAccountEventCredentialSyncFailed` (see [Events](#events)). For proof, read the contract instance with `SorobanServer(kit.config.rpcUrl).getContractData(contractId, XdrSCVal.forLedgerKeyContractInstance(), XdrContractDataDurability.PERSISTENT)`; a non-null result means the contract is deployed.
+`false` does not prove the contract is missing: `sync` also returns `false` when the credential has no contract id or the RPC read fails, and a failed read emits `OZSmartAccountEventCredentialSyncFailed` (see [Events](#events)). For proof, read the contract instance with `SorobanServer(kit.config.rpcUrl).getContractData(contractId, XdrSCVal.forLedgerKeyContractInstance(), XdrContractDataDurability.PERSISTENT)`; a non-null result means the contract is deployed, an empty lookup returns `null`, and an RPC error response throws.
 
 ### Storage adapter
 
@@ -1601,7 +1603,9 @@ Set `deployerKeypair` to a keypair you control for mainnet attribution and to av
 
 ## Error Handling
 
-All SDK errors are subtypes of the sealed `SmartAccountException`, which carries a `code` (`SmartAccountErrorCode`) and a `message`. Each category is a sealed subclass with concrete leaf types.
+The sealed `SmartAccountException` carries a `code` (`SmartAccountErrorCode`) and a `message`. Each category is a sealed subclass with concrete leaf types. RPC lookup exceptions from `connectWallet` and `connectToContract` propagate unchanged.
+
+Methods on `OZWalletOperations` and `OZTransactionOperations` that take `cancelToken` throw `SmartAccountTransactionSubmissionFailed` (5003) when it is canceled before return. The message is `Transaction submission failed: Operation cancelled`, with the token's `DioException` as `cause`. Cancellation replaces a result or another `Exception`; Dart `Error`s pass through unchanged. Once observed, cancellation prevents new passkey prompts, connections, session writes and credential updates/deletions. Work already started may complete, and submitted transactions stay submitted. A completed registration is saved as a pending credential even when cancellation occurs during the ceremony.
 
 ```dart
 sealed class SmartAccountException implements Exception {

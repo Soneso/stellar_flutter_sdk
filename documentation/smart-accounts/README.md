@@ -244,6 +244,8 @@ switch (result) {
 
 A connect throws `SmartAccountWalletCodeNotAccepted` before the kit connects when the wallet runs code that is not in [`acceptedWasmHashes`](#accepted-account-builds), and removes the stored session of that wallet. A session restore does not throw for such a wallet: it clears the stored session, so Phase 1 returns `null` and Phase 2 goes on to the WebAuthn prompt.
 
+RPC lookup failures, including JSON-RPC error responses, propagate to the caller and keep the stored session for retry.
+
 Force fresh authentication when needed (e.g., before sensitive
 operations):
 
@@ -418,7 +420,7 @@ See the [API Reference](api-reference.md#multi-signer-operations) for
 
 ### Error Handling
 
-All operations throw typed exceptions from the `SmartAccountException`
+The kit's own errors are typed exceptions from the `SmartAccountException`
 hierarchy:
 
 ```dart
