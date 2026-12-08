@@ -825,7 +825,6 @@ void main() {
     test('reSimulationThrows_wrapsAsSubmissionFailed', () async {
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(1)));
       mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(2)));
 
       // Initial simulation returns empty (no auth entries to sign).
@@ -858,7 +857,6 @@ void main() {
     test('reSimulationErrorString_wrapsAsSimulationFailed', () async {
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(1)));
       mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(2)));
 
       // Initial simulation returns empty.
@@ -898,7 +896,6 @@ void main() {
       // This covers line 642 in oz_transaction_operations.dart.
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(1)));
       mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(2)));
 
       final authEntry = _makeAddressCredsEntryForOps(_contractA);
@@ -1000,9 +997,6 @@ void main() {
         // requested, the signing path throws SmartAccountCredentialException (line 667).
         final deployer = KeyPair.random();
         final mock = MockSorobanServer();
-        mock.getAccountResponses.add(
-          Account(deployer.accountId, BigInt.from(1)),
-        );
 
         final authEntry = _makeAddressCredsEntryForOps(_contractA);
         final simResp = SimulateTransactionResponse(<String, dynamic>{});
@@ -1087,7 +1081,6 @@ void main() {
       // _findKeyDataFromContextRules throws SmartAccountCredentialNotFound.
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(1)));
 
       final authEntry = _makeAddressCredsEntryForOps(_contractA);
       final simResp = SimulateTransactionResponse(<String, dynamic>{});
@@ -1156,7 +1149,6 @@ void main() {
       // signing throws before any passkey is asked.
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(1)));
 
       final authEntry = _makeAddressCredsEntryForOps(_contractA);
       final simResp = SimulateTransactionResponse(<String, dynamic>{});
@@ -1200,7 +1192,6 @@ void main() {
       // simulation returns an auth entry for our contract.
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(1)));
 
       // Build an auth entry pointing at the contract.
       final authEntry = _makeAddressCredsEntryForOps(_contractA);
@@ -1522,7 +1513,6 @@ void main() {
       // When poll throws, _pollForConfirmation wraps as submissionFailed.
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(1)));
       mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(2)));
 
       final simResp = SimulateTransactionResponse(<String, dynamic>{});
@@ -1560,7 +1550,6 @@ void main() {
     test('sendTransaction_errorStatus_returnsFailedResult', () async {
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(1)));
       mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(2)));
 
       final simResp = SimulateTransactionResponse(<String, dynamic>{});
@@ -1597,8 +1586,6 @@ void main() {
       // forceMethod=relayer but no relayer configured → throws submissionFailed (line 1170).
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(1)));
-      mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(2)));
 
       final simResp = SimulateTransactionResponse(<String, dynamic>{});
       simResp.results = <SimulateTransactionResult>[
@@ -1953,7 +1940,9 @@ void main() {
         recipient: _accountA,
         amount: '1.5',
         decimals: 6,
-        selectedSigners: const <OZSelectedSigner>[OZSelectedSignerPasskey()],
+        selectedSigners: <OZSelectedSigner>[
+          OZSelectedSignerPasskey(keyData: Uint8List(97)),
+        ],
       );
 
       final args = manager.contractCallCalls.single.targetArgs;
@@ -1979,7 +1968,9 @@ void main() {
           tokenContract: _contractA,
           recipient: _accountA,
           amount: '2.5',
-          selectedSigners: const <OZSelectedSigner>[OZSelectedSignerPasskey()],
+          selectedSigners: <OZSelectedSigner>[
+            OZSelectedSignerPasskey(keyData: Uint8List(97)),
+          ],
         );
 
         final args = manager.contractCallCalls.single.targetArgs;

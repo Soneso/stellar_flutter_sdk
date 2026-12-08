@@ -285,6 +285,10 @@ class OZPolicyManager {
   /// - [forceMethod]: overrides direct-vs-relayer submission.
   /// - [resolveContextRuleIds]: optional per-entry callback that supplies
   ///   the context rule IDs.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> addSimpleThreshold({
     required int contextRuleId,
     required String policyAddress,
@@ -330,6 +334,10 @@ class OZPolicyManager {
   ///   threshold: 2,
   /// );
   /// ```
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> addWeightedThreshold({
     required int contextRuleId,
     required String policyAddress,
@@ -372,6 +380,10 @@ class OZPolicyManager {
   /// - [forceMethod]: overrides direct-vs-relayer submission.
   /// - [resolveContextRuleIds]: optional per-entry callback that supplies
   ///   the context rule IDs.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> addSpendingLimit({
     required int contextRuleId,
     required String policyAddress,
@@ -429,6 +441,10 @@ class OZPolicyManager {
   /// - [forceMethod]: overrides direct-vs-relayer submission.
   /// - [resolveContextRuleIds]: optional per-entry callback that supplies
   ///   the context rule IDs.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> removePolicy({
     required int contextRuleId,
     required int policyId,
@@ -471,6 +487,10 @@ class OZPolicyManager {
   /// - [forceMethod]: overrides direct-vs-relayer submission.
   /// - [resolveContextRuleIds]: optional per-entry callback that supplies
   ///   the context rule IDs.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> removePolicyByAddress({
     required int contextRuleId,
     required String policyAddress,
@@ -479,6 +499,9 @@ class OZPolicyManager {
     OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     requireContractAddress(policyAddress, fieldName: 'policyAddress');
+    await ozValidateSigningInput(_kit, selectedSigners);
+
+    await ozRefuseSharedDeployerSource(_kit, forceMethod);
 
     final ruleScVal = await _kit.contextRuleManager.getContextRule(
       contextRuleId,
@@ -542,6 +565,10 @@ class OZPolicyManager {
   ///   installParams: OZSimpleThresholdPolicyParams(threshold: 2),
   /// );
   /// ```
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> addPolicy({
     required int contextRuleId,
     required String policyAddress,

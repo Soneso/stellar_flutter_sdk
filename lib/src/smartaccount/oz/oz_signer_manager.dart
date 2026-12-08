@@ -127,6 +127,12 @@ class OZSignerManager {
   /// [SmartAccountException] for downstream storage or on-chain failures.
   /// Provider [WebAuthnException]s pass through unchanged; other registration
   /// failures throw [WebAuthnRegistrationFailed].
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations]. On the RPC route this comes before the
+  /// registration; in relayer Mode 2 it comes before the signing pass, after
+  /// the registration.
   Future<OZAddPasskeySignerResult> addNewPasskeySigner({
     required int contextRuleId,
     required String userName,
@@ -144,6 +150,9 @@ class OZSignerManager {
             'in config before calling addNewPasskeySigner().',
       );
     }
+
+    await ozValidateSigningInput(_kit, selectedSigners);
+    await ozRefuseSharedDeployerSource(_kit, forceMethod);
 
     final challengeData = _randomBytes32();
     final userIdData = _randomBytes32();
@@ -226,6 +235,10 @@ class OZSignerManager {
   ///
   /// Throws [SmartAccountInvalidInput] on validation failure and propagates any
   /// transaction failures from the signing pipeline.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> addPasskey({
     required int contextRuleId,
     required Uint8List publicKey,
@@ -296,6 +309,10 @@ class OZSignerManager {
   /// Throws [SmartAccountInvalidInput] when [address] is the shared default
   /// deployer or the wallet itself, and [SmartAccountInvalidAddress] when it
   /// is any other address that is not a G-address.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> addDelegated({
     required int contextRuleId,
     required String address,
@@ -331,6 +348,10 @@ class OZSignerManager {
   /// - [forceMethod]: overrides direct-vs-relayer submission.
   /// - [resolveContextRuleIds]: optional per-entry callback that supplies
   ///   the context rule IDs.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> addEd25519({
     required int contextRuleId,
     required String verifierAddress,
@@ -374,6 +395,10 @@ class OZSignerManager {
   /// - [forceMethod]: overrides direct-vs-relayer submission.
   /// - [resolveContextRuleIds]: optional per-entry callback that supplies
   ///   the context rule IDs.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> removeSigner({
     required int contextRuleId,
     required int signerId,
@@ -429,6 +454,10 @@ class OZSignerManager {
   ///
   /// Throws [SmartAccountInvalidInput] when the signer is not found on the rule or
   /// when the parsed `signerIds` list is shorter than `signers`.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> removeSignerBySigner({
     required int contextRuleId,
     required OZSmartAccountSigner signer,
@@ -436,6 +465,9 @@ class OZSignerManager {
     OZSubmissionMethod? forceMethod,
     OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
+    await ozValidateSigningInput(_kit, selectedSigners);
+    await ozRefuseSharedDeployerSource(_kit, forceMethod);
+
     final ruleScVal = await _kit.contextRuleManager.getContextRule(
       contextRuleId,
     );

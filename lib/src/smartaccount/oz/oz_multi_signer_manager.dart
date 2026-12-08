@@ -29,9 +29,11 @@ import 'oz_internal_pipeline_interfaces.dart';
 import 'oz_secure_nonce.dart';
 import 'oz_selected_signer.dart';
 import 'oz_smart_account_auth.dart';
+import 'oz_smart_account_config.dart';
 import 'oz_smart_account_signatures.dart';
 import 'oz_smart_account_types.dart';
 import 'oz_storage_adapter.dart';
+import 'oz_submission_routing.dart';
 import 'oz_transaction_operations.dart';
 import 'oz_transaction_timeout.dart';
 import 'oz_validation.dart';
@@ -99,6 +101,10 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
   /// Refuses an authorization entry of the smart account that calls a wallet
   /// mutation function on it; use `adminContractCall` or
   /// `multiSignerAdminContractCall` for such a call.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> multiSignerTransfer({
     required String tokenContract,
     required String recipient,
@@ -127,18 +133,27 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
       );
     }
 
-    final resolvedDecimals =
-        decimals ??
-        await _kit.transactionOperations.fetchTokenDecimals(tokenContract);
-    final baseUnits = OZTransactionOperations.amountToBaseUnits(
-      amount,
-      decimals: resolvedDecimals,
-    );
+    // Caller errors surface before the shared-deployer refusal and before
+    // any request; without decimals the precision check follows the lookup.
+    requireContractAddress(tokenContract, fieldName: 'tokenContract');
+    if (decimals == null) OZTransactionOperations.requireAmountFormat(amount);
+    final givenAmount = decimals == null
+        ? null
+        : OZTransactionOperations.amountToI128ScVal(amount, decimals: decimals);
+    await validateSelectedSigners(selectedSigners);
+
+    await ozRefuseSharedDeployerSource(_kit, forceMethod);
 
     final targetArgs = <XdrSCVal>[
       XdrSCVal.forAddress(Address.forContractId(connected.contractId).toXdr()),
       _addressScVal(recipient),
-      OZTransactionOperations.baseUnitsToI128ScVal(baseUnits, amount: amount),
+      givenAmount ??
+          OZTransactionOperations.amountToI128ScVal(
+            amount,
+            decimals: await _kit.transactionOperations.fetchTokenDecimals(
+              tokenContract,
+            ),
+          ),
     ];
 
     return multiSignerContractCall(
@@ -185,6 +200,10 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
   /// Refuses an authorization entry of the smart account that calls a wallet
   /// mutation function on it; use `adminContractCall` or
   /// `multiSignerAdminContractCall` for such a call.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> multiSignerContractCall({
     required String target,
     required String targetFn,
@@ -230,6 +249,10 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
   /// of the smart account nests or repeats such a call, has such a call as its
   /// root that differs from this call, or has an `upgrade` root without an
   /// accepted 32-byte target hash or without the smart account as operator.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> multiSignerAdminContractCall({
     required String target,
     required String targetFn,
@@ -295,6 +318,10 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
   /// - [resolveContextRuleIds]: this callback supplies the context-rule ids
   ///   for each auth entry of the smart account. Without it, automatic
   ///   resolution uses [selectedSigners] and the active rules.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> multiSignerExecuteAndSubmit({
     required String target,
     required String targetFn,
@@ -373,6 +400,10 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
   /// Response failures throw [SmartAccountTransactionSimulationFailed] with
   /// diagnostic data. Its reported code is a heuristic selection; see
   /// [SimulateTransactionResponse.reportedContractError] for its limits.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   @override
   Future<OZTransactionResult> submitWithMultipleSigners({
     required XdrHostFunction hostFunction,
@@ -387,23 +418,17 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
     mutationIntent: OZMutationIntent.generic,
   );
 
-  /// Submits [hostFunction] under [selectedSigners] with the given
-  /// [mutationIntent].
+  /// Validates [selectedSigners] before any prompt and any network request:
+  /// every wallet signer has a signing source, every Ed25519 signer passes
+  /// [_validateEd25519Signers], and every passkey signer carries the
+  /// [OZSelectedSignerPasskey.keyData] that context-rule resolution needs.
+  ///
+  /// Throws [SmartAccountInvalidInput] on the first violation.
   @override
   @internal
-  Future<OZTransactionResult> submitWithMultipleSignersWithIntent({
-    required XdrHostFunction hostFunction,
-    required List<OZSelectedSigner> selectedSigners,
-    OZSubmissionMethod? forceMethod,
-    OZResolveContextRuleIds? resolveContextRuleIds,
-    required OZMutationIntent mutationIntent,
-  }) async {
-    // Snapshot before the first await so caller mutations cannot diverge from
-    // what the guard checks and what gets submitted.
-    final frozenHostFunction = ozCloneHostFunction(hostFunction);
-
-    final connected = await _kit.requireConnected();
-
+  Future<void> validateSelectedSigners(
+    List<OZSelectedSigner> selectedSigners,
+  ) async {
     final walletSigners = selectedSigners
         .whereType<OZSelectedSignerWallet>()
         .toList(growable: false);
@@ -437,15 +462,51 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
       await _validateEd25519Signers(_kit.externalSigners, ed25519Signers);
     }
 
+    if (selectedSigners.any(
+      (signer) => signer is OZSelectedSignerPasskey && signer.keyData == null,
+    )) {
+      throw SmartAccountValidationException.invalidInput(
+        'selectedSigners',
+        'keyData is required for passkey signers for rule resolution',
+      );
+    }
+  }
+
+  /// Submits [hostFunction] under [selectedSigners] with the given
+  /// [mutationIntent].
+  @override
+  @internal
+  Future<OZTransactionResult> submitWithMultipleSignersWithIntent({
+    required XdrHostFunction hostFunction,
+    required List<OZSelectedSigner> selectedSigners,
+    OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
+    required OZMutationIntent mutationIntent,
+  }) async {
+    // Snapshot before the first await so caller mutations cannot diverge from
+    // what the guard checks and what gets submitted.
+    final frozenHostFunction = ozCloneHostFunction(hostFunction);
+
+    final connected = await _kit.requireConnected();
+
+    await validateSelectedSigners(selectedSigners);
+    final walletSigners = selectedSigners
+        .whereType<OZSelectedSignerWallet>()
+        .toList(growable: false);
+    final ed25519Signers = selectedSigners
+        .whereType<OZSelectedSignerEd25519>()
+        .toList(growable: false);
+
+    await ozRefuseSharedDeployerSource(_kit, forceMethod);
+
     // Step 1: simulate to discover auth entries.
     final deployer = await _kit.getDeployer();
-    final deployerAccount = await _fetchAccount(deployer.accountId);
 
     final operation = InvokeHostFunctionOperation(
       HostFunction.fromXdr(frozenHostFunction),
       auth: const <SorobanAuthorizationEntry>[],
     );
-    final transaction = TransactionBuilder(deployerAccount)
+    final transaction = TransactionBuilder(ozSimulationSource())
         .setMaxOperationFee(AbstractTransaction.MIN_BASE_FEE)
         .addOperation(operation)
         .addMemo(Memo.none())
@@ -488,6 +549,15 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
         .map((e) => e.toXdr())
         .toList(growable: false);
 
+    final sendsEnvelope =
+        ozResolveSubmissionMethod(_kit, forceMethod) !=
+            OZSubmissionMethod.relayer ||
+        ozHasSourceAccountAuth(authEntries);
+    if (sendsEnvelope &&
+        await OZSmartAccountConfig.isSharedDeployer(deployer)) {
+      throw ozSharedDeployerSourceRefused(deployer.accountId);
+    }
+
     // Steps 2 and 3: validate the auth entries, select the digest scheme and
     // set the expiration once, before any signer is asked, wallet signers of
     // foreign entries included.
@@ -503,21 +573,17 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
     final contextRules = await _kit.contextRuleManager.listContextRules();
 
     // Step 3c: hoist signer reconstruction outside the entry loop;
-    // selectedSigners is invariant per call. Throws once if any
-    // passkey lacks keyData. Ed25519 signers are included so context-rule
-    // resolution counts them correctly.
+    // selectedSigners is invariant per call. Ed25519 signers are included so
+    // context-rule resolution counts them correctly.
     final smartAccountSigners = <OZSmartAccountSigner>[];
     for (final selectedSigner in selectedSigners) {
       if (selectedSigner is OZSelectedSignerPasskey) {
-        final keyData = selectedSigner.keyData;
-        if (keyData == null) {
-          throw SmartAccountValidationException.invalidInput(
-            'selectedSigners',
-            'keyData is required for passkey signers for rule resolution',
-          );
-        }
+        // validateSelectedSigners rejected a passkey without keyData.
         smartAccountSigners.add(
-          OZExternalSigner(_kit.config.webauthnVerifierAddress, keyData),
+          OZExternalSigner(
+            _kit.config.webauthnVerifierAddress,
+            selectedSigner.keyData!,
+          ),
         );
       } else if (selectedSigner is OZSelectedSignerWallet) {
         smartAccountSigners.add(OZDelegatedSigner(selectedSigner.address));
@@ -772,8 +838,13 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
       }
     }
 
-    // Step 5: re-simulate signed envelope with fresh deployer account.
-    final refetchedDeployerAccount = await _fetchAccount(deployer.accountId);
+    // Step 5: re-simulate the signed transaction. In Mode 1 the relayer
+    // submits only the host function and the auth entries, so the envelope
+    // serves the re-simulation alone; a sent envelope needs the latest
+    // sequence of the deployer account.
+    final envelopeSource = sendsEnvelope
+        ? await _fetchAccount(deployer.accountId)
+        : Account(deployer.accountId, BigInt.zero);
 
     final signedOperation = InvokeHostFunctionOperation(
       HostFunction.fromXdr(frozenHostFunction),
@@ -781,7 +852,7 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
           .map(SorobanAuthorizationEntry.fromXdr)
           .toList(growable: false),
     );
-    final signedTransaction = TransactionBuilder(refetchedDeployerAccount)
+    final signedTransaction = TransactionBuilder(envelopeSource)
         .setMaxOperationFee(AbstractTransaction.MIN_BASE_FEE)
         .addOperation(signedOperation)
         .addMemo(Memo.none())
@@ -1238,11 +1309,7 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
 
   Future<Account> _fetchAccount(String accountId) async {
     final account = await _kit.sorobanServer.getAccount(accountId);
-    if (account == null) {
-      throw SmartAccountTransactionException.submissionFailed(
-        'Failed to fetch deployer account $accountId',
-      );
-    }
+    if (account == null) throw ozFeePayingAccountMissing(accountId);
     return account;
   }
 

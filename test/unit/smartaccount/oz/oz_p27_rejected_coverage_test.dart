@@ -262,7 +262,6 @@ void main() {
         'submit_withDelegatesAuthEntry_throwsSigningFailed_mentionsAddressWithDelegates',
         () async {
           final h = await _harness();
-          h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
           // Simulate returns a WITH_DELEGATES entry.  The pipeline must throw
           // before attempting to sign it.
           h.soroban.simulateResponses.add(
@@ -313,7 +312,6 @@ void main() {
         'submitWithMultipleSigners_withDelegatesEntry_throwsSigningFailed',
         () async {
           final h = await _harness();
-          h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
           h.soroban.simulateResponses.add(
             _simResponseWithAuthEntry(
               entry: _makeWithDelegatesXdrEntry(_contractA),
@@ -371,7 +369,6 @@ void main() {
         () async {
           final h = await _harness();
 
-          h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
           // Simulation returns an ADDRESS_V2 entry for _contractA (the connected contract).
           h.soroban.simulateResponses.add(
             _simResponseWithAuthEntry(

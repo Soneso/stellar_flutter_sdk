@@ -15,7 +15,6 @@ import '../../muxed_account.dart';
 import '../../network.dart';
 import '../../soroban/contract_address_guard.dart';
 import '../../soroban/soroban_auth.dart';
-import '../../soroban/sac_client.dart';
 import '../../soroban/soroban_server.dart';
 import '../../transaction.dart';
 import '../../util.dart';
@@ -1455,10 +1454,11 @@ class OZWalletOperations {
 
   Future<void> _requireDeploymentRoute(OZSubmissionMethod? forceMethod) async {
     final deployer = await _kit.getDeployer();
-    if (await OZSmartAccountConfig.isSharedDeployer(deployer) &&
-        (ozResolveSubmissionMethod(_kit, forceMethod) !=
-                OZSubmissionMethod.relayer ||
-            _kit.relayerClient == null)) {
+    if (await OZSmartAccountConfig.isSharedDeployerOnEnvelopeRoute(
+      deployer,
+      ozResolveSubmissionMethod(_kit, forceMethod),
+      relayerConfigured: _kit.relayerClient != null,
+    )) {
       throw SmartAccountTransactionException.submissionFailed(
         'Refusing to source a smart-account deployment from the shared default '
         'deployer ${deployer.accountId}. It is sign-only: it may sign the deploy '
@@ -1896,10 +1896,7 @@ class OZWalletOperations {
     final Account deployerAccount;
     if (shared) {
       // The null account provides simulation input only, never sequence or fees.
-      deployerAccount = Account(
-        SACClient.READ_ONLY_SOURCE_ACCOUNT_ID,
-        BigInt.zero,
-      );
+      deployerAccount = ozSimulationSource();
     } else {
       try {
         final fetched = await _kit.sorobanServer.getAccount(deployer.accountId);

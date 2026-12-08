@@ -4,9 +4,13 @@
 
 import 'package:meta/meta.dart';
 
+import '../../account.dart';
+import '../../soroban/sac_client.dart';
 import '../../xdr/xdr.dart';
+import '../core/smart_account_errors.dart';
 import 'oz_internal_pipeline_interfaces.dart';
 import 'oz_selected_signer.dart';
+import 'oz_smart_account_config.dart';
 import 'oz_smart_account_types.dart';
 import 'oz_transaction_operations.dart';
 import 'oz_validation.dart';
@@ -60,3 +64,103 @@ OZSubmissionMethod ozResolveSubmissionMethod(
       ? OZSubmissionMethod.relayer
       : OZSubmissionMethod.rpc;
 }
+
+/// Whether [authEntries] hold a source-account entry, which makes a relayer
+/// submission send the signed envelope (Mode 2), because the relayer needs a
+/// fully signed envelope to fee-bump in that case.
+@internal
+bool ozHasSourceAccountAuth(List<XdrSorobanAuthorizationEntry> authEntries) =>
+    authEntries.any(
+      (entry) =>
+          entry.credentials.discriminant ==
+          XdrSorobanCredentialsType.SOROBAN_CREDENTIALS_SOURCE_ACCOUNT,
+    );
+
+/// Validates the signing input of a submission the way its pipeline does:
+/// a passkey connection when [selectedSigners] is empty, otherwise the
+/// selected signers through
+/// [OZMultiSignerManagerInterface.validateSelectedSigners]. Entry points run
+/// it before [ozRefuseSharedDeployerSource] so that input errors take
+/// precedence over the refusal.
+@internal
+Future<void> ozValidateSigningInput(
+  OZSmartAccountKitInterface kit,
+  List<OZSelectedSigner> selectedSigners,
+) async {
+  final connected = await kit.requireConnected();
+  if (selectedSigners.isEmpty) {
+    ozRequirePasskeyConnection(connected);
+  } else {
+    await (kit.multiSignerManager as OZMultiSignerManagerInterface)
+        .validateSelectedSigners(selectedSigners);
+  }
+}
+
+/// Returns the passkey credential id of [connected] and rejects a headless
+/// wallet on the single-passkey path. A kit connected via connectToContract
+/// has no passkey credential (credentialId is null), so the single-passkey
+/// submit path cannot sign; headless operations must use the multi-signer /
+/// external-signer pipeline.
+@internal
+String ozRequirePasskeyConnection(OZConnectedState connected) {
+  final credentialId = connected.credentialId;
+  if (credentialId == null) {
+    throw SmartAccountValidationException.invalidInput(
+      'credentialId',
+      'This kit is connected headlessly (no passkey); use the multi-signer '
+          'pipeline with explicit selectedSigners for headless operations.',
+    );
+  }
+  return credentialId;
+}
+
+/// Throws the [ozSharedDeployerSourceRefused] failure when the shared default
+/// deployer would source the envelope of a transaction sent with
+/// [forceMethod] (see [OZSmartAccountConfig.isSharedDeployerOnEnvelopeRoute]).
+/// Callers run it before any prompt and any network request.
+@internal
+Future<void> ozRefuseSharedDeployerSource(
+  OZSmartAccountKitInterface kit,
+  OZSubmissionMethod? forceMethod,
+) async {
+  final deployer = await kit.getDeployer();
+  if (await OZSmartAccountConfig.isSharedDeployerOnEnvelopeRoute(
+    deployer,
+    ozResolveSubmissionMethod(kit, forceMethod),
+    relayerConfigured: kit.relayerClient != null,
+  )) {
+    throw ozSharedDeployerSourceRefused(deployer.accountId);
+  }
+}
+
+/// The failure for the shared default deployer [accountId] as the source or
+/// fee payer of a transaction envelope.
+@internal
+SmartAccountTransactionSubmissionFailed ozSharedDeployerSourceRefused(
+  String accountId,
+) => SmartAccountTransactionException.submissionFailed(
+  'The shared default deployer $accountId must never be a transaction source '
+  'or fee payer because its signing key is public. Use a relayer (the relayer '
+  'or channel account sources and pays) or configure a dedicated '
+  '`deployerKeypair` you control for this path.',
+);
+
+/// The failure for a missing deployer account [accountId] that would source
+/// and pay a transaction envelope.
+@internal
+SmartAccountTransactionSubmissionFailed ozFeePayingAccountMissing(
+  String accountId,
+) => SmartAccountTransactionException.submissionFailed(
+  'The fee-paying source account $accountId must exist on-chain to submit '
+  'this transaction. Use a relayer (fee sponsoring) so a sponsor account '
+  'sources fees, or configure a dedicated `deployerKeypair` you control and '
+  'fund that account.',
+);
+
+/// A new simulation source: the null account
+/// [SACClient.READ_ONLY_SOURCE_ACCOUNT_ID] with sequence 0. It provides
+/// simulation input only, never a sequence or fees, and needs no account
+/// request.
+@internal
+Account ozSimulationSource() =>
+    Account(SACClient.READ_ONLY_SOURCE_ACCOUNT_ID, BigInt.zero);

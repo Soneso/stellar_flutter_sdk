@@ -149,10 +149,10 @@ Future<
     OZStoredCredential stored,
   })
 >
-_harness() async {
+_harness({RecordingRelayerClient? relayer, KeyPair? deployer}) async {
   final soroban = MockSorobanServer();
   final provider = RecordingWebAuthnProvider();
-  final deployer = KeyPair.random();
+  deployer ??= KeyPair.random();
   final config = OZSmartAccountConfig(
     rpcUrl: 'https://soroban-testnet.stellar.org',
     networkPassphrase: Network.TESTNET.networkPassphrase,
@@ -176,6 +176,7 @@ _harness() async {
     deployer: deployer,
     credentialManager: credentials,
     storage: storage,
+    relayerClient: relayer,
   )..setConnected(credentialId: _credentialIdB64, contractId: _contractA);
   return (
     kit: kit,
@@ -248,7 +249,6 @@ void main() {
   for (final kind in ['rpc', 'transport', 'no auth']) {
     test('multi-signer $kind preserves empty data', () async {
       final h = await _harness();
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       const cause = FormatException('multi parser failure');
       final response = kind == 'rpc'
           ? SimulateTransactionResponse.fromJson({
@@ -313,7 +313,6 @@ void main() {
             ? SimulationErrorCase('RPC failure', 'queue full', [])
             : capturedCase(name, response);
         final h = await _harness();
-        h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
         if (resimulate) {
           h.soroban.simulateResponses.add(
             _simResponseWithAuthEntry(
@@ -360,8 +359,6 @@ void main() {
     test('passkey_fullPipeline_success', () async {
       final h = await _harness();
 
-      // Deployer account.
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       // Initial simulation returns one auth entry targeting the smart account.
       h.soroban.simulateResponses.add(
         _simResponseWithAuthEntry(
@@ -414,7 +411,6 @@ void main() {
     test('passkey_customResolveContextRuleIds_isUsed', () async {
       final h = await _harness();
 
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(
         _simResponseWithAuthEntry(
           entry: _makeAddressCredsEntry(_contractA),
@@ -459,7 +455,6 @@ void main() {
     test('multiSignerExecuteAndSubmit_passkeyFullPipeline', () async {
       final h = await _harness();
 
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(
         _simResponseWithAuthEntry(
           entry: _makeAddressCredsEntry(_contractA),
@@ -493,7 +488,6 @@ void main() {
     test('multiSignerTransfer_passkeyFullPipeline', () async {
       final h = await _harness();
 
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(
         _simResponseWithAuthEntry(
           entry: _makeAddressCredsEntry(_contractA),
@@ -559,7 +553,6 @@ void main() {
 
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(_deployerAccount(deployer));
       final simResp = SimulateTransactionResponse(<String, dynamic>{});
       simResp.results = <SimulateTransactionResult>[
         SimulateTransactionResult('', <String>[entryXdr]),
@@ -611,7 +604,6 @@ void main() {
       final walletAdapter = _AlwaysSignWallet(walletAddress);
 
       final h = await _harness();
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       // Smart-account auth entry (points at _contractA, the connected contract).
       h.soroban.simulateResponses.add(
         _simResponseWithAuthEntry(
@@ -684,7 +676,6 @@ void main() {
 
         final deployer = KeyPair.random();
         final mock = MockSorobanServer();
-        mock.getAccountResponses.add(_deployerAccount(deployer));
         final simResp = SimulateTransactionResponse(<String, dynamic>{});
         simResp.results = <SimulateTransactionResult>[
           SimulateTransactionResult('', <String>[
@@ -758,7 +749,6 @@ void main() {
 
         final deployer = KeyPair.random();
         final mock = MockSorobanServer();
-        mock.getAccountResponses.add(_deployerAccount(deployer));
         final simResp = SimulateTransactionResponse(<String, dynamic>{});
         simResp.results = <SimulateTransactionResult>[
           SimulateTransactionResult('', <String>[entryXdr]),
@@ -832,7 +822,6 @@ void main() {
 
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(_deployerAccount(deployer));
       // Smart-account auth entry targeting _contractA (the connected contract).
       mock.simulateResponses.add(
         _simResponseWithAuthEntry(
@@ -901,7 +890,6 @@ void main() {
 
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(_deployerAccount(deployer));
       // Source-account entry passes through; no smart-account entry to sign.
       final sourceAccountEntry = XdrSorobanAuthorizationEntry(
         XdrSorobanCredentials.forSourceAccount(),
@@ -967,7 +955,6 @@ void main() {
     test('sourceAccountEntry_passesThrough', () async {
       final h = await _harness();
 
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       // Simulation returns a SOURCE_ACCOUNT entry (not our contract).
       final sourceAccountEntry = XdrSorobanAuthorizationEntry(
         XdrSorobanCredentials.forSourceAccount(),
@@ -1017,6 +1004,190 @@ void main() {
     });
   });
 
+  group('OZMultiSignerManager - deployer as transaction source', () {
+    final noop = XdrHostFunction.forInvokingContractWithArgs(
+      XdrInvokeContractArgs(
+        Address.forContractId(_contractB).toXdr(),
+        'noop',
+        const <XdrSCVal>[],
+      ),
+    );
+    final sourceAccountEntry = XdrSorobanAuthorizationEntry(
+      XdrSorobanCredentials.forSourceAccount(),
+      XdrSorobanAuthorizedInvocation(
+        XdrSorobanAuthorizedFunction.forInvokeContractArgs(
+          XdrInvokeContractArgs(
+            Address.forContractId(_contractB).toXdr(),
+            'noop',
+            const <XdrSCVal>[],
+          ),
+        ),
+        <XdrSorobanAuthorizedInvocation>[],
+      ),
+    );
+    Future<OZTransactionResult> submit(FakePipelineKit kit) =>
+        OZMultiSignerManager(kit).submitWithMultipleSigners(
+          hostFunction: noop,
+          selectedSigners: <OZSelectedSigner>[
+            OZSelectedSignerPasskey(keyData: _passkeyKeyData()),
+          ],
+        );
+
+    for (final shared in [true, false]) {
+      final kind = shared ? 'shared' : 'custom';
+      test('$kind deployer, relayer Mode 1: no account request, simulations '
+          'at sequence 1, body {func, auth}', () async {
+        final relayer = buildRelayerHarness();
+        final h = await _harness(
+          relayer: relayer.client,
+          deployer: shared
+              ? await OZSmartAccountConfig.createDefaultDeployer()
+              : null,
+        );
+        h.soroban.simulateResponses.addAll([
+          _simResponseWithAuthEntry(entry: _makeAddressCredsEntry(_contractA)),
+          _simResponseEmpty(minResourceFee: 100),
+        ]);
+        h.soroban.ledgerEntriesResponses.add(
+          walletInstanceLedgerEntries(_contractA),
+        );
+        h.provider.authenticateResponses.add(_fakeAuthResult());
+        h.soroban.pollResponses.add(_txSuccess());
+
+        final result = await submit(h.kit);
+
+        expect(result.success, isTrue, reason: result.error);
+        expect(h.soroban.getAccountCalls, isEmpty);
+        expect(h.soroban.simulateCalls, [
+          simulatedFromPlaceholder,
+          simulatedFrom(h.deployer.accountId, 1),
+        ]);
+        final body =
+            jsonDecode(relayer.adapter.capturedBodies.single!)
+                as Map<String, dynamic>;
+        expect(body.keys.toSet(), {'func', 'auth'});
+      });
+    }
+
+    test('custom deployer without an account, forced relayer without '
+        'relayer: routing error without an account request', () async {
+      final h = await _harness();
+      h.soroban.getAccountDefault = () => null;
+      h.soroban.simulateResponses.addAll([
+        _simResponseWithAuthEntry(entry: _makeAddressCredsEntry(_contractA)),
+        _simResponseEmpty(minResourceFee: 100),
+      ]);
+      h.soroban.ledgerEntriesResponses.add(
+        walletInstanceLedgerEntries(_contractA),
+      );
+      h.provider.authenticateResponses.add(_fakeAuthResult());
+
+      final error = await captureError(
+        () => OZMultiSignerManager(h.kit).submitWithMultipleSigners(
+          hostFunction: noop,
+          selectedSigners: <OZSelectedSigner>[
+            OZSelectedSignerPasskey(keyData: _passkeyKeyData()),
+          ],
+          forceMethod: OZSubmissionMethod.relayer,
+        ),
+      );
+
+      expect(
+        error,
+        isA<SmartAccountTransactionSubmissionFailed>().having(
+          (e) => e.message,
+          'message',
+          'Transaction submission failed: Relayer is not configured',
+        ),
+      );
+      expect(h.soroban.getAccountCalls, isEmpty);
+      expect(h.soroban.simulateCalls, [
+        simulatedFromPlaceholder,
+        simulatedFrom(h.deployer.accountId, 1),
+      ]);
+    });
+
+    test('shared deployer, relayer with a source-account entry: refused '
+        'before the signing pass', () async {
+      final relayer = buildRelayerHarness();
+      final h = await _harness(
+        relayer: relayer.client,
+        deployer: await OZSmartAccountConfig.createDefaultDeployer(),
+      );
+      h.soroban.simulateResponses.add(
+        _simResponseWithAuthEntries(
+          entries: <XdrSorobanAuthorizationEntry>[
+            _makeAddressCredsEntry(_contractA),
+            sourceAccountEntry,
+          ],
+        ),
+      );
+
+      final error = await captureError(() => submit(h.kit));
+
+      expect(error, sharedDeployerSourceRefused(h.deployer.accountId));
+      expect(h.soroban.simulateCalls, hasLength(1));
+      expect(h.soroban.latestLedgerCallCount, 0);
+      expect(h.soroban.ledgerEntriesCalls, isEmpty);
+      expect(h.provider.authenticateCalls, isEmpty);
+      expect(relayer.adapter.capturedUrls, isEmpty);
+    });
+
+    for (final mode2 in [false, true]) {
+      final route = mode2 ? 'relayer Mode 2' : 'RPC';
+      test('custom deployer, $route: envelope from the fetched account, '
+          'signed by the deployer', () async {
+        final relayer = mode2 ? buildRelayerHarness() : null;
+        final h = await _harness(relayer: relayer?.client);
+        h.soroban.simulateResponses.addAll([
+          _simResponseWithAuthEntry(entry: sourceAccountEntry),
+          _simResponseEmpty(minResourceFee: 100),
+        ]);
+        h.soroban.latestLedgerDefault = _latestLedger(1000);
+        h.soroban.getAccountResponses.add(
+          _deployerAccount(h.deployer, seq: 41),
+        );
+        h.soroban.sendResponses.add(_sendPending(hash: 'envelope'));
+        h.soroban.pollResponses.add(_txSuccess());
+
+        final result = await submit(h.kit);
+
+        expect(result.success, isTrue, reason: result.error);
+        expect(h.soroban.simulateCalls.first, simulatedFromPlaceholder);
+        expect(h.soroban.getAccountCalls, [h.deployer.accountId]);
+        final sent = mode2
+            ? decodeRelayerTransaction(relayer!.adapter.capturedBodies.single)
+            : h.soroban.sendCalls.single;
+        expect(sent.sourceAccount.accountId, h.deployer.accountId);
+        expect(sent.sequenceNumber, BigInt.from(42));
+        expect(
+          h.deployer.verify(
+            sent.hash(Network.TESTNET),
+            sent.signatures.single.signature.signature,
+          ),
+          isTrue,
+        );
+      });
+
+      test('custom deployer, $route: missing account fails with the '
+          'fee-paying account text', () async {
+        final relayer = mode2 ? buildRelayerHarness() : null;
+        final h = await _harness(relayer: relayer?.client);
+        h.soroban.simulateResponses.add(
+          _simResponseWithAuthEntry(entry: sourceAccountEntry),
+        );
+        h.soroban.latestLedgerDefault = _latestLedger(1000);
+        h.soroban.getAccountDefault = () => null;
+
+        final error = await captureError(() => submit(h.kit));
+
+        expect(error, feePayingAccountMissing(h.deployer.accountId));
+        expect(h.soroban.sendCalls, isEmpty);
+        expect(relayer?.adapter.capturedUrls, anyOf(isNull, isEmpty));
+      });
+    }
+  });
+
   group('OZMultiSignerManager - delegated wallet credential arm', () {
     const walletAddress =
         'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7';
@@ -1028,7 +1199,6 @@ void main() {
     runWalletSubmission({required bool useUpgradedAuth}) async {
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(_deployerAccount(deployer));
       mock.simulateResponses.add(
         _simResponseWithAuthEntry(
           entry: _makeAddressCredsEntry(_contractA),
@@ -1161,7 +1331,6 @@ void main() {
     }) async {
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(_deployerAccount(deployer));
       mock.simulateResponses.add(
         _simResponseWithAuthEntry(
           entry: _makeAddressCredsEntry(_contractA),
@@ -1481,7 +1650,6 @@ void main() {
           '${c.name}: refused before the $signerKind signer is asked',
           () async {
             final h = await signerKindHarness(signerKind);
-            h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
             h.soroban.simulateResponses.add(
               _simResponseWithAuthEntries(
                 entries: c.entries,
@@ -1559,7 +1727,6 @@ void main() {
         () async {
           final h = await signerKindHarness(signerKind);
           final args = harnessAddSignerArgs();
-          h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
           h.soroban.simulateResponses.add(
             _simResponseWithAuthEntry(
               entry: harnessEntry(
@@ -1621,7 +1788,6 @@ void main() {
           functionName: 'remove_policy',
           args: <XdrSCVal>[XdrSCVal.forU32(0), XdrSCVal.forU32(1)],
         );
-        h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
         h.soroban.simulateResponses.add(
           _simResponseWithAuthEntries(
             entries: <XdrSorobanAuthorizationEntry>[
@@ -1688,7 +1854,6 @@ void main() {
         'multiSignerAdminContractCall signs both smart-account entries: $name',
         () async {
           final h = await signerKindHarness('ed25519');
-          h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
           h.soroban.simulateResponses.add(
             _simResponseWithAuthEntries(entries: entries, minResourceFee: 100),
           );
@@ -1737,7 +1902,6 @@ void main() {
           ),
         );
         final sourceXdr = sourceEntry.toBase64EncodedXdrString();
-        h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
         h.soroban.simulateResponses.add(
           _simResponseWithAuthEntries(
             entries: <XdrSorobanAuthorizationEntry>[
@@ -1785,7 +1949,6 @@ void main() {
           XdrSCVal.forSymbol('do_work'),
           XdrSCVal.forVec(<XdrSCVal>[XdrSCVal.forU32(7)]),
         ];
-        h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
         h.soroban.simulateResponses.add(
           _simResponseWithAuthEntry(
             entry: harnessEntry(functionName: 'execute', args: executeArgs),
@@ -1827,7 +1990,6 @@ void main() {
       final expectedRootXdr = simulatedEntry.rootInvocation
           .toBase64EncodedXdrString();
 
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(
         _simResponseWithAuthEntry(entry: simulatedEntry, minResourceFee: 100),
       );
@@ -1907,7 +2069,6 @@ void main() {
       );
       final originalHostFnXdr = hostFunction.toBase64EncodedXdrString();
 
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(
         _simResponseWithAuthEntry(
           entry: harnessEntry(
@@ -1958,7 +2119,6 @@ void main() {
         'submitWithMultipleSigners keeps signed auth entries when re-simulation returns $reSimKind',
         () async {
           final h = await _harness();
-          h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
           h.soroban.simulateResponses.add(
             _simResponseWithAuthEntry(
               entry: _makeAddressCredsEntry(_contractA),

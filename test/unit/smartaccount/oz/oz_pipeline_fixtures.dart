@@ -39,7 +39,8 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart'
         OZParsedContextRule,
         Network,
         HostFunction,
-        InvokeHostFunctionOperation;
+        InvokeHostFunctionOperation,
+        SACClient;
 
 /// Test fixture: a fake transaction-operations kit that supplies just enough
 /// surface to drive pipeline-level test cases without opening real network
@@ -1202,6 +1203,58 @@ FeeBumpTransaction wrapDeploymentFeeBump(Transaction submitted) =>
         .setBaseFee(submitted.fee + 100)
         .setFeeAccount(submitted.sourceAccount.accountId)
         .build();
+
+/// Matches the refusal of the shared default deployer [accountId] as the
+/// source or fee payer of a transaction envelope.
+Matcher sharedDeployerSourceRefused(String accountId) =>
+    isA<SmartAccountTransactionSubmissionFailed>()
+        .having((e) => e.code.code, 'code', 5003)
+        .having(
+          (e) => e.message,
+          'message',
+          'Transaction submission failed: The shared default deployer '
+              '$accountId must never be a transaction source or fee payer '
+              'because its signing key is public. Use a relayer (the relayer '
+              'or channel account sources and pays) or configure a dedicated '
+              '`deployerKeypair` you control for this path.',
+        );
+
+/// Matches the failure for the missing fee-paying deployer account
+/// [accountId].
+Matcher feePayingAccountMissing(String accountId) =>
+    isA<SmartAccountTransactionSubmissionFailed>()
+        .having((e) => e.code.code, 'code', 5003)
+        .having(
+          (e) => e.message,
+          'message',
+          'Transaction submission failed: The fee-paying source account '
+              '$accountId must exist on-chain to submit this transaction. Use '
+              'a relayer (fee sponsoring) so a sponsor account sources fees, '
+              'or configure a dedicated `deployerKeypair` you control and '
+              'fund that account.',
+        );
+
+/// Matches a simulation request whose transaction was built from [accountId]
+/// with sequence [sequence] (the source account's sequence plus one).
+Matcher simulatedFrom(String accountId, int sequence) =>
+    isA<SimulateTransactionRequest>()
+        .having(
+          (r) => r.transaction.sourceAccount.accountId,
+          'source',
+          accountId,
+        )
+        .having(
+          (r) => r.transaction.sequenceNumber,
+          'sequence',
+          BigInt.from(sequence),
+        );
+
+/// Matches a simulation request built from the null placeholder account with
+/// sequence 0.
+final Matcher simulatedFromPlaceholder = simulatedFrom(
+  SACClient.READ_ONLY_SOURCE_ACCOUNT_ID,
+  1,
+);
 
 /// Matches the public cancellation failure and the original Dio cause.
 Matcher cancelledFailure(dio.DioException cause) =>

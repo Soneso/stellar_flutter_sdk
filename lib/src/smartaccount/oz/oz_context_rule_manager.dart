@@ -107,6 +107,10 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   /// wallet itself, when [policies] exceeds [OZConstants.maxPolicies], or
   /// when any policy address is invalid. Throws [SmartAccountInvalidAddress]
   /// when a Delegated signer is not a G-address.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> addContextRule({
     required OZContextRuleType contextType,
     required String name,
@@ -660,6 +664,10 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   /// - [forceMethod]: overrides direct-vs-relayer submission.
   /// - [resolveContextRuleIds]: optional per-entry callback that supplies
   ///   the context rule IDs.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> updateName({
     required int id,
     required String name,
@@ -702,6 +710,10 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   /// - [forceMethod]: overrides direct-vs-relayer submission.
   /// - [resolveContextRuleIds]: optional per-entry callback that supplies
   ///   the context rule IDs.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> updateValidUntil({
     required int id,
     int? validUntil,
@@ -743,6 +755,10 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   /// - [forceMethod]: overrides direct-vs-relayer submission.
   /// - [resolveContextRuleIds]: optional per-entry callback that supplies
   ///   the context rule IDs.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> removeContextRule({
     required int id,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],

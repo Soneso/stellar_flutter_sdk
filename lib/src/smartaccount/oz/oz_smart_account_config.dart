@@ -19,6 +19,7 @@ import '../../soroban/soroban_server.dart';
 import 'oz_indexer_client.dart';
 import 'oz_policy_manager.dart';
 import 'oz_smart_account_auth.dart';
+import 'oz_smart_account_types.dart';
 import 'oz_storage_adapter.dart';
 
 /// Account WASM hashes (lowercase hex) whose digest scheme needs no
@@ -308,9 +309,11 @@ class OZSmartAccountConfig {
   /// When `null` a deterministic deployer is derived from
   /// `SHA256("openzeppelin-smart-account-kit")`. Production apps typically
   /// use a custom deployer for attribution and traceability. A custom deployer
-  /// supplies the deployment sequence and pays fees on the RPC route. The
-  /// shared default signs only the deployment authorization and needs a relayer
-  /// for automatic submission. Neither controls user wallets.
+  /// supplies the sequence and pays the fees of deployments and transactions
+  /// sent through the RPC. The shared default signs only the deployment
+  /// authorization and never sources or pays a transaction, so with it the
+  /// deployment and every transaction need a relayer. Neither controls user
+  /// wallets.
   final KeyPair? deployerKeypair;
 
   /// Session expiry time in milliseconds. Sessions enable silent
@@ -456,9 +459,9 @@ class OZSmartAccountConfig {
   /// `SHA-256("openzeppelin-smart-account-kit")`. The seed string is fixed
   /// by the contract spec so the resulting account ID is reproducible and
   /// recognisable on-chain. The shared deployer signs only the deployment
-  /// authorization entry and requires a relayer for automatic submission.
-  /// It never supplies the deployment transaction sequence or fees and does
-  /// not control user wallets.
+  /// authorization entry and requires a relayer for automatic deployment and
+  /// for every transaction. It never supplies a transaction sequence or fees
+  /// and does not control user wallets.
   ///
   /// Throws [SmartAccountConfigurationException] if seed generation fails.
   static Future<KeyPair> createDefaultDeployer() async {
@@ -483,6 +486,18 @@ class OZSmartAccountConfig {
   @internal
   static Future<bool> isSharedDeployer(KeyPair deployer) async =>
       deployer.accountId == (await createDefaultDeployer()).accountId;
+
+  /// Recognizes the shared deployer on a route that would make it the
+  /// envelope source: [method] is the RPC, or the relayer while no relayer is
+  /// configured.
+  @internal
+  static Future<bool> isSharedDeployerOnEnvelopeRoute(
+    KeyPair deployer,
+    OZSubmissionMethod method, {
+    required bool relayerConfigured,
+  }) async =>
+      (method != OZSubmissionMethod.relayer || !relayerConfigured) &&
+      await isSharedDeployer(deployer);
 
   /// Returns a [OZSmartAccountConfigBuilder] for fluent construction. See the
   /// class-level doc for a usage example.

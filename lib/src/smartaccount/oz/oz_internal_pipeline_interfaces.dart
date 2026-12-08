@@ -106,6 +106,10 @@ abstract class OZMultiSignerManagerInterface {
     OZResolveContextRuleIds? resolveContextRuleIds,
   });
 
+  /// Validates [selectedSigners] the way the multi-signer pipeline does,
+  /// without any network request.
+  Future<void> validateSelectedSigners(List<OZSelectedSigner> selectedSigners);
+
   /// Submits [hostFunction] under [selectedSigners] with the given
   /// [mutationIntent].
   Future<OZTransactionResult> submitWithMultipleSignersWithIntent({

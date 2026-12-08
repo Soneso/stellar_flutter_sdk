@@ -1543,7 +1543,9 @@ void main() {
       await expectLater(
         () => manager.submitWithMultipleSigners(
           hostFunction: _stubHostFunction(),
-          selectedSigners: <OZSelectedSigner>[const OZSelectedSignerPasskey()],
+          selectedSigners: <OZSelectedSigner>[
+            OZSelectedSignerPasskey(keyData: _passkeyKeyDataLocal(seed: 1)),
+          ],
         ),
         throwsA(isA<SmartAccountTransactionSubmissionFailed>()),
       );
@@ -1561,7 +1563,9 @@ void main() {
       await expectLater(
         () => manager.submitWithMultipleSigners(
           hostFunction: _stubHostFunction(),
-          selectedSigners: <OZSelectedSigner>[const OZSelectedSignerPasskey()],
+          selectedSigners: <OZSelectedSigner>[
+            OZSelectedSignerPasskey(keyData: _passkeyKeyDataLocal(seed: 1)),
+          ],
         ),
         throwsA(isA<SmartAccountTransactionSimulationFailed>()),
       );
@@ -1583,7 +1587,7 @@ void main() {
           () => manager.submitWithMultipleSigners(
             hostFunction: _stubHostFunction(),
             selectedSigners: <OZSelectedSigner>[
-              const OZSelectedSignerPasskey(),
+              OZSelectedSignerPasskey(keyData: _passkeyKeyDataLocal(seed: 1)),
             ],
           ),
           throwsA(isA<SmartAccountTransactionSimulationFailed>()),
@@ -1608,7 +1612,7 @@ void main() {
           () => manager.submitWithMultipleSigners(
             hostFunction: _stubHostFunction(),
             selectedSigners: <OZSelectedSigner>[
-              const OZSelectedSignerPasskey(),
+              OZSelectedSignerPasskey(keyData: _passkeyKeyDataLocal(seed: 1)),
             ],
           ),
           throwsA(isA<SmartAccountTransactionSimulationFailed>()),
@@ -1640,7 +1644,7 @@ void main() {
         ..setConnected(credentialId: 'cred', contractId: _validContractId);
       final manager = OZMultiSignerManager(kit);
 
-      // OZSelectedSignerPasskey with no keyData triggers the hoist guard.
+      // OZSelectedSignerPasskey with no keyData fails the signer validation.
       await expectLater(
         () => manager.submitWithMultipleSigners(
           hostFunction: _stubHostFunction(),
