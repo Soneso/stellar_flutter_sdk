@@ -45,7 +45,7 @@ Supported signer types:
 - Delegated Stellar account (G-address) using native `require_auth` (see [OZDelegatedSigner](#ozdelegatedsigner)).
 - Ed25519 external signer via a verifier contract.
 
-`OZSmartAccountKit.create(config: config)` is the single entry point. The kit exposes managers as properties: `walletOperations`, `transactionOperations`, `signerManager`, `contextRuleManager`, `policyManager`, `credentialManager`, `multiSignerManager`, plus `externalSigners` and `events`. Internally the kit owns a `SorobanServer` (RPC), an optional `OZRelayerClient` (fee-bump), and an optional `OZIndexerClient` (credential lookup). The indexer client is reachable as a public nullable accessor `kit.indexerClient` (guard with `?.`), so direct credential/contract lookups are supported API.
+`OZSmartAccountKit.create(config: config)` is the single entry point. The kit exposes managers as properties: `walletOperations`, `transactionOperations`, `signerManager`, `contextRuleManager`, `policyManager`, `credentialManager`, `multiSignerManager`, plus `externalSigners` and `events`. Internally the kit owns a `SorobanServer` (RPC), an optional `OZRelayerClient` (fee sponsoring), and an optional `OZIndexerClient` (credential lookup). The indexer client is reachable as a public nullable accessor `kit.indexerClient` (guard with `?.`), so direct credential/contract lookups are supported API.
 
 `externalSigners` is a non-null `OZExternalSignerManager` constructed by the kit from config. It is the single front door for all external (non-passkey) signers.
 
@@ -82,11 +82,11 @@ The constructor throws `SmartAccountConfigurationException` when `accountWasmHas
 
 | Field | Type | Default | Notes |
 |-------|------|---------|-------|
-| `deployerKeypair` | `KeyPair?` | `null` | Null means use the deterministic default deployer |
+| `deployerKeypair` | `KeyPair?` | `null` | Null means use the deterministic default deployer, which submits only through `relayerUrl` (see [Submission modes](#submission-modes)) |
 | `sessionExpiryMs` | `int` | `604800000` (7 days) | Session duration for silent reconnect (milliseconds) |
 | `signatureExpirationLedgers` | `int` | `720` (`Util.ledgersPerHour`, ~1 h) | Auth-entry expiration in ledgers (not seconds); replay window. Must be `>= 1`. No client-side upper bound; the network's `maxEntryTTL` (CAP-0046-11) is the real ceiling, enforced by the host at submission |
 | `timeoutInSeconds` | `int` | `30` | Sets each transaction's `TimeBounds` max_time (min_time is always 0); `0` means no time bound (never expires). Must be `>= 0` |
-| `relayerUrl` | `String?` | `null` | Enables fee-bump relayer |
+| `relayerUrl` | `String?` | `null` | Enables fee-sponsoring relayer; required for submissions with the default deployer |
 | `indexerUrl` | `String?` | `null` | Credential-to-contract discovery. When omitted, a well-known default indexer URL is used on testnet/mainnet (discovery on by default); set this to override the default |
 | `webauthnProvider` | `WebAuthnProvider?` | `null` | Platform passkey implementation |
 | `storage` | `OZStorageAdapter` | `OZInMemoryStorageAdapter()` | Credential/session persistence |
@@ -114,7 +114,7 @@ final config = OZSmartAccountConfig(
       'c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1',
   webauthnVerifierAddress:
       'CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY',
-  relayerUrl: 'https://relayer.example.com',   // optional
+  relayerUrl: 'https://relayer.example.com',   // required for submissions with the default deployer
   indexerUrl: 'https://indexer.example.com',   // optional
   webauthnProvider: PlatformWebAuthnProvider(  // required for createWallet / signing
     rpId: 'app.example.com',
@@ -281,18 +281,22 @@ class OZCreateWalletResult {
   final String credentialId;          // Base64URL, no padding
   final String contractId;            // deterministic C-address
   final Uint8List publicKey;          // 65 bytes uncompressed secp256r1
-  final String signedTransactionXdr;  // always populated, even when autoSubmit = false
+  final String? signedTransactionXdr;               // own deployerKeypair: signed deploy envelope
+  final OZRelayerDeploymentPayload? relayerPayload; // default deployer: base64 func + auth for the relayer's send
+  final OZFundWalletResult? fundResult;             // set with autoSubmit + autoFund
   final String? transactionHash;      // null unless autoSubmit succeeded
   final String? nickname;
 }
 ```
 
+Exactly one of `signedTransactionXdr` and `relayerPayload` is set, also when `autoSubmit = false`.
+
 ### autoSubmit vs autoFund
 
 | Flag | Meaning |
 |------|---------|
-| `autoSubmit` | Submit the deploy transaction immediately and connect the kit to the new wallet once the network confirms it. When `false`, the result has every field except `transactionHash`, which is `null`. Submit `signedTransactionXdr` with your own code and then connect, or call `deployPendingCredential` with the `credentialId` and the same `policies`; it builds and signs a new transaction (see [Create now, deploy later](#create-now-deploy-later)). |
-| `autoFund` | After deploy, fund the new smart account via Friendbot. Requires `autoSubmit = true` and a `nativeTokenContract` C-address. `nativeTokenContract` must be the native-asset (XLM) Stellar Asset Contract — funding transfers via the native SAC, not an arbitrary token. Testnet-only. |
+| `autoSubmit` | Submit the deployment immediately and connect the kit to the new wallet once the network confirms it. When `false`, `transactionHash` and `fundResult` are `null`. Submit the deployment with your own code (`relayerPayload` to the relayer's `send`, or `signedTransactionXdr`) and then connect, or call `deployPendingCredential` with the `credentialId` and the same `policies`; it builds a new deployment (see [Create now, deploy later](#create-now-deploy-later)). |
+| `autoFund` | After deploy, fund the new smart account via Friendbot. Requires a `nativeTokenContract` C-address and runs only with `autoSubmit = true`. `nativeTokenContract` must be the native-asset (XLM) Stellar Asset Contract: funding transfers via the native SAC, not an arbitrary token. Testnet-only: off testnet, `fundResult` holds 5003. A funding failure does not throw: the wallet is created, the kit connected, and `fundResult` holds the error. Cancellation and `SmartAccountWalletCodeNotAccepted` still throw. |
 
 Idiom: drive `autoFund` from `autoSubmit` (funding only makes sense when the deploy runs) and pass `nativeTokenContract` only when funding (`nativeTokenContract: autoFund ? nativeSac : null`).
 
@@ -313,12 +317,12 @@ print('Deploy hash: ${wallet.transactionHash}');
 
 ```dart
 // From the section Kit Lifecycle: kit (OZSmartAccountKit)
-// Step 1: create credential and build a signed deploy tx without submitting.
+// Step 1: create credential and build the deployment without submitting.
 final wallet = await kit.walletOperations.createWallet(
   userName: 'Alice',
   autoSubmit: false,
 );
-// wallet.signedTransactionXdr is populated; wallet.transactionHash is null.
+// wallet.relayerPayload (default deployer) or wallet.signedTransactionXdr is set; wallet.transactionHash is null.
 // The credential is stored with deploymentStatus = OZCredentialDeploymentStatus.pending.
 
 // Step 2: submit later via deployPendingCredential (uses the stored credential).
@@ -334,12 +338,12 @@ To submit with your own code instead, connect by the new `credentialId` after th
 
 ```dart
 // From the section Kit Lifecycle: kit (OZSmartAccountKit)
-// From your app: submitAndConfirm (function that submits a signed envelope and waits until the network confirms it)
+// From your app: submitAndConfirm (function that submits wallet.relayerPayload through the relayer's send, or wallet.signedTransactionXdr, and waits until the network confirms it)
 final wallet = await kit.walletOperations.createWallet(
   userName: 'Alice',
   autoSubmit: false,
 );
-await submitAndConfirm(wallet.signedTransactionXdr);
+await submitAndConfirm(wallet);
 
 // WRONG: kit.transactionOperations.fundWallet(...) here funds the wallet of the kit's
 // previous connection, or throws SmartAccountWalletNotConnected when the kit has none.
@@ -351,22 +355,10 @@ await kit.walletOperations.connectWallet(
 
 ### Create, deploy, and fund on testnet
 
-The deployer account must exist on-chain in every setup: the SDK loads it as the source of the deploy transaction, and a relayer pays only the fee. On a fresh testnet the default deployer does not exist yet, so fund it via Friendbot first, with or without a relayer (skip only when you supplied a funded `deployerKeypair`).
+With the default deployer, the relayer submits the deployment and pays, so `relayerUrl` must be set; the default deployer needs no account. Without `relayerUrl`, or with `forceMethod: OZSubmissionMethod.rpc`, `createWallet(autoSubmit: true)` throws `SmartAccountTransactionSubmissionFailed` (5003) before the passkey prompt. Your own `deployerKeypair` must have a funded account (Friendbot on testnet).
 
 ```dart
-// From the section Direct construction (primary path): config (OZSmartAccountConfig)
-// From the section Kit Lifecycle: kit (OZSmartAccountKit)
-// Ensure the default deployer exists on testnet, with or without a relayer.
-// The default deployer is deterministic, so this preflight is idempotent
-// across processes.
-final deployer = await OZSmartAccountConfig.createDefaultDeployer();
-final server = SorobanServer(config.rpcUrl);
-final existing = await server.getAccount(deployer.accountId);
-if (existing == null) {
-  await FriendBot.fundTestAccount(deployer.accountId);
-  await Future<void>.delayed(const Duration(seconds: 5)); // allow propagation
-}
-
+// From the section Kit Lifecycle: kit (OZSmartAccountKit), configured with relayerUrl
 final wallet = await kit.walletOperations.createWallet(
   userName: 'Alice',
   autoSubmit: true,
@@ -374,6 +366,11 @@ final wallet = await kit.walletOperations.createWallet(
   nativeTokenContract:
       'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC',
 );
+final fund = wallet.fundResult!; // set with autoSubmit + autoFund
+if (!fund.success) {
+  // The wallet exists and the kit is connected; fund again with fundWallet.
+  print('Funding failed: ${fund.error}');
+}
 ```
 
 ### OZDeployPendingResult and deployPendingCredential
@@ -383,7 +380,9 @@ import 'package:dio/dio.dart' as dio;
 
 class OZDeployPendingResult {
   final String contractId;
-  final String signedTransactionXdr;
+  final String? signedTransactionXdr;               // as in OZCreateWalletResult
+  final OZRelayerDeploymentPayload? relayerPayload; // as in OZCreateWalletResult
+  final OZFundWalletResult? fundResult;             // set with autoSubmit + autoFund
   final String? transactionHash; // null when autoSubmit was false
 }
 
@@ -398,13 +397,13 @@ Future<OZDeployPendingResult> deployPendingCredential({
 });
 ```
 
-The credential must already exist in storage, `pending` or `failed`, with a valid `publicKey` and `contractId`. The call builds and signs a new deploy transaction; pass the `policies` that `createWallet` received. The stored `contractId` must equal the address the kit derives from the credential ID, the configured deployer, and the network passphrase. Otherwise the call throws `SmartAccountCredentialInvalid` (3003) before it builds the transaction. Configure the earlier `deployerKeypair` again, or delete the credential and create a new wallet. With `autoSubmit: false` the call returns the signed transaction, and the kit's connection and the credential's status stay as they were. Connect after your own submission as in [Create now, deploy later](#create-now-deploy-later). The Lifecycle under [Credential Management](#credential-management) says when the credential leaves storage.
+The credential must already exist in storage, `pending` or `failed`, with a valid `publicKey` and `contractId`. The call builds a new deployment; pass the `policies` that `createWallet` received. The stored `contractId` must equal the address the kit derives from the credential ID, the configured deployer, and the network passphrase. Otherwise the call throws `SmartAccountCredentialInvalid` (3003) before it builds the transaction. Configure the earlier `deployerKeypair` again, or delete the credential and create a new wallet. With `autoSubmit: false` the call returns the deployment, and the kit's connection and the credential's status stay as they were. Connect after your own submission as in [Create now, deploy later](#create-now-deploy-later). The Lifecycle under [Credential Management](#credential-management) says when the credential leaves storage.
 
 ### Failures
 
-Throws `WebAuthnException`, `SmartAccountValidationException`, `SmartAccountTransactionException`, `SmartAccountCredentialException`, or `SmartAccountStorageException` subtypes. A canceled `cancelToken` replaces any of these with `SmartAccountTransactionSubmissionFailed` (5003). See [Error Handling](#error-handling). With `autoSubmit: true`, the relayer or the RPC must return the hash of the transaction it submits. For a fee bump, that is the fee-bump hash, not the inner one. When the network does not confirm a transaction under the returned hash within the polling time, both methods throw `SmartAccountTransactionTimeout` (5004). The confirmed transaction must have the returned hash and contain the wallet creation the call built, exactly once. Otherwise both methods throw `SmartAccountTransactionSubmissionFailed` (5003), as they do at once for a missing or empty hash. In both cases the kit tries to mark the credential `failed` (Lifecycle under [Credential Management](#credential-management)).
+Throws `WebAuthnException`, `SmartAccountValidationException`, `SmartAccountTransactionException`, `SmartAccountCredentialException`, or `SmartAccountStorageException` subtypes. A canceled `cancelToken` replaces any of these with `SmartAccountTransactionSubmissionFailed` (5003). See [Error Handling](#error-handling). With `autoSubmit: true`, the relayer or the RPC must return the hash of the transaction it submits. For a fee bump, that is the fee-bump hash, not the inner one. When the network does not confirm a transaction under the returned hash within the polling time, both methods throw `SmartAccountTransactionTimeout` (5004). The confirmed transaction must have the returned hash and contain the wallet creation the call built, exactly once. Otherwise both methods throw `SmartAccountTransactionSubmissionFailed` (5003), as they do at once for a missing or empty hash. The credential's status after these errors follows the Lifecycle under [Credential Management](#credential-management). With the default deployer and no relayer route, both methods throw 5003 before the passkey prompt or the build, as described under [Create, deploy, and fund on testnet](#create-deploy-and-fund-on-testnet).
 
-With `autoSubmit: true`, both methods connect the kit to the new wallet once the network confirms the wallet creation, then emit `OZSmartAccountEventWalletConnected` and save the session. An error before the connect, including a failed confirmation check, leaves the kit's previous connection and session as they were. A failed session save, or a funding error, keeps the kit connected to the new wallet. The exception is a wallet whose code is not in `acceptedWasmHashes`: automatic funding then throws `SmartAccountWalletCodeNotAccepted`, disconnects the kit from that wallet, and removes its stored session. When the app cancels the call before this code check, the check does not run and a connection the call has made stays.
+With `autoSubmit: true`, both methods connect the kit to the new wallet once the network confirms the wallet creation, then emit `OZSmartAccountEventWalletConnected` and save the session. An error before the connect, including a failed confirmation check, leaves the kit's previous connection and session as they were. A failed session save, or a failed funding, keeps the kit connected to the new wallet. The exception is a wallet whose code is not in `acceptedWasmHashes`: automatic funding then throws `SmartAccountWalletCodeNotAccepted`, disconnects the kit from that wallet, and removes its stored session. When the app cancels the call before this code check, the check does not run and a connection the call has made stays.
 
 A catch for `SmartAccountTransactionSubmissionFailed` receives it; `cancelToken.isCancelled` tells it apart from a failed submission.
 
@@ -943,7 +942,7 @@ final result = await kit.transactionOperations.submit(
 );
 ```
 
-The SDK simulates the host function, signs auth entries whose address matches the connected smart account, re-simulates, and submits. Pass an empty `auth` list in most cases. Supplied entries go into the first simulation. The SDK submits the entries the simulation returns and signs those of the connected smart account. See [XDR](./xdr.md) for constructing `XdrHostFunction` values.
+The SDK simulates the host function, signs auth entries whose address matches the connected smart account, re-simulates, and submits. Pass an empty `auth` list in most cases. Supplied entries go into the first simulation. The SDK signs the entries of the connected smart account that the simulation returns and refuses entries for other addresses, as described under [Lifecycle](#lifecycle). See [XDR](./xdr.md) for constructing `XdrHostFunction` values.
 
 ### fundWallet
 
@@ -967,7 +966,7 @@ final amount = await kit.transactionOperations.fundWallet(
 print('Funded $amount XLM');
 ```
 
-Use it after `createWallet(autoSubmit: true, autoFund: false)` to defer funding, or to top up during development. Throws `SmartAccountWalletNotConnected`, `SmartAccountValidationException` (invalid SAC address), `SmartAccountInvalidInput` (7003) when the simulated transfer through `nativeTokenContract` holds a wallet change (see [adminContractCall](#admincontractcall)), or `SmartAccountTransactionException` (Friendbot/submission failures).
+The transfer goes through the RPC with the throw-away account as source and fee payer, also when a relayer is configured; `forceMethod: OZSubmissionMethod.relayer` sends it through the relayer. Use it after `createWallet(autoSubmit: true, autoFund: false)` to defer funding, or to top up during development. Throws `SmartAccountTransactionSubmissionFailed` (5003) before any request off testnet, `SmartAccountWalletNotConnected`, `SmartAccountValidationException` (invalid SAC address), `SmartAccountInvalidInput` (7003) when the simulated transfer through `nativeTokenContract` holds a wallet change (see [adminContractCall](#admincontractcall)), or `SmartAccountTransactionException` (Friendbot/submission failures).
 
 ### Submission modes
 
@@ -975,10 +974,15 @@ Use it after `createWallet(autoSubmit: true, autoFund: false)` to defer funding,
 enum OZSubmissionMethod { relayer, rpc }
 ```
 
-The kit auto-selects: relayer when `relayerUrl` is configured, otherwise direct RPC. Override per call with `forceMethod`:
+The kit auto-selects: relayer when `relayerUrl` is configured, otherwise direct RPC. Reads, the first simulation, and a relayer submission of the host function with the signed auth entries need no deployer account. When an entry has source-account credentials, the relayer gets the transaction signed by the deployer instead. That envelope and the RPC route use the deployer as source; it pays the fee on the RPC route, the relayer for the envelope:
+
+- The default deployer never sources a transaction. On those routes every submitting method throws `SmartAccountTransactionSubmissionFailed` (5003) with "The shared default deployer G... must never be a transaction source or fee payer", after its input checks and before any passkey or external signer is asked. Configure `relayerUrl`, or your own `deployerKeypair`.
+- Your own `deployerKeypair` must exist on-chain; otherwise the call throws 5003 after signing, with "The fee-paying source account G... must exist on-chain to submit this transaction".
+
+Override per call with `forceMethod`:
 
 ```dart
-// From the section Kit Lifecycle: kit (OZSmartAccountKit)
+// From the section Kit Lifecycle: kit (OZSmartAccountKit), configured with your own funded deployerKeypair
 // From your app: to (String), tokenId (String)
 final result = await kit.transactionOperations.transfer(
   tokenContract: tokenId,
@@ -989,11 +993,11 @@ final result = await kit.transactionOperations.transfer(
 // Forcing OZSubmissionMethod.relayer with no relayer configured throws SmartAccountTransactionException.
 ```
 
-When a relayer is configured the SDK selects the fee-sponsorship path automatically; use a relayer you operate or trust on mainnet. For the hash that a wallet deployment needs, see [Failures](#failures).
+Use a relayer you operate or trust on mainnet. For the hash that a wallet deployment needs, see [Failures](#failures).
 
 ### Lifecycle
 
-Each `transfer` / `contractCall` / `executeAndSubmit` call simulates, prompts WebAuthn once per matching auth entry (usually one per transaction), re-simulates with real signatures, submits, then polls for confirmation. Before the first prompt, every signing operation with an auth entry of the smart account reads its instance entry once and checks the code. This includes the multi-signer operations. Code that is not in `acceptedWasmHashes` throws `SmartAccountWalletCodeNotAccepted`. A missing instance entry throws `SmartAccountTransactionSigningFailed` with "Transaction signing failed: Smart account <contractId> has no contract instance entry, so its code cannot be checked before signing". `transfer` takes a decimal `String` amount (parsed internally), so it has no 2^53 concern; the `BigInt`-end-to-end caveat applies only to hand-built i128 args passed through `contractCall` / `submit` (see [BigInt for large amounts](#bigint-for-large-amounts)).
+Each `transfer` / `contractCall` / `executeAndSubmit` call simulates, prompts WebAuthn once per matching auth entry (usually one per transaction), re-simulates with real signatures, submits, then polls for confirmation. A call that signs with the connected passkey alone throws `SmartAccountInvalidInput` (7003) "The authorization entry is not for the connected smart account" before the passkey signs when the simulation returns an `ADDRESS` or `ADDRESS_V2` entry for another address. Before the first prompt, every signing operation with an auth entry of the smart account reads its instance entry once and checks the code. This includes the multi-signer operations. Code that is not in `acceptedWasmHashes` throws `SmartAccountWalletCodeNotAccepted`. A missing instance entry throws `SmartAccountTransactionSigningFailed` with "Transaction signing failed: Smart account <contractId> has no contract instance entry, so its code cannot be checked before signing". `transfer` takes a decimal `String` amount (parsed internally), so it has no 2^53 concern; the `BigInt`-end-to-end caveat applies only to hand-built i128 args passed through `contractCall` / `submit` (see [BigInt for large amounts](#bigint-for-large-amounts)).
 
 ---
 
@@ -1012,6 +1016,7 @@ class OZStoredCredential {
   final String? contractId;
   final OZCredentialDeploymentStatus deploymentStatus; // default: pending
   final String? deploymentError;
+  final String? deploymentTransactionHash;    // hash of the deployment, when known
   final int createdAt;                        // ms since epoch
   final int? lastUsedAt;
   final String? nickname;
@@ -1029,7 +1034,8 @@ enum OZCredentialDeploymentStatus { pending, failed }
 ```text
 pending         --[createWallet(autoSubmit: true) succeeds]--> deleted from storage
 pending, failed --[deployPendingCredential(autoSubmit: true) succeeds]--> deleted from storage
-pending, failed --[building, submitting, or confirming the deploy transaction fails]--> failed (deploymentError set)
+pending, failed --[building or submitting the deployment fails, or it fails on chain]--> failed (deploymentError set; deploymentTransactionHash after an on-chain failure)
+pending, failed --[confirmation times out or its check fails]--> pending (deploymentError, deploymentTransactionHash set)
 pending, failed --[connectWallet with this credentialId or its passkey finds the contract on-chain, code in acceptedWasmHashes]--> deleted from storage
 pending, failed --[sync discovers contract on-chain]--> deleted from storage
 failed          --[deleteCredential]--> deleted from storage
@@ -1523,8 +1529,9 @@ The contract address for a smart account is deterministic given the same credent
 ```dart
 import 'dart:convert';
 
-// From the section Create, deploy, and fund on testnet: deployer (KeyPair)
+// From the section Kit Lifecycle: kit (OZSmartAccountKit)
 // From your app: walletResult (OZCreateWalletResult)
+final deployer = await kit.getDeployer();
 final String derived = SmartAccountUtils.deriveContractAddress(
   credentialId: base64Url.decode(base64Url.normalize(walletResult.credentialId)), // raw credential-ID bytes
   deployerPublicKey: deployer.accountId,                     // G-address of deployer
@@ -1565,36 +1572,18 @@ static Uint8List SmartAccountUtils.extractPublicKeyFromRegistration({
 
 ## Deployer Details
 
-The deployer is the Stellar keypair whose G-address signs the deploy transaction. Its public key participates in address derivation, so the contract address is deterministic per deployer + credential.
+The deployer is the Stellar keypair that signs the deployment. Its public key participates in address derivation, so the contract address is deterministic per deployer + credential.
 
-### Default deployer
+Anyone who knows the SDK can reconstruct the secret of the [default deployer](#default-deployer). The SDK therefore uses it only to sign the authorization of a wallet creation, never as a transaction source or fee payer. For the relayer it needs, see [Create, deploy, and fund on testnet](#create-deploy-and-fund-on-testnet) and [Submission modes](#submission-modes). After deployment, only the configured signers (passkeys, delegated, Ed25519) can authorize operations; the deployer is not a signer or admin and cannot move funds or change policies.
 
-```dart
-// Internally: KeyPair derived from SHA-256('openzeppelin-smart-account-kit').
-final KeyPair defaultDeployer =
-    await OZSmartAccountConfig.createDefaultDeployer();
-```
-
-The default deployer's secret is publicly derivable — anyone who knows the SDK can reconstruct it. This is safe by design: the deployer has no post-deploy authority. After deployment, only the configured signers (passkeys, delegated, Ed25519) can authorize operations; the deployer is not a signer or admin and cannot move funds or change policies.
-
-Implications: every app using the default deployer shows the same deployer G-address on-chain (no attribution); if that shared G-address is funded on mainnet, anyone who knows the derivation can spend its XLM on deploys. Treat the default deployer as a testnet convenience or pair it with a relayer.
-
-Set `deployerKeypair` to a keypair you control for mainnet attribution and to avoid the shared-address concerns. Clients that do not know the deployer keypair cannot derive addresses locally — run an indexer for discovery in that case.
-
-### Fee payment summary
-
-| Setup | Who pays the deploy fee |
-|-------|-------------------------|
-| Relayer configured | Relayer (via fee-bump) |
-| No relayer, default deployer | Testnet only: the default deployer G-address, funded via Friendbot |
-| No relayer, custom deployer | Your custom deployer G-address (must be funded) |
+Every app using the default deployer shows the same deployer G-address on-chain; set `deployerKeypair` to a keypair you control for mainnet attribution. Clients that do not know the deployer public key cannot derive addresses locally; they need an indexer.
 
 ### Going to mainnet
 
 - Set `networkPassphrase` to the mainnet passphrase and point `rpcUrl` at a mainnet Soroban RPC.
 - Stop using Friendbot. `FriendBot.fundTestAccount` targets testnet only — fund mainnet accounts with real XLM out-of-band.
 - Set `autoFund: false` on `createWallet` and `deployPendingCredential`, and fund wallets out-of-band. `autoFund` funds through `fundWallet`, which draws on Friendbot and works on testnet only.
-- Choose the deployer. Keep the shared default deployer with a relayer: addresses stay interoperable with the Stellar smart-account-kit, the relayer pays the fees, and no app funds the shared deployer account. Or set your own funded `deployerKeypair`: your wallets get their own address namespace, and discovery runs through an indexer.
+- Choose the deployer. Keep the shared default deployer with a relayer: addresses stay interoperable with the Stellar smart-account-kit, the relayer pays the fees, and no app funds the shared deployer account. Or set your own funded `deployerKeypair`: your wallets get their own address namespace, and clients without its public key need an indexer.
 - Audit `storage`: `OZInMemoryStorageAdapter` loses the stored credential metadata on process exit, so pending deployments and silent reconnects are lost. The passkey still reconnects through address derivation or the indexer; only losing every signer loses the account.
 - Replace any testnet-only contract addresses (WASM hash, WebAuthn verifier, policy contracts) with mainnet values; cross-check against the network passphrase.
 - Consider shortening `signatureExpirationLedgers` from the default 720 for high-value flows.
@@ -1683,9 +1672,9 @@ OZConstants.friendbotReserveXlm;    // 5
 
 ## Pitfall recap
 
-- BigInt for large amounts: `transfer`/`fundWallet` take decimal `String` amounts; `contractCall` i128 args are `BigInt` via `Util.bigIntToI128ScVal(OZTransactionOperations.amountToBaseUnits(...))`. <a id="bigint-for-large-amounts"></a>
+- BigInt for large amounts: `transfer` takes a decimal `String` amount; `contractCall` i128 args are `BigInt` via `Util.bigIntToI128ScVal(OZTransactionOperations.amountToBaseUnits(...))`. <a id="bigint-for-large-amounts"></a>
 - C-address alphabet is base32 `A-Z` + `2-7` (RFC 4648) — never use digits `0`, `1`, `8`, `9`. Invalid C-addresses are rejected silently by `StrKey.isValidContractId` and surface as `SmartAccountConfigurationException` / `SmartAccountValidationException`.
 - `await` is required for async external-signer methods, especially `canSignFor` and `removeAll`. `addEd25519FromRawKey`, `canSignEd25519For`, and `removeEd25519` are synchronous — do not `await` them.
-- `autoFund` is testnet/Friendbot-only and requires `autoSubmit: true` plus a `nativeTokenContract`.
+- `autoFund` needs a `nativeTokenContract`, runs only with `autoSubmit: true`, and funds on testnet only; off testnet `fundResult` holds 5003.
 - Call `close()` last; RPC-backed manager calls fail after `close()`.
 - Clear in-memory external signing material on both success and failure (`try/finally`). See [Multi-signer cleanup lifecycle](#multi-signer-cleanup-lifecycle).

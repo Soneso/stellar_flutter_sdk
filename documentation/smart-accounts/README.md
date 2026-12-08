@@ -139,7 +139,7 @@ final config = OZSmartAccountConfig(
   webauthnVerifierAddress: '<C-address of the WebAuthn verifier>',
   webauthnProvider: webauthn,
   storage: OZPlatformStorageAdapter(),         // optional: defaults to OZInMemoryStorageAdapter
-  relayerUrl: 'https://relayer.example.com', // optional: enables fee sponsoring
+  relayerUrl: 'https://relayer.example.com', // required for submissions with the default deployer
   indexerUrl: 'https://indexer.example.com', // optional: enables credential lookup
 );
 
@@ -163,14 +163,15 @@ final wallet = await kit.walletOperations.createWallet(
 // wallet.credentialId         -- Base64URL-encoded credential ID
 // wallet.contractId           -- Stellar C-address of the deployed contract
 // wallet.publicKey            -- 65-byte uncompressed secp256r1 public key
-// wallet.signedTransactionXdr -- signed deploy envelope (always populated)
+// wallet.relayerPayload       -- deployment sent to the relayer (default deployer)
+// wallet.fundResult           -- funding outcome (set when autoFund = true)
 // wallet.transactionHash      -- deployment tx hash (set when autoSubmit = true)
 
 // Step 4: Transfer tokens
 //
 // Triggers a WebAuthn authentication ceremony (biometric prompt) to sign
-// the authorization entry. If a relayer is configured, the transaction is
-// fee-sponsored.
+// the authorization entry. The relayer submits the transaction and pays the
+// fee.
 
 final result = await kit.transactionOperations.transfer(
   tokenContract: '<C-address of token contract>',
@@ -289,12 +290,12 @@ final headless =
 
 When `createWallet(autoSubmit: false)` is used, or if a deployment fails
 after the credential is created, use `deployPendingCredential`: it builds,
-signs, and submits a new deploy transaction. The credential must exist in local
+signs, and submits a new deployment. The credential must exist in local
 storage, and the kit must use the same deployer as `createWallet` did
 ([`deployPendingCredential`](api-reference.md#deploypendingcredential)).
-The `signedTransactionXdr` field on `OZCreateWalletResult` is
-always populated regardless of `autoSubmit`, so it can also be submitted
-externally.
+`OZCreateWalletResult` always carries the deployment, so it can also be
+submitted externally: `relayerPayload` with the default deployer,
+`signedTransactionXdr` with your own.
 
 ```dart
 final result = await kit.walletOperations.deployPendingCredential(
@@ -463,11 +464,11 @@ the rest have defaults. The constructor validates inputs and throws
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `deployerKeypair` | `KeyPair?` | `null` (uses default) | Keypair used for contract deployment. If `null`, derived from `SHA-256("openzeppelin-smart-account-kit")`. See [How wallet deployment works](#how-wallet-deployment-works). |
+| `deployerKeypair` | `KeyPair?` | `null` (uses default) | Keypair used for contract deployment. If `null`, derived from `SHA-256("openzeppelin-smart-account-kit")`, which submits only through a relayer. See [How wallet deployment works](#how-wallet-deployment-works). |
 | `sessionExpiryMs` | `int` | `604800000` (7 days) | Session duration in milliseconds. Sessions enable reconnection without re-authentication. |
 | `signatureExpirationLedgers` | `int` | `720` (~1 hour) | Auth entry expiration in ledgers (~5 seconds per ledger). Prevents replay attacks. Must be `>= 1`. |
 | `timeoutInSeconds` | `int` | `30` | Sets each transaction's TimeBounds (`max_time = now + timeoutInSeconds`; `0` = no expiry), bounding how long a signed transaction stays valid for submission. Must be `>= 0`. |
-| `relayerUrl` | `String?` | `null` | Relayer endpoint for fee-sponsored transactions. When set, users do not pay gas fees. |
+| `relayerUrl` | `String?` | `null` | Relayer endpoint for fee-sponsored transactions. When set, users do not pay gas fees. Required for submissions with the default deployer. |
 | `indexerUrl` | `String?` | `null` | Indexer endpoint for credential-to-contract discovery. When `null`, falls back to the built-in per-network default (testnet/mainnet). |
 | `webauthnProvider` | `WebAuthnProvider?` | `null` | Platform-specific WebAuthn implementation. Required for `createWallet`, `connectWallet(prompt: true)`, `authenticatePasskey`, and any passkey-signing flow. |
 | `storage` | `OZStorageAdapter?` | `OZInMemoryStorageAdapter()` | Credential and session persistence. Use a platform-specific adapter in production. Per-platform adapters and trade-offs are documented in the [Android](webauthn-android.md#storage-adapters), [iOS](webauthn-ios.md#storage-adapters), and [web](webauthn-web.md#storage-adapters) setup pages. |
@@ -584,37 +585,13 @@ The command prints a hex string. Use it as `accountWasmHash` in your `OZSmartAcc
 
 ## How wallet deployment works
 
-By default, `createWallet` builds and signs a transaction that deploys
-a Soroban smart-account contract. With `autoSubmit: true` the SDK
-submits it; otherwise your app submits it, or calls
-`deployPendingCredential` ([Retrying Failed Deployments](#retrying-failed-deployments)).
-The deployment involves two roles:
-
-**Deployer keypair**: The deployer is the source account of the
-deployment transaction. It serves two purposes:
-
-1. **Address derivation**: The contract address is computed from
-   `hash(deployer_public_key, salt, network_passphrase)` where `salt`
-   is `SHA-256(credential_id)`. This makes the address deterministic --
-   the same credential and deployer always produce the same contract
-   address.
-2. **Transaction signing**: The deployer signs the deployment
-   transaction as its source account.
-
-After deployment, the deployer has no privileges over the contract.
-Only the configured signers (passkeys, delegated accounts, Ed25519
-keys) can authorize operations on the smart account.
-
-**Fee payment**: The deployer account pays the deployment transaction
-fee. When a relayer is configured, the relayer wraps the deployment in
-a fee-bump transaction and sponsors the fee instead, so the deployer
-only needs to exist on the network with the minimum XLM reserve. For
-the hash that the relayer returns, see
-[`createWallet`](api-reference.md#createwallet). If you
-use the default deployer (derived from a well-known seed -- see below),
-you need either a relayer for fee sponsoring or to fund the deployer
-account before deployment. You can also provide your own funded keypair
-via `deployerKeypair` in the config.
+`createWallet` builds a deployment of a Soroban smart-account contract.
+With `autoSubmit: true` the SDK submits it; otherwise your app submits it,
+or calls `deployPendingCredential` ([Retrying Failed Deployments](#retrying-failed-deployments)).
+The deployer fixes the wallet address and authorizes its creation, and has
+no privileges over the contract afterward
+([Developer Onboarding](onboarding.md#deployer)). Contents, routes and fees:
+[`createWallet`](api-reference.md#createwallet).
 
 ## Deterministic address derivation
 
@@ -625,19 +602,14 @@ feature -- it follows from how Soroban computes contract addresses.
 
 ### Default deployer
 
-The SDK provides a default deployer derived from
-`SHA-256("openzeppelin-smart-account-kit")`. This default is suitable for
-testing and simple deployments. Other OpenZeppelin Smart Account SDK
-implementations use the same derivation, so all SDKs produce identical
-results from the same inputs.
+With the default deployer ([Developer Onboarding](onboarding.md#deployer)),
+submitting a deployment or a wallet transaction needs a relayer
+([routes](api-reference.md#ozsubmissionmethod)): its seed is public, so it
+never sources or pays a transaction.
 
 ```dart
 final deployer = await OZSmartAccountConfig.createDefaultDeployer();
 ```
-
-The default deployer's secret seed is publicly derivable. It is intended
-to be used with a relayer that sponsors transaction fees, or funded
-externally.
 
 ### Custom deployers
 
@@ -659,7 +631,7 @@ final config = OZSmartAccountConfig(
 When using a custom deployer, address derivation still works the same
 way: the same deployer + credential ID always produces the same contract
 address. An indexer is recommended for wallet discovery with custom
-deployers, since clients that do not know the deployer keypair cannot
+deployers, since clients that do not know the deployer public key cannot
 derive the address independently.
 
 ### Deterministic Contract Addresses
