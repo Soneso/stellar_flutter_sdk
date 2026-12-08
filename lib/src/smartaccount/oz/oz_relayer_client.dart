@@ -58,7 +58,7 @@ class OZRelayerErrorCodes {
 
 /// Response from the OpenZeppelin smart-account relayer service.
 ///
-/// The relayer wraps transactions with fee bumps and submits them to Stellar,
+/// The relayer pays the fees and submits transactions to Stellar,
 /// enabling gasless onboarding for users with empty wallets.
 class OZRelayerResponse {
   /// Constructs a relayer response.
@@ -135,7 +135,7 @@ class OZRelayerResponse {
 /// Two submission modes are supported:
 ///
 /// 1. **Host function + auth entries** — [send] submits transaction
-///    components separately for the relayer to assemble, fee-bump, and
+///    components separately for the relayer to assemble, pay for, and
 ///    submit.
 /// 2. **Signed transaction envelope** — [sendXdr] submits a complete
 ///    signed envelope for the relayer to fee-bump and submit.
@@ -209,8 +209,8 @@ class OZRelayerClient {
 
   /// Submits a transaction using a host function and authorization entries.
   ///
-  /// The relayer constructs a full transaction from these components, wraps
-  /// it with a fee bump, and submits it to the Stellar network. All
+  /// The relayer constructs a full transaction from these components, pays
+  /// the fees, and submits it to the Stellar network. All
   /// failures are surfaced in the returned [OZRelayerResponse]; this method
   /// does not throw.
   ///

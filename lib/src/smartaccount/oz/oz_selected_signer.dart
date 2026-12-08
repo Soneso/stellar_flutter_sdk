@@ -18,12 +18,9 @@ sealed class OZSelectedSigner {
 final class OZSelectedSignerPasskey extends OZSelectedSigner {
   /// Constructs a passkey selected-signer entry.
   ///
-  /// All fields are optional because the connected passkey can be
-  /// referenced via a default-constructed [OZSelectedSignerPasskey];
-  /// non-connected passkeys must populate at least [credentialIdBytes]
-  /// (used as the WebAuthn `allowCredentials` constraint) and [keyData]
-  /// (used to reconstruct the on-chain external signer for context-rule
-  /// resolution).
+  /// The multi-signer pipeline requires [keyData] for every passkey, the
+  /// connected passkey included. [credentialIdBytes] may be omitted to let
+  /// the WebAuthn provider select the credential.
   const OZSelectedSignerPasskey({
     this.credentialId,
     this.credentialIdBytes,
@@ -40,10 +37,9 @@ final class OZSelectedSignerPasskey extends OZSelectedSigner {
   final Uint8List? credentialIdBytes;
 
   /// External-signer key data (uncompressed secp256r1 public key
-  /// concatenated with the credential ID bytes, in that order). When
-  /// supplied the SDK uses it directly without an on-chain lookup;
-  /// `OZMultiSignerManager.submitWithMultipleSigners` requires it to be
-  /// non-null.
+  /// concatenated with the credential ID bytes, in that order). The
+  /// multi-signer pipeline builds the on-chain signer from it for
+  /// context-rule resolution and signing.
   final Uint8List? keyData;
 
   /// Optional WebAuthn transport hints (`internal`, `hybrid`, `usb`,
