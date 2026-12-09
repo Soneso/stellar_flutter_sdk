@@ -220,15 +220,153 @@ A typical setup involves 3-5 deployed contracts: the smart account (one per user
 The deployer is the Stellar account that creates the smart-account contract on-chain. It has two roles during deployment:
 
 1. **Address derivation**: The credential ID is hashed (SHA-256) to produce a salt, and the contract address is derived from the deployer's public key, the salt, and the network passphrase. The same passkey and deployer always produce the same contract address.
-2. **Signing**: The deployer signs the deployment: the default deployer signs only the authorization of the wallet creation; a deployer of your own signs the deployment transaction as its source account.
+2. **Signing**: The deployer authorizes the wallet creation. The default deployer and a deployer behind `deployerSigner` sign only that authorization entry; a `deployerKeypair` with its secret is the source account of the deployment transaction and authorizes the creation by signing that transaction.
 
 After deployment, the deployer has no privileges over the contract. It cannot move funds, change signers, or modify policies. Only the configured signers can authorize operations.
 
-The SDK provides a default deployer derived from `SHA-256("openzeppelin-smart-account-kit")`, where the hash is used as the Ed25519 seed to generate a deterministic keypair. Its secret key is publicly derivable, so the SDK never lets it source or pay a transaction: with the default deployer, the deployment and every wallet transaction go through a relayer. Other OpenZeppelin Smart Account SDK implementations use the same derivation, so all compatible SDKs produce identical results from the same inputs. Production wallet applications will typically use a custom deployer (via `deployerKeypair` in the config) for attribution and traceability, since the deployer's public key is visible on-chain.
+The SDK provides a default deployer derived from `SHA-256("openzeppelin-smart-account-kit")`, where the hash is used as the Ed25519 seed to generate a deterministic keypair. Its secret key is publicly derivable, so the SDK never lets it source or pay a transaction: with the default deployer, the deployment and every wallet transaction go through a relayer. Other OpenZeppelin Smart Account SDK implementations use the same derivation, so all compatible SDKs produce identical results from the same inputs. Production wallet applications will typically use a custom deployer (`deployerKeypair` or `deployerSigner` in the config) for attribution and traceability, since the deployer's public key is visible on-chain.
 
-The default deployer needs no account. A deployer of your own, set via `deployerKeypair`, must exist on the network. Routes and fees: [`OZSubmissionMethod`](api-reference.md#ozsubmissionmethod).
+Every deployer must exist as an account on the network, and the deployer key's weight must meet the account's medium threshold. The default deployer's account exists on testnet and mainnet; a deployer of your own needs its own account. Routes and fees: [`OZSubmissionMethod`](api-reference.md#ozsubmissionmethod).
 
 If you use a custom deployer, an indexer is recommended for wallet discovery, since clients that do not know the deployer public key cannot derive the contract address independently.
+
+#### Keeping the deployer key on your backend
+
+Set `deployerSigner` to create wallets with your own deployer account while its secret key stays on your backend. An `OZDeployerSigner` gives the deployer's `address` (a `G...` address) and a `signAuthEntry` method that returns the deployer's signature. Do not set it together with `deployerKeypair`; see [OZDeployerSigner](api-reference.md#ozdeployersigner).
+
+When the kit builds a deployment, it calls `signAuthEntry` with the base64 `HashIDPreimage` XDR of the deployer's authorization entry and checks the signature it returns. The options, the signature contract, and the errors are in [OZDeployerSigner](api-reference.md#ozdeployersigner).
+
+With `autoSubmit: true`, the relayer receives the host function and the signed authorization entry, builds the transaction, and pays the fees, so `relayerUrl` is required. With `autoSubmit: false`, the deployment is returned in `relayerPayload` and needs no relayer. Wallet transactions also go only through the relayer. Routes and errors: [createWallet](api-reference.md#createwallet) and [OZSubmissionMethod](api-reference.md#ozsubmissionmethod).
+
+A relayer that filters deployments must allow your deployer address and your account WASM hash. A wallet address derives from the deployer address, the credential ID, and the network, so a signer for the account of your former `deployerKeypair` keeps every wallet address.
+
+The signer forwards the preimage to your backend:
+
+```dart
+import 'package:dio/dio.dart';
+import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+
+/// Asks the app's backend to sign the deployer's authorization entry.
+class BackendDeployerSigner extends OZDeployerSigner {
+  BackendDeployerSigner(this.address, this.signUrl);
+
+  @override
+  final String address;
+  final String signUrl;
+  final Dio _dio = Dio();
+
+  @override
+  Future<OZSignAuthEntryResult> signAuthEntry(
+    String preimageXdr, {
+    required OZSignAuthEntryOptions options,
+  }) async {
+    // Send the user's session with the request, so that the backend can
+    // authenticate the caller.
+    final response = await _dio.post<Map<String, dynamic>>(
+      signUrl,
+      data: {'preimageXdr': preimageXdr},
+    );
+    return OZSignAuthEntryResult(
+      signedAuthEntry: response.data!['signature'] as String,
+    );
+  }
+}
+
+final config = OZSmartAccountConfig(
+  rpcUrl: 'https://soroban-testnet.stellar.org',
+  networkPassphrase: Network.TESTNET.networkPassphrase,
+  accountWasmHash:
+      'c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1',
+  webauthnVerifierAddress:
+      'CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY',
+  relayerUrl: 'https://relayer.example.com', // submits deployments and wallet transactions
+  deployerSigner: BackendDeployerSigner(
+    'GB6A7GGCAFT6JIGYAYKS75NPK7BAUZNH5MC4M7WCTT5UC7X3LCZXTV27',
+    'https://api.example.com/deployer/sign',
+  ),
+);
+```
+
+The backend signs only a preimage that creates one of your wallets. Any other signature lets the caller deploy other code, or wallets with other signers, under your deployer:
+
+```dart
+import 'dart:convert';
+
+import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+
+/// Returns the base64 signature of [deployer] over [preimageXdr] when the
+/// preimage authorizes exactly the creation of one of your wallets, and
+/// null otherwise. Authenticate the user who asks before you call it.
+/// [expectedPolicies] is `OZPolicyManager.policiesToScVal({})` for wallets
+/// without deploy-time policies.
+String? signWalletDeployment(
+  String preimageXdr, {
+  required KeyPair deployer, // with its secret, kept on the backend
+  required Network network,
+  required String accountWasmHash,
+  required String webauthnVerifierAddress,
+  required XdrSCVal expectedPolicies,
+}) {
+  // The preimage is untrusted: any decoding error refuses it.
+  try {
+    final bytes = base64Decode(preimageXdr);
+    final preimage = XdrHashIDPreimage.decode(XdrDataInputStream(bytes));
+    // Sign only bytes that decode to exactly this preimage.
+    final reencoded = XdrDataOutputStream();
+    XdrHashIDPreimage.encode(reencoded, preimage);
+    final auth = preimage.sorobanAuthorization;
+    if (base64Encode(reencoded.bytes) != base64Encode(bytes) ||
+        preimage.discriminant !=
+            XdrEnvelopeType.ENVELOPE_TYPE_SOROBAN_AUTHORIZATION ||
+        auth == null ||
+        Util.bytesToHex(auth.networkID.hash) !=
+            Util.bytesToHex(network.networkId) ||
+        auth.invocation.subInvocations.isNotEmpty) {
+      return null;
+    }
+
+    // The wallet creation: your deployer, your account WASM.
+    final create = auth.invocation.function.createContractV2HostFn;
+    final from = create?.contractIDPreimage.fromAddress;
+    final wasmHash = create?.executable.wasmHash;
+    if (create == null ||
+        from == null ||
+        Address.fromXdr(from.address).accountId != deployer.accountId ||
+        wasmHash == null ||
+        Util.bytesToHex(wasmHash.hash) != accountWasmHash.toLowerCase() ||
+        create.constructorArgs.length != 2) {
+      return null;
+    }
+
+    // One External signer: the WebAuthn verifier and the passkey's 65-byte
+    // public key followed by its credential ID.
+    final signers = create.constructorArgs[0].vec;
+    final signer = signers?.length == 1 ? signers!.single.vec : null;
+    final verifier = signer?.length == 3
+        ? signer![1].address?.contractId
+        : null;
+    final keyData = verifier != null ? signer![2].bytes?.sCBytes : null;
+    if (keyData == null ||
+        signer![0].sym != 'External' ||
+        StrKey.encodeContractId(verifier!.hash) != webauthnVerifierAddress ||
+        keyData.length <= 65 ||
+        create.constructorArgs[1].toBase64EncodedXdrString() !=
+            expectedPolicies.toBase64EncodedXdrString()) {
+      return null;
+    }
+
+    // The salt binds the wallet address to that credential ID.
+    final credentialId = keyData.sublist(65);
+    if (Util.bytesToHex(from.salt.uint256) !=
+        Util.bytesToHex(Util.hash(credentialId))) {
+      return null;
+    }
+    return base64Encode(deployer.sign(Util.hash(bytes)));
+  } catch (_) {
+    return null;
+  }
+}
+```
 
 On testnet, accounts are funded via Friendbot at no cost. On mainnet, deployment and contract operations require XLM for transaction fees and contract storage rent.
 
@@ -236,7 +374,7 @@ On testnet, accounts are funded via Friendbot at no cost. On mainnet, deployment
 
 ### Relayer
 
-A relayer is a server that submits transactions on behalf of users and pays the network fees. Submissions with the default deployer require one. For the hash that the relayer returns for a wallet deployment, see [`createWallet`](api-reference.md#createwallet).
+A relayer is a server that submits transactions on behalf of users and pays the network fees. Submissions with the default deployer or a `deployerSigner` require one. For the hash that the relayer returns for a wallet deployment, see [`createWallet`](api-reference.md#createwallet).
 
 Without a relayer:
 - You need your own deployer, set via `deployerKeypair`, and must fund its account: it pays the fees of the deployment and of every wallet transaction.
@@ -321,7 +459,7 @@ Recall that authorization entries (defined in section 4) are how Soroban authori
 4. The public key and credential ID are passed from the platform's WebAuthn API into the SDK by the `WebAuthnProvider` implementation.
 5. The SDK computes the deterministic contract address: it hashes the credential ID (SHA-256) to produce a salt, then derives the address from the deployer's public key, the salt, and the network passphrase.
 6. A deployment transaction is built that creates the smart-account contract on-chain. The contract is initialised with a default context rule (id `0`) containing the passkey as its sole signer.
-7. The deployer signs the deployment. With the default deployer, the relayer submits it; the transaction of a deployer of your own goes to Soroban RPC or through a relayer for fee sponsoring.
+7. The deployer signs the deployment. With the default deployer or a `deployerSigner`, the relayer submits it; the transaction of a `deployerKeypair` goes to Soroban RPC or through a relayer for fee sponsoring.
 8. The SDK waits until the network confirms the transaction and checks that the confirmed transaction contains this wallet creation. It then connects the kit to the new wallet and saves the session.
 9. The smart-account contract is now live on Stellar at the derived address. It can receive tokens and authorize transactions.
 
@@ -336,7 +474,7 @@ Because smart accounts are contracts, not traditional accounts, they interact wi
 3. It simulates the transaction to determine what authorization entries are needed.
 4. The operating system shows a biometric prompt. The passkey signs a hash of the authorization entry (not the transaction itself, but the specific on-chain authorization payload).
 5. The signed authorization entry is assembled into the transaction.
-6. The transaction is submitted through a relayer for fee sponsoring, or with a deployer of your own directly to Soroban RPC.
+6. The transaction is submitted through a relayer for fee sponsoring, or, with a `deployerKeypair`, directly to Soroban RPC.
 7. On-chain, Soroban calls the smart-account contract's `__check_auth` function. It verifies the passkey signature via the verifier contract and evaluates all policies attached to the matching context rule (spending limits, thresholds, etc.).
 8. If verification passes and all policies are satisfied, the transfer executes.
 
@@ -364,7 +502,7 @@ App builds tx --> SDK simulates --> Passkey signs auth entry --> SDK assembles t
 
 Testnet contract hashes can change when contracts are upgraded or testnet is reset. WASM entries may also expire if their TTL is not extended, though they can be restored. See [Testnet contract addresses](README.md#testnet-contract-addresses) for upload instructions.
 
-**Optional infrastructure**: A relayer server if you want to sponsor transaction fees for users; required for submissions with the default deployer. An indexer server if you want credential-to-contract lookup beyond the default deployer derivation.
+**Optional infrastructure**: A relayer server if you want to sponsor transaction fees for users; required for submissions with the default deployer or a `deployerSigner`. An indexer server if you want credential-to-contract lookup beyond the default deployer derivation.
 
 **Platform-specific WebAuthn setup**: Each platform requires configuration for passkey support. See the platform guides:
 - [Android](webauthn-android.md) -- Credential Manager, Digital Asset Links

@@ -294,8 +294,8 @@ signs, and submits a new deployment. The credential must exist in local
 storage, and the kit must use the same deployer as `createWallet` did
 ([`deployPendingCredential`](api-reference.md#deploypendingcredential)).
 `OZCreateWalletResult` always carries the deployment, so it can also be
-submitted externally: `relayerPayload` with the default deployer,
-`signedTransactionXdr` with your own.
+submitted externally: `relayerPayload` with the default deployer or a
+`deployerSigner`, `signedTransactionXdr` with a `deployerKeypair`.
 
 ```dart
 final result = await kit.walletOperations.deployPendingCredential(
@@ -464,11 +464,12 @@ the rest have defaults. The constructor validates inputs and throws
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `deployerKeypair` | `KeyPair?` | `null` (uses default) | Keypair used for contract deployment. If `null`, derived from `SHA-256("openzeppelin-smart-account-kit")`, which submits only through a relayer. See [How wallet deployment works](#how-wallet-deployment-works). |
+| `deployerKeypair` | `KeyPair?` | `null` (uses default) | Keypair used for contract deployment. If neither it nor `deployerSigner` is set, derived from `SHA-256("openzeppelin-smart-account-kit")`, which submits only through a relayer. See [How wallet deployment works](#how-wallet-deployment-works). |
+| `deployerSigner` | `OZDeployerSigner?` | `null` | Signs the deployments of your own deployer account, for example on your backend, so the app holds no secret of it. See [Keeping the deployer key on your backend](onboarding.md#keeping-the-deployer-key-on-your-backend). |
 | `sessionExpiryMs` | `int` | `604800000` (7 days) | Session duration in milliseconds. Sessions enable reconnection without re-authentication. |
 | `signatureExpirationLedgers` | `int` | `720` (~1 hour) | Auth entry expiration in ledgers (~5 seconds per ledger). Prevents replay attacks. Must be `>= 1`. |
 | `timeoutInSeconds` | `int` | `30` | Sets each transaction's TimeBounds (`max_time = now + timeoutInSeconds`; `0` = no expiry), bounding how long a signed transaction stays valid for submission. Must be `>= 0`. |
-| `relayerUrl` | `String?` | `null` | Relayer endpoint for fee-sponsored transactions. When set, users do not pay gas fees. Required for submissions with the default deployer. |
+| `relayerUrl` | `String?` | `null` | Relayer endpoint for fee-sponsored transactions. When set, users do not pay gas fees. Required for submissions with the default deployer or a `deployerSigner`. |
 | `indexerUrl` | `String?` | `null` | Indexer endpoint for credential-to-contract discovery. When `null`, falls back to the built-in per-network default (testnet/mainnet). |
 | `webauthnProvider` | `WebAuthnProvider?` | `null` | Platform-specific WebAuthn implementation. Required for `createWallet`, `connectWallet(prompt: true)`, `authenticatePasskey`, and any passkey-signing flow. |
 | `storage` | `OZStorageAdapter?` | `OZInMemoryStorageAdapter()` | Credential and session persistence. Use a platform-specific adapter in production. Per-platform adapters and trade-offs are documented in the [Android](webauthn-android.md#storage-adapters), [iOS](webauthn-ios.md#storage-adapters), and [web](webauthn-web.md#storage-adapters) setup pages. |
@@ -614,8 +615,8 @@ final deployer = await OZSmartAccountConfig.createDefaultDeployer();
 ### Custom deployers
 
 Production wallet applications will typically use a custom deployer for
-attribution and traceability. The deployer signs the deployment
-transaction, so its public key is visible on-chain -- a custom deployer
+attribution and traceability. The deployer authorizes every wallet
+creation, so its public key is visible on-chain: a custom deployer
 gives the wallet provider identity and allows distinguishing deployments
 by different providers.
 
@@ -627,6 +628,9 @@ final config = OZSmartAccountConfig(
   deployerKeypair: myFundedKeypair,
 );
 ```
+
+To keep the deployer's secret key on your backend, use `deployerSigner`
+([Keeping the deployer key on your backend](onboarding.md#keeping-the-deployer-key-on-your-backend)).
 
 When using a custom deployer, address derivation still works the same
 way: the same deployer + credential ID always produces the same contract
