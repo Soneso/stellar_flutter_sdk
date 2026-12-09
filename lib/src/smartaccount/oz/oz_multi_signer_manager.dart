@@ -102,7 +102,7 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
   /// mutation function on it; use `adminContractCall` or
   /// `multiSignerAdminContractCall` for such a call.
   ///
-  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
   Future<OZTransactionResult> multiSignerTransfer({
@@ -142,7 +142,7 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
         : OZTransactionOperations.amountToI128ScVal(amount, decimals: decimals);
     await validateSelectedSigners(selectedSigners);
 
-    await ozRefuseSharedDeployerSource(_kit, forceMethod);
+    await ozRefuseDeployerEnvelopeSource(_kit, forceMethod);
 
     final targetArgs = <XdrSCVal>[
       XdrSCVal.forAddress(Address.forContractId(connected.contractId).toXdr()),
@@ -201,7 +201,7 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
   /// mutation function on it; use `adminContractCall` or
   /// `multiSignerAdminContractCall` for such a call.
   ///
-  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
   Future<OZTransactionResult> multiSignerContractCall({
@@ -250,7 +250,7 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
   /// root that differs from this call, or has an `upgrade` root without an
   /// accepted 32-byte target hash or without the smart account as operator.
   ///
-  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
   Future<OZTransactionResult> multiSignerAdminContractCall({
@@ -319,7 +319,7 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
   ///   for each auth entry of the smart account. Without it, automatic
   ///   resolution uses [selectedSigners] and the active rules.
   ///
-  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
   Future<OZTransactionResult> multiSignerExecuteAndSubmit({
@@ -401,7 +401,7 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
   /// diagnostic data. Its reported code is a heuristic selection; see
   /// [SimulateTransactionResponse.reportedContractError] for its limits.
   ///
-  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
   @override
@@ -497,7 +497,7 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
         .whereType<OZSelectedSignerEd25519>()
         .toList(growable: false);
 
-    await ozRefuseSharedDeployerSource(_kit, forceMethod);
+    await ozRefuseDeployerEnvelopeSource(_kit, forceMethod);
 
     // Step 1: simulate to discover auth entries.
     final deployer = await _kit.getDeployer();
@@ -553,10 +553,7 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
         ozResolveSubmissionMethod(_kit, forceMethod) !=
             OZSubmissionMethod.relayer ||
         ozHasSourceAccountAuth(authEntries);
-    if (sendsEnvelope &&
-        await OZSmartAccountConfig.isSharedDeployer(deployer)) {
-      throw ozSharedDeployerSourceRefused(deployer.accountId);
-    }
+    if (sendsEnvelope) await ozRequireEnvelopeSource(_kit.config, deployer);
 
     // Steps 2 and 3: validate the auth entries, select the digest scheme and
     // set the expiration once, before any signer is asked, wallet signers of

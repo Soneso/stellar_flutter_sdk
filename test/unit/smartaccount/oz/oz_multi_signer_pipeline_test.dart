@@ -149,7 +149,11 @@ Future<
     OZStoredCredential stored,
   })
 >
-_harness({RecordingRelayerClient? relayer, KeyPair? deployer}) async {
+_harness({
+  RecordingRelayerClient? relayer,
+  KeyPair? deployer,
+  OZDeployerSigner? deployerSigner,
+}) async {
   final soroban = MockSorobanServer();
   final provider = RecordingWebAuthnProvider();
   deployer ??= KeyPair.random();
@@ -160,6 +164,7 @@ _harness({RecordingRelayerClient? relayer, KeyPair? deployer}) async {
         '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
     webauthnVerifierAddress: _contractA,
     webauthnProvider: provider,
+    deployerSigner: deployerSigner,
   );
   final credentials = StubCredentialManager();
   final stored = OZStoredCredential(
@@ -1033,16 +1038,17 @@ void main() {
           ],
         );
 
-    for (final shared in [true, false]) {
-      final kind = shared ? 'shared' : 'custom';
-      test('$kind deployer, relayer Mode 1: no account request, simulations '
+    for (final kind in ['custom deployer', ...signOnlyDeployerKinds]) {
+      test('$kind, relayer Mode 1: no account request, simulations '
           'at sequence 1, body {func, auth}', () async {
+        final d = kind == 'custom deployer'
+            ? null
+            : await signOnlyDeployer(kind);
         final relayer = buildRelayerHarness();
         final h = await _harness(
           relayer: relayer.client,
-          deployer: shared
-              ? await OZSmartAccountConfig.createDefaultDeployer()
-              : null,
+          deployer: d?.deployer,
+          deployerSigner: d?.signer,
         );
         h.soroban.simulateResponses.addAll([
           _simResponseWithAuthEntry(entry: _makeAddressCredsEntry(_contractA)),
@@ -1057,6 +1063,7 @@ void main() {
         final result = await submit(h.kit);
 
         expect(result.success, isTrue, reason: result.error);
+        expect(d?.signer?.calls, anyOf(isNull, isEmpty));
         expect(h.soroban.getAccountCalls, isEmpty);
         expect(h.soroban.simulateCalls, [
           simulatedFromPlaceholder,
@@ -1107,31 +1114,36 @@ void main() {
       ]);
     });
 
-    test('shared deployer, relayer with a source-account entry: refused '
-        'before the signing pass', () async {
-      final relayer = buildRelayerHarness();
-      final h = await _harness(
-        relayer: relayer.client,
-        deployer: await OZSmartAccountConfig.createDefaultDeployer(),
-      );
-      h.soroban.simulateResponses.add(
-        _simResponseWithAuthEntries(
-          entries: <XdrSorobanAuthorizationEntry>[
-            _makeAddressCredsEntry(_contractA),
-            sourceAccountEntry,
-          ],
-        ),
-      );
+    for (final kind in signOnlyDeployerKinds) {
+      test('$kind, relayer with a source-account entry: refused before the '
+          'signing pass', () async {
+        final d = await signOnlyDeployer(kind);
+        final relayer = buildRelayerHarness();
+        final h = await _harness(
+          relayer: relayer.client,
+          deployer: d.deployer,
+          deployerSigner: d.signer,
+        );
+        h.soroban.simulateResponses.add(
+          _simResponseWithAuthEntries(
+            entries: <XdrSorobanAuthorizationEntry>[
+              _makeAddressCredsEntry(_contractA),
+              sourceAccountEntry,
+            ],
+          ),
+        );
 
-      final error = await captureError(() => submit(h.kit));
+        final error = await captureError(() => submit(h.kit));
 
-      expect(error, sharedDeployerSourceRefused(h.deployer.accountId));
-      expect(h.soroban.simulateCalls, hasLength(1));
-      expect(h.soroban.latestLedgerCallCount, 0);
-      expect(h.soroban.ledgerEntriesCalls, isEmpty);
-      expect(h.provider.authenticateCalls, isEmpty);
-      expect(relayer.adapter.capturedUrls, isEmpty);
-    });
+        expect(error, d.refused(h.deployer.accountId));
+        expect(h.soroban.simulateCalls, hasLength(1));
+        expect(h.soroban.getAccountCalls, isEmpty);
+        expect(h.soroban.latestLedgerCallCount, 0);
+        expect(h.soroban.ledgerEntriesCalls, isEmpty);
+        expect(h.provider.authenticateCalls, isEmpty);
+        expect(relayer.adapter.capturedUrls, isEmpty);
+      });
+    }
 
     for (final mode2 in [false, true]) {
       final route = mode2 ? 'relayer Mode 2' : 'RPC';

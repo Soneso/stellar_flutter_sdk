@@ -31,6 +31,7 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart'
         OZInMemoryStorageAdapter,
         OZStorageAdapter,
         OZSmartAccountConfig,
+        OZDeployerSigner,
         OZExternalSignerManager,
         OZIndexerClient,
         OZRelayerClient,
@@ -1206,18 +1207,100 @@ FeeBumpTransaction wrapDeploymentFeeBump(Transaction submitted) =>
 
 /// Matches the refusal of the shared default deployer [accountId] as the
 /// source or fee payer of a transaction envelope.
-Matcher sharedDeployerSourceRefused(String accountId) =>
+Matcher sharedDeployerSourceRefused(String accountId) => _envelopeSourceRefused(
+  'The shared default deployer, whose key is public, $accountId',
+);
+
+/// Matches the refusal of the `deployerSigner` deployer [accountId] as the
+/// source or fee payer of a transaction envelope.
+Matcher signerDeployerSourceRefused(String accountId) =>
+    _envelopeSourceRefused('The `deployerSigner` deployer $accountId');
+
+/// Matches the refusal of the keypair [accountId] without a secret as the
+/// source or fee payer of a transaction envelope.
+Matcher secretlessSourceRefused(String accountId) =>
+    _envelopeSourceRefused('The deployer without a secret $accountId');
+
+Matcher _envelopeSourceRefused(String deployer) =>
     isA<SmartAccountTransactionSubmissionFailed>()
         .having((e) => e.code.code, 'code', 5003)
         .having(
           (e) => e.message,
           'message',
-          'Transaction submission failed: The shared default deployer '
-              '$accountId must never be a transaction source or fee payer '
-              'because its signing key is public. Use a relayer (the relayer '
-              'or channel account sources and pays) or configure a dedicated '
-              '`deployerKeypair` you control for this path.',
+          'Transaction submission failed: $deployer cannot source or pay a '
+              'transaction. Use a relayer or a `deployerKeypair` with its '
+              'secret.',
         );
+
+/// A deployer whose envelope the SDK refuses to source: the deployer
+/// keypair the kit returns, the [signer] its config carries, and the matcher
+/// of its refusal.
+typedef SignOnlyDeployer = ({
+  KeyPair deployer,
+  RecordingDeployerSigner? signer,
+  Matcher Function(String accountId) refused,
+});
+
+/// The kinds of [signOnlyDeployer].
+const signOnlyDeployerKinds = [
+  'shared deployer',
+  'deployerSigner deployer',
+  'deployer without secret',
+];
+
+/// The shared default deployer, a `deployerSigner` deployer or a deployer
+/// keypair without a secret, by its [kind] in [signOnlyDeployerKinds].
+Future<SignOnlyDeployer> signOnlyDeployer(String kind) async {
+  final key = KeyPair.random();
+  return switch (kind) {
+    'shared deployer' => (
+      deployer: await OZSmartAccountConfig.createDefaultDeployer(),
+      signer: null,
+      refused: sharedDeployerSourceRefused,
+    ),
+    'deployerSigner deployer' => (
+      deployer: KeyPair.fromAccountId(key.accountId),
+      signer: RecordingDeployerSigner(key),
+      refused: signerDeployerSourceRefused,
+    ),
+    _ => (
+      deployer: KeyPair.fromAccountId(key.accountId),
+      signer: null,
+      refused: secretlessSourceRefused,
+    ),
+  };
+}
+
+/// An [OZDeployerSigner] that signs with [keyPair] and records each call;
+/// [respond], when set, answers in its place.
+class RecordingDeployerSigner extends OZDeployerSigner {
+  RecordingDeployerSigner(this.keyPair, {String? address})
+    : address = address ?? keyPair.accountId;
+
+  final KeyPair keyPair;
+
+  @override
+  final String address;
+
+  final calls = <({String preimageXdr, OZSignAuthEntryOptions options})>[];
+
+  FutureOr<OZSignAuthEntryResult> Function(String preimageXdr)? respond;
+
+  /// The base64 signature of [keyPair] over the SHA-256 hash of the
+  /// [preimageXdr] bytes.
+  String sign(String preimageXdr) =>
+      base64Encode(keyPair.sign(Util.hash(base64Decode(preimageXdr))));
+
+  @override
+  Future<OZSignAuthEntryResult> signAuthEntry(
+    String preimageXdr, {
+    required OZSignAuthEntryOptions options,
+  }) async {
+    calls.add((preimageXdr: preimageXdr, options: options));
+    return await respond?.call(preimageXdr) ??
+        OZSignAuthEntryResult(signedAuthEntry: sign(preimageXdr));
+  }
+}
 
 /// Matches the failure for the missing fee-paying deployer account
 /// [accountId].

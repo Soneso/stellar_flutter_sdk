@@ -215,9 +215,10 @@ typedef OZResolveContextRuleIds =
 /// source account, and Mode 1 needs no deployer account. A custom
 /// [OZSmartAccountConfig.deployerKeypair] sources, signs and pays the
 /// transactions sent through the RPC and in Mode 2, so its account must exist.
-/// The shared default deployer never sources an envelope, because its signing
-/// key is public: a submission through the RPC, through a forced relayer while
-/// no relayer is configured, or in Mode 2 throws
+/// A sign-only deployer, the shared default one or that of
+/// [OZSmartAccountConfig.deployerSigner], or a keypair without a secret
+/// never sources an envelope: a submission through the RPC, through a forced
+/// relayer while no relayer is configured, or in Mode 2 throws
 /// [SmartAccountTransactionSubmissionFailed] (5003) before any passkey or
 /// external signer is asked; through the RPC also before any network request.
 ///
@@ -280,7 +281,7 @@ class OZTransactionOperations {
   /// mutation function on it; use `adminContractCall` or
   /// `multiSignerAdminContractCall` for such a call.
   ///
-  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
   Future<OZTransactionResult> transfer({
@@ -335,7 +336,7 @@ class OZTransactionOperations {
         : amountToI128ScVal(amount, decimals: decimals);
     ozRequirePasskeyConnection(connected);
 
-    await ozRefuseSharedDeployerSource(_kit, forceMethod);
+    await ozRefuseDeployerEnvelopeSource(_kit, forceMethod);
 
     final targetArgs = <XdrSCVal>[
       XdrSCVal.forAddress(Address.forContractId(connected.contractId).toXdr()),
@@ -421,7 +422,7 @@ class OZTransactionOperations {
   /// ADDRESS_V2 authorization entry for another address with
   /// [SmartAccountInvalidInput].
   ///
-  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
   Future<OZTransactionResult> contractCall({
@@ -473,7 +474,7 @@ class OZTransactionOperations {
   /// and when the simulation returns an ADDRESS or ADDRESS_V2 authorization
   /// entry for another address.
   ///
-  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
   Future<OZTransactionResult> adminContractCall({
@@ -544,7 +545,7 @@ class OZTransactionOperations {
   /// The optional [cancelToken] follows the cancellation rules of
   /// [OZTransactionOperations].
   ///
-  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
   Future<OZTransactionResult> executeAndSubmit({
@@ -637,8 +638,8 @@ class OZTransactionOperations {
   /// A custom deployer keypair sources, signs and pays the transaction for
   /// direct RPC submissions and for relayer Mode 2 (source-account auth
   /// present). Relayer Mode 1 needs no deployer account and lets the relayer
-  /// supply its own channel account. The shared default deployer is refused
-  /// on the other routes; see "Fee sponsoring" in [OZTransactionOperations].
+  /// supply its own channel account. A sign-only deployer is refused on the
+  /// other routes; see "Fee sponsoring" in [OZTransactionOperations].
   ///
   /// The optional [cancelToken] follows the cancellation rules of
   /// [OZTransactionOperations].
@@ -702,7 +703,7 @@ class OZTransactionOperations {
     // call.
     final credentialId = ozRequirePasskeyConnection(connected);
 
-    await ozRefuseSharedDeployerSource(_kit, forceMethod);
+    await ozRefuseDeployerEnvelopeSource(_kit, forceMethod);
 
     final deployer = await _kit.getDeployer();
 
@@ -730,10 +731,7 @@ class OZTransactionOperations {
         OZSubmissionMethod.relayer;
     final sendsEnvelope =
         !useRelayer || ozHasSourceAccountAuth(simulatedAuthEntries);
-    if (sendsEnvelope &&
-        await OZSmartAccountConfig.isSharedDeployer(deployer)) {
-      throw ozSharedDeployerSourceRefused(deployer.accountId);
-    }
+    if (sendsEnvelope) await ozRequireEnvelopeSource(_kit.config, deployer);
 
     ozCheckCancellation(cancelToken);
 
@@ -1662,7 +1660,7 @@ class OZTransactionOperations {
   ///
   /// Signs the envelope when the path requires it (direct RPC submission
   /// always; relayer Mode 2 when source-account auth is present) and refuses
-  /// to sign it with the shared default deployer. Polls for
+  /// to sign it with a deployer [ozRequireEnvelopeSource] refuses. Polls for
   /// confirmation on the RPC path and after Mode 1 relayer submission.
   Future<OZTransactionResult> _submitOrRelay({
     required Transaction transaction,
@@ -1677,9 +1675,7 @@ class OZTransactionOperations {
     final hasSourceAuth = ozHasSourceAccountAuth(signedAuthEntries);
 
     if (!useRelayer || hasSourceAuth) {
-      if (await OZSmartAccountConfig.isSharedDeployer(signer)) {
-        throw ozSharedDeployerSourceRefused(signer.accountId);
-      }
+      await ozRequireEnvelopeSource(_kit.config, signer);
       transaction.sign(signer, Network(_kit.config.networkPassphrase));
     }
 

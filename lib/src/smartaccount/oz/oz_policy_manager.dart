@@ -286,7 +286,7 @@ class OZPolicyManager {
   /// - [resolveContextRuleIds]: optional per-entry callback that supplies
   ///   the context rule IDs.
   ///
-  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
   Future<OZTransactionResult> addSimpleThreshold({
@@ -335,7 +335,7 @@ class OZPolicyManager {
   /// );
   /// ```
   ///
-  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
   Future<OZTransactionResult> addWeightedThreshold({
@@ -381,7 +381,7 @@ class OZPolicyManager {
   /// - [resolveContextRuleIds]: optional per-entry callback that supplies
   ///   the context rule IDs.
   ///
-  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
   Future<OZTransactionResult> addSpendingLimit({
@@ -442,7 +442,7 @@ class OZPolicyManager {
   /// - [resolveContextRuleIds]: optional per-entry callback that supplies
   ///   the context rule IDs.
   ///
-  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
   Future<OZTransactionResult> removePolicy({
@@ -488,7 +488,7 @@ class OZPolicyManager {
   /// - [resolveContextRuleIds]: optional per-entry callback that supplies
   ///   the context rule IDs.
   ///
-  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
   Future<OZTransactionResult> removePolicyByAddress({
@@ -501,7 +501,7 @@ class OZPolicyManager {
     requireContractAddress(policyAddress, fieldName: 'policyAddress');
     await ozValidateSigningInput(_kit, selectedSigners);
 
-    await ozRefuseSharedDeployerSource(_kit, forceMethod);
+    await ozRefuseDeployerEnvelopeSource(_kit, forceMethod);
 
     final ruleScVal = await _kit.contextRuleManager.getContextRule(
       contextRuleId,
@@ -566,7 +566,7 @@ class OZPolicyManager {
   /// );
   /// ```
   ///
-  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
   Future<OZTransactionResult> addPolicy({

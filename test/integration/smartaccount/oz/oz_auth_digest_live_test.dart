@@ -148,6 +148,74 @@ void main() {
       }
     },
   );
+  test(
+    'deployerSigner deployer through v0.11.0 relayer',
+    timeout: _liveTimeout,
+    () async {
+      final deployer = KeyPair.fromSecretSeedList(
+        Util.hash(
+          Uint8List.fromList(
+            utf8.encode('soneso-smart-account-deployer-signer-test'),
+          ),
+        ),
+      );
+      expect(
+        deployer.accountId,
+        'GDQPJLYUUOATPPYMSLTSTVVW4N3XV73CDY3YH4EPFC34I5EISQYWT5PS',
+      );
+      final server = SorobanServer(_rpcUrl);
+      try {
+        if (await server.getAccount(deployer.accountId) == null) {
+          await fundTestAccountAndAwaitVisibility(
+            deployer.accountId,
+            rpc: server,
+          );
+        }
+      } finally {
+        server.close();
+      }
+      final kit = _kit(
+        _v080,
+        null,
+        deployerSigner: _LocalDeployerSigner(deployer),
+        webauthnProvider: _SoftwareP256WebAuthnProvider(),
+        relayerUrl: _relayerUrl,
+      );
+      try {
+        final created = await kit.walletOperations.createWallet(
+          autoSubmit: true,
+        );
+        expect(created.transactionHash, isNotEmpty);
+        expect(created.signedTransactionXdr, isNull);
+        final instance = await kit.walletOperations.waitForContractVisibleToRpc(
+          created.contractId,
+          null,
+        );
+        final contractData = instance.ledgerEntryDataXdr.contractData!;
+        expect(
+          StrKey.encodeContractIdHex(
+            Address.fromXdr(contractData.contract).contractId!,
+          ),
+          created.contractId,
+        );
+        expect(
+          Util.bytesToHex(contractData.val.instance!.executable.wasmHash!.hash),
+          _v080WasmHash,
+        );
+        expect(kit.isConnected, isTrue);
+        expect(kit.contractId, created.contractId);
+        _result(
+          'deployer-signer-relayer-deploy',
+          _v080,
+          created.contractId,
+          hash: created.transactionHash,
+        );
+      } finally {
+        await kit.close();
+      }
+    },
+  );
+
   // 0.8.0 cases
 
   test('v080 case A', timeout: _liveTimeout, () => _caseA(_v080));
@@ -870,6 +938,7 @@ String _nativeAssetContract() {
 OZSmartAccountKit _kit(
   _AccountBuild build,
   KeyPair? deployer, {
+  OZDeployerSigner? deployerSigner,
   WebAuthnProvider? webauthnProvider,
   String? relayerUrl,
   Map<String, OZAuthDigestScheme>? authDigestSchemes,
@@ -881,6 +950,7 @@ OZSmartAccountKit _kit(
     accountWasmHash: build.wasmHash,
     webauthnVerifierAddress: _webauthnVerifier,
     deployerKeypair: deployer,
+    deployerSigner: deployerSigner,
     webauthnProvider: webauthnProvider,
     relayerUrl: relayerUrl,
     authDigestSchemes:
@@ -1131,6 +1201,26 @@ void _result(
   print(
     'RESULT case=$caseName build=${build.label} wallet=$walletId '
     '${error != null ? 'error=$error' : 'tx=$hash'}',
+  );
+}
+
+/// Signs deployer authorization entries locally with [keyPair].
+class _LocalDeployerSigner extends OZDeployerSigner {
+  _LocalDeployerSigner(this.keyPair);
+
+  final KeyPair keyPair;
+
+  @override
+  String get address => keyPair.accountId;
+
+  @override
+  Future<OZSignAuthEntryResult> signAuthEntry(
+    String preimageXdr, {
+    required OZSignAuthEntryOptions options,
+  }) async => OZSignAuthEntryResult(
+    signedAuthEntry: base64Encode(
+      keyPair.sign(Util.hash(base64Decode(preimageXdr))),
+    ),
   );
 }
 

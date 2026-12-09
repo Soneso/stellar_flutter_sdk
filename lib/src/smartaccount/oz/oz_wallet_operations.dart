@@ -2,6 +2,7 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:collection/collection.dart';
@@ -10,6 +11,7 @@ import 'package:meta/meta.dart';
 
 import '../../account.dart';
 import '../../invoke_host_function_operation.dart';
+import '../../key_pair.dart';
 import '../../memo.dart';
 import '../../muxed_account.dart';
 import '../../network.dart';
@@ -90,7 +92,8 @@ class OZRelayerDeploymentPayload {
 /// Result of a wallet creation operation.
 ///
 /// Exactly one deployment carrier is populated: [signedTransactionXdr] for
-/// a custom deployer or [relayerPayload] for the shared default deployer.
+/// a deployer with a secret or [relayerPayload] for the shared default
+/// deployer or a `deployerSigner`.
 /// The carrier is built also when `autoSubmit` is false.
 class OZCreateWalletResult {
   /// Constructs a wallet-creation result.
@@ -114,10 +117,11 @@ class OZCreateWalletResult {
   /// Uncompressed secp256r1 public key (65 bytes starting with `0x04`).
   final Uint8List publicKey;
 
-  /// Base64-encoded signed deploy envelope for a custom deployer.
+  /// Base64-encoded signed deploy envelope for a deployer with a secret.
   final String? signedTransactionXdr;
 
-  /// Signed authorization payload for the shared default deployer.
+  /// Signed authorization payload for the shared default deployer or a
+  /// `deployerSigner`.
   final OZRelayerDeploymentPayload? relayerPayload;
 
   /// Funding outcome when automatic funding follows a confirmed deployment.
@@ -174,10 +178,11 @@ class OZDeployPendingResult {
   /// Smart account contract address (C-address).
   final String contractId;
 
-  /// Base64-encoded signed deploy envelope for a custom deployer.
+  /// Base64-encoded signed deploy envelope for a deployer with a secret.
   final String? signedTransactionXdr;
 
-  /// Signed authorization payload for the shared default deployer.
+  /// Signed authorization payload for the shared default deployer or a
+  /// `deployerSigner`.
   final OZRelayerDeploymentPayload? relayerPayload;
 
   /// Funding outcome when automatic funding follows a confirmed deployment.
@@ -526,7 +531,8 @@ class OZWalletOperations {
   /// if the confirmed transaction does not hold exactly the wallet creation
   /// this call built.
   /// Throws [SmartAccountTransactionSubmissionFailed] when [autoSubmit] is
-  /// true and the shared default deployer has no configured relayer route.
+  /// true and the shared default deployer or a `deployerSigner` has no
+  /// configured relayer route, or when the deployer keypair holds no secret.
   Future<OZCreateWalletResult> createWallet({
     String userName = 'Smart Account User',
     bool autoSubmit = false,
@@ -582,6 +588,7 @@ class OZWalletOperations {
       for (final entry in effectivePolicies.entries)
         entry.key: entry.value.toScVal(),
     };
+    _requireDeploymentSigning();
     if (autoSubmit) await _requireDeploymentRoute(forceMethod);
 
     ozCheckCancellation(cancelToken);
@@ -1250,7 +1257,8 @@ class OZWalletOperations {
   /// Throws [SmartAccountTransactionSubmissionFailed] if the confirmed
   /// transaction does not hold exactly the wallet creation this call built.
   /// Throws [SmartAccountTransactionSubmissionFailed] when [autoSubmit] is
-  /// true and the shared default deployer has no configured relayer route.
+  /// true and the shared default deployer or a `deployerSigner` has no
+  /// configured relayer route, or when the deployer keypair holds no secret.
   Future<OZDeployPendingResult> deployPendingCredential({
     required String credentialId,
     bool autoSubmit = true,
@@ -1343,6 +1351,7 @@ class OZWalletOperations {
       );
     }
 
+    _requireDeploymentSigning();
     if (autoSubmit) await _requireDeploymentRoute(forceMethod);
 
     final _DeployBuild deployment;
@@ -1452,16 +1461,28 @@ class OZWalletOperations {
     }
   }
 
+  /// Refuses a configured deployer keypair without a secret: nothing could
+  /// sign the deployment.
+  void _requireDeploymentSigning() {
+    final deployer = _kit.config.deployerKeypair;
+    if (deployer != null && !deployer.canSign()) {
+      throw SmartAccountTransactionException.submissionFailed(
+        'The deployer ${deployer.accountId} holds no secret. Configure a '
+        '`deployerSigner` or a `deployerKeypair` with its secret.',
+      );
+    }
+  }
+
   Future<void> _requireDeploymentRoute(OZSubmissionMethod? forceMethod) async {
     final deployer = await _kit.getDeployer();
-    if (await OZSmartAccountConfig.isSharedDeployerOnEnvelopeRoute(
-      deployer,
-      ozResolveSubmissionMethod(_kit, forceMethod),
-      relayerConfigured: _kit.relayerClient != null,
-    )) {
+    if (ozSendsDeployerEnvelope(_kit, forceMethod) &&
+        await _kit.config.isSignOnlyDeployer(deployer)) {
+      final kind = _kit.config.deployerSigner == null
+          ? 'shared default deployer'
+          : '`deployerSigner` deployer';
       throw SmartAccountTransactionException.submissionFailed(
-        'Refusing to source a smart-account deployment from the shared default '
-        'deployer ${deployer.accountId}. It is sign-only: it may sign the deploy '
+        'Refusing to source a smart-account deployment from the $kind '
+        '${deployer.accountId}. It is sign-only: it may sign the deploy '
         'authorization entry, but must never provide the transaction sequence or '
         'fees. Configure a `relayerUrl`, or set a dedicated '
         '`deployerKeypair` you control.',
@@ -1811,7 +1832,8 @@ class OZWalletOperations {
   /// Builds and simulates the deployment, then signs its submission carrier.
   ///
   /// Side-effect-free: callers handle failure-marking outside this method.
-  /// The shared deployer signs only an address authorization entry. A custom
+  /// A sign-only deployer signs only an address authorization entry, through
+  /// [OZSmartAccountConfig.deployerSigner] when one is set. Any other
   /// deployer signs an envelope; on its relayer route the inner fee equals
   /// the resource fee because the relayer supplies the outer fee bump.
   ///
@@ -1864,7 +1886,7 @@ class OZWalletOperations {
     final constructorArgs = <XdrSCVal>[signersScVal, policiesScVal];
 
     final deployer = await _kit.getDeployer();
-    final shared = await OZSmartAccountConfig.isSharedDeployer(deployer);
+    final signOnly = await _kit.config.isSignOnlyDeployer(deployer);
     final salt = SmartAccountUtils.getContractSalt(credentialId);
 
     final deployerSCAddress = Address.forAccountId(deployer.accountId).toXdr();
@@ -1890,11 +1912,11 @@ class OZWalletOperations {
       HostFunction.fromXdr(hostFunction),
       auth: const <SorobanAuthorizationEntry>[],
     );
-    if (!shared)
+    if (!signOnly)
       operation.sourceAccount = MuxedAccount.fromAccountId(deployer.accountId);
 
     final Account deployerAccount;
-    if (shared) {
+    if (signOnly) {
       // The null account provides simulation input only, never sequence or fees.
       deployerAccount = ozSimulationSource();
     } else {
@@ -1955,7 +1977,7 @@ class OZWalletOperations {
       );
     }
 
-    if (shared) {
+    if (signOnly) {
       final auth = simulation.results?.singleOrNull?.auth ?? [];
       final latestLedger = simulation.latestLedger;
       if (transaction.operations.length != 1 ||
@@ -1963,7 +1985,7 @@ class OZWalletOperations {
           auth.length != 1 ||
           latestLedger == null) {
         throw SmartAccountTransactionException.submissionFailed(
-          'Shared deploy simulation did not return one create-contract authorization entry',
+          'Deploy simulation did not return one create-contract authorization entry',
         );
       }
       final SorobanAuthorizedInvocation invocation;
@@ -1973,7 +1995,7 @@ class OZWalletOperations {
         ).rootInvocation;
       } catch (e) {
         throw SmartAccountTransactionException.submissionFailed(
-          'Shared deploy simulation returned authorization for the wrong deployer',
+          'Deploy simulation returned authorization for the wrong deployer',
           cause: e,
         );
       }
@@ -1989,7 +2011,7 @@ class OZWalletOperations {
               createContractArgs.toBase64EncodedXdrString() ||
           invocation.subInvocations.isNotEmpty) {
         throw SmartAccountTransactionException.submissionFailed(
-          'Shared deploy simulation returned authorization for the wrong deployer',
+          'Deploy simulation returned authorization for the wrong deployer',
         );
       }
       final signed = SorobanAuthorizationEntry(
@@ -2000,7 +2022,13 @@ class OZWalletOperations {
           XdrSCVal.forVoid(),
         ),
         invocation,
-      )..sign(deployer, Network(_kit.config.networkPassphrase));
+      );
+      final deployerSigner = _kit.config.deployerSigner;
+      if (deployerSigner == null) {
+        signed.sign(deployer, Network(_kit.config.networkPassphrase));
+      } else {
+        await _signWithDeployerSigner(signed, deployerSigner, deployer);
+      }
       return (
         transaction: null,
         relayerPayload: (func: hostFunction, auth: signed.toXdr()),
@@ -2051,6 +2079,61 @@ class OZWalletOperations {
       relayerPayload: null,
       creationArgs: createContractArgs,
     );
+  }
+
+  /// Signs [entry] for [deployer] through [signer] and sets the signature
+  /// once it is checked. With `autoSubmit` false the entry leaves the SDK
+  /// unsimulated, so a bad signature must fail here.
+  Future<void> _signWithDeployerSigner(
+    SorobanAuthorizationEntry entry,
+    OZDeployerSigner signer,
+    KeyPair deployer,
+  ) async {
+    final stream = XdrDataOutputStream();
+    XdrHashIDPreimage.encode(
+      stream,
+      entry.buildPreimage(Network(_kit.config.networkPassphrase)),
+    );
+    final preimage = Uint8List.fromList(stream.bytes);
+    Never fail(String reason, [Object? cause]) =>
+        throw SmartAccountTransactionException.signingFailed(
+          'deployerSigner $reason',
+          cause: cause,
+        );
+    final OZSignAuthEntryResult result;
+    try {
+      result = await signer.signAuthEntry(
+        base64Encode(preimage),
+        options: OZSignAuthEntryOptions(
+          networkPassphrase: _kit.config.networkPassphrase,
+          address: deployer.accountId,
+        ),
+      );
+    } catch (e) {
+      fail('failed to sign the deployment authorization: $e', e);
+    }
+    Uint8List? signature;
+    try {
+      signature = base64Decode(result.signedAuthEntry);
+    } on FormatException {
+      signature = null;
+    }
+    if (signature == null || signature.length != 64) {
+      fail('returned no 64-byte base64 signature');
+    }
+    final signerAddress = result.signerAddress;
+    if (signerAddress != null && signerAddress != deployer.accountId) {
+      fail(
+        'reported the signer ${keyForMessage(signerAddress)} instead of the '
+        'deployer ${deployer.accountId}',
+      );
+    }
+    if (!deployer.verify(Util.hash(preimage), signature)) {
+      fail('signature does not verify for ${deployer.accountId}');
+    }
+    entry.credentials.addressCredentials!.signature = XdrSCVal.forVec([
+      AccountEd25519Signature(deployer.xdrPublicKey, signature).toXdrSCVal(),
+    ]);
   }
 
   // Private: submit deploy transaction

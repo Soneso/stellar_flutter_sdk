@@ -149,8 +149,9 @@ abstract class OZSmartAccountKitInterface {
   /// Context-rule manager exposed for transaction-pipeline use.
   OZContextRuleManagerInterface get contextRuleManager;
 
-  /// Returns the deployer keypair. Asynchronous because the default deployer
-  /// is derived from a fixed seed.
+  /// Returns the deployer keypair, without a secret for a
+  /// [OZSmartAccountConfig.deployerSigner]. Asynchronous because the default
+  /// deployer is derived from a fixed seed.
   Future<KeyPair> getDeployer();
 
   /// Returns the storage adapter currently in use by the kit.

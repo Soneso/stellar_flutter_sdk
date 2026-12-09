@@ -423,8 +423,10 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
 
   // Internal helpers
 
-  /// Returns the deployer keypair, resolving to the deterministic
-  /// default when [OZSmartAccountConfig.deployerKeypair] is unset.
+  /// Returns the deployer keypair, resolving to the deterministic default
+  /// when neither [OZSmartAccountConfig.deployerKeypair] nor
+  /// [OZSmartAccountConfig.deployerSigner] is set. With a deployer signer it
+  /// holds no secret.
   ///
   /// The first call resolves the deployer via
   /// [OZSmartAccountConfig.effectiveDeployer] and caches the result.

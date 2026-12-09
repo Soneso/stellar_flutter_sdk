@@ -5,6 +5,7 @@
 import 'package:meta/meta.dart';
 
 import '../../account.dart';
+import '../../key_pair.dart';
 import '../../soroban/sac_client.dart';
 import '../../xdr/xdr.dart';
 import '../core/smart_account_errors.dart';
@@ -80,7 +81,7 @@ bool ozHasSourceAccountAuth(List<XdrSorobanAuthorizationEntry> authEntries) =>
 /// a passkey connection when [selectedSigners] is empty, otherwise the
 /// selected signers through
 /// [OZMultiSignerManagerInterface.validateSelectedSigners]. Entry points run
-/// it before [ozRefuseSharedDeployerSource] so that input errors take
+/// it before [ozRefuseDeployerEnvelopeSource] so that input errors take
 /// precedence over the refusal.
 @internal
 Future<void> ozValidateSigningInput(
@@ -114,36 +115,50 @@ String ozRequirePasskeyConnection(OZConnectedState connected) {
   return credentialId;
 }
 
-/// Throws the [ozSharedDeployerSourceRefused] failure when the shared default
-/// deployer would source the envelope of a transaction sent with
-/// [forceMethod] (see [OZSmartAccountConfig.isSharedDeployerOnEnvelopeRoute]).
-/// Callers run it before any prompt and any network request.
+/// Whether a transaction sent with [forceMethod] goes out as an envelope the
+/// deployer sources: through the RPC or without a configured relayer.
 @internal
-Future<void> ozRefuseSharedDeployerSource(
+bool ozSendsDeployerEnvelope(
+  OZSmartAccountKitInterface kit,
+  OZSubmissionMethod? forceMethod,
+) =>
+    ozResolveSubmissionMethod(kit, forceMethod) != OZSubmissionMethod.relayer ||
+    kit.relayerClient == null;
+
+/// Runs [ozRequireEnvelopeSource] for the deployer when [forceMethod] sends
+/// an envelope. Callers run it before any prompt and any network request.
+@internal
+Future<void> ozRefuseDeployerEnvelopeSource(
   OZSmartAccountKitInterface kit,
   OZSubmissionMethod? forceMethod,
 ) async {
-  final deployer = await kit.getDeployer();
-  if (await OZSmartAccountConfig.isSharedDeployerOnEnvelopeRoute(
-    deployer,
-    ozResolveSubmissionMethod(kit, forceMethod),
-    relayerConfigured: kit.relayerClient != null,
-  )) {
-    throw ozSharedDeployerSourceRefused(deployer.accountId);
+  if (ozSendsDeployerEnvelope(kit, forceMethod)) {
+    await ozRequireEnvelopeSource(kit.config, await kit.getDeployer());
   }
 }
 
-/// The failure for the shared default deployer [accountId] as the source or
-/// fee payer of a transaction envelope.
+/// Throws [SmartAccountTransactionSubmissionFailed] when [source] may not
+/// source or pay a transaction envelope.
 @internal
-SmartAccountTransactionSubmissionFailed ozSharedDeployerSourceRefused(
-  String accountId,
-) => SmartAccountTransactionException.submissionFailed(
-  'The shared default deployer $accountId must never be a transaction source '
-  'or fee payer because its signing key is public. Use a relayer (the relayer '
-  'or channel account sources and pays) or configure a dedicated '
-  '`deployerKeypair` you control for this path.',
-);
+Future<void> ozRequireEnvelopeSource(
+  OZSmartAccountConfig config,
+  KeyPair source,
+) async {
+  final String who;
+  if (config.deployerSigner != null && !source.canSign()) {
+    who = 'The `deployerSigner` deployer';
+  } else if (await OZSmartAccountConfig.isSharedDeployer(source)) {
+    who = 'The shared default deployer, whose key is public,';
+  } else if (!source.canSign()) {
+    who = 'The deployer without a secret';
+  } else {
+    return;
+  }
+  throw SmartAccountTransactionException.submissionFailed(
+    '$who ${source.accountId} cannot source or pay a transaction. Use a '
+    'relayer or a `deployerKeypair` with its secret.',
+  );
+}
 
 /// The failure for a missing deployer account [accountId] that would source
 /// and pay a transaction envelope.

@@ -1202,6 +1202,146 @@ void main() {
       expect(defaultConfig == wider, isFalse);
     });
   });
+
+  group('deployerSigner', () {
+    final address = KeyPair.random().accountId;
+    OZSmartAccountConfig Function(OZDeployerSigner?, KeyPair?) via(
+      String entry,
+    ) =>
+        (signer, keypair) => switch (entry) {
+          'constructor' => OZSmartAccountConfig(
+            rpcUrl: _validRpcUrl,
+            networkPassphrase: _validPassphrase,
+            accountWasmHash: _validWasmHash,
+            webauthnVerifierAddress: _validVerifier,
+            deployerKeypair: keypair,
+            deployerSigner: signer,
+          ),
+          'builder' => OZSmartAccountConfig.builder(
+            rpcUrl: _validRpcUrl,
+            networkPassphrase: _validPassphrase,
+            accountWasmHash: _validWasmHash,
+            webauthnVerifierAddress: _validVerifier,
+          ).deployerKeypair(keypair).deployerSigner(signer).build(),
+          _ => _validConfig().copyWith(
+            deployerKeypair: keypair,
+            deployerSigner: signer,
+          ),
+        };
+
+    Matcher invalid(String details) => isA<SmartAccountInvalidConfig>().having(
+      (e) => e.message,
+      'message',
+      'Invalid configuration: $details',
+    );
+
+    for (final entry in ['constructor', 'builder', 'copyWith']) {
+      test('$entry refuses deployerKeypair with deployerSigner', () {
+        expect(
+          () => via(entry)(_TestDeployerSigner(address), KeyPair.random()),
+          throwsA(
+            invalid(
+              'deployerKeypair and deployerSigner are mutually exclusive; '
+              'set one of them',
+            ),
+          ),
+        );
+      });
+
+      test('$entry refuses a signer address that is not a G-address', () {
+        final seed = KeyPair.random().secretSeed;
+        final muxed = StrKey.encodeStellarMuxedAccountId(Uint8List(40));
+        final contract = StrKey.encodeContractId(Uint8List(32));
+        final muxedContract = StrKey.encodeMuxedContractId(Uint8List(40));
+        for (final (value, shown) in [
+          (muxed, 'a muxed account (M...) address: $muxed'),
+          (contract, 'a contract (C...) address: $contract'),
+          (muxedContract, 'a muxed contract (W...) address: $muxedContract'),
+          (seed, 'a secret seed (S...)'),
+        ]) {
+          expect(
+            () => via(entry)(_TestDeployerSigner(value), null),
+            throwsA(
+              invalid(
+                'deployerSigner.address must be an account (G...) address, '
+                'got: $shown',
+              ),
+            ),
+          );
+        }
+      });
+
+      test('$entry carries the signer and resolves a deployer without a '
+          'secret', () async {
+        final signer = _TestDeployerSigner(address);
+        final config = via(entry)(signer, null);
+
+        expect(config.deployerSigner, same(signer));
+        final deployer = await config.effectiveDeployer();
+        expect(deployer.accountId, address);
+        expect(deployer.canSign(), isFalse);
+
+        final kit = OZSmartAccountKit.create(config: config);
+        try {
+          final first = await kit.getDeployer();
+          expect(first.accountId, address);
+          expect(first.canSign(), isFalse);
+          expect(await kit.getDeployer(), same(first));
+        } finally {
+          await kit.close();
+        }
+      });
+    }
+
+    test('copyWith keeps or clears the signer', () {
+      final signer = _TestDeployerSigner(address);
+      final config = _validConfig().copyWith(deployerSigner: signer);
+
+      expect(config.copyWith(timeoutInSeconds: 5).deployerSigner, same(signer));
+      expect(
+        config
+            .copyWith(deployerSigner: null, setDeployerSigner: true)
+            .deployerSigner,
+        isNull,
+      );
+    });
+
+    test('equality compares the signer by identity', () {
+      final signer = _TestDeployerSigner(address);
+      final config = _validConfig().copyWith(deployerSigner: signer);
+      final copy = config.copyWith(timeoutInSeconds: config.timeoutInSeconds);
+      final other = _validConfig().copyWith(
+        deployerSigner: _TestDeployerSigner(address),
+      );
+
+      expect(_TestDeployerSigner(address), _TestDeployerSigner(address));
+      expect(copy, config);
+      expect(copy.hashCode, config.hashCode);
+      expect(other == config, isFalse);
+      expect(other == _validConfig(), isFalse);
+    });
+  });
+}
+
+/// An [OZDeployerSigner] whose instances all compare equal, so that config
+/// equality must compare signers by identity to tell them apart.
+class _TestDeployerSigner extends OZDeployerSigner {
+  _TestDeployerSigner(this.address);
+
+  @override
+  final String address;
+
+  @override
+  Future<OZSignAuthEntryResult> signAuthEntry(
+    String preimageXdr, {
+    required OZSignAuthEntryOptions options,
+  }) => throw UnsupportedError('not used in config tests');
+
+  @override
+  bool operator ==(Object other) => other is _TestDeployerSigner;
+
+  @override
+  int get hashCode => 0;
 }
 
 /// Minimal [OZExternalEd25519SignerAdapter] stub used to test equality and

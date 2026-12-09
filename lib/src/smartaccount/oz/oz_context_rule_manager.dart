@@ -108,7 +108,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   /// when any policy address is invalid. Throws [SmartAccountInvalidAddress]
   /// when a Delegated signer is not a G-address.
   ///
-  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
   Future<OZTransactionResult> addContextRule({
@@ -665,7 +665,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   /// - [resolveContextRuleIds]: optional per-entry callback that supplies
   ///   the context rule IDs.
   ///
-  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
   Future<OZTransactionResult> updateName({
@@ -711,7 +711,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   /// - [resolveContextRuleIds]: optional per-entry callback that supplies
   ///   the context rule IDs.
   ///
-  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
   Future<OZTransactionResult> updateValidUntil({
@@ -756,7 +756,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   /// - [resolveContextRuleIds]: optional per-entry callback that supplies
   ///   the context rule IDs.
   ///
-  /// Throws [SmartAccountTransactionSubmissionFailed] when the shared default
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
   Future<OZTransactionResult> removeContextRule({

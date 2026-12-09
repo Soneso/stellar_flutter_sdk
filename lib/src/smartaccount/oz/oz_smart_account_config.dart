@@ -19,7 +19,6 @@ import '../../soroban/soroban_server.dart';
 import 'oz_indexer_client.dart';
 import 'oz_policy_manager.dart';
 import 'oz_smart_account_auth.dart';
-import 'oz_smart_account_types.dart';
 import 'oz_storage_adapter.dart';
 
 /// Account WASM hashes (lowercase hex) whose digest scheme needs no
@@ -39,6 +38,23 @@ const Map<String, OZAuthDigestScheme> _knownAuthDigestSchemes =
     };
 
 final RegExp _wasmHashPattern = RegExp(r'^[0-9a-fA-F]{64}$');
+
+/// Signs the wallet deployments of the app's own deployer account, for
+/// example on the app's backend, so that the app holds no secret of it.
+abstract class OZDeployerSigner {
+  const OZDeployerSigner();
+
+  /// The deployer account (G...). Every wallet address derives from it.
+  String get address;
+
+  /// Returns the base64 Ed25519 signature of [address] over SHA-256 of the
+  /// base64-decoded bytes of [preimageXdr], a `HashIDPreimage` XDR. The SDK
+  /// verifies it.
+  Future<OZSignAuthEntryResult> signAuthEntry(
+    String preimageXdr, {
+    required OZSignAuthEntryOptions options,
+  });
+}
 
 /// Configuration for OpenZeppelin Smart Account operations.
 ///
@@ -74,9 +90,10 @@ final RegExp _wasmHashPattern = RegExp(r'^[0-9a-fA-F]{64}$');
 /// invalid (e.g. `accountWasmHash` or an `authDigestSchemes` key is not a
 /// 64-character hex string, two `authDigestSchemes` keys that differ only in
 /// case map to different schemes, `webauthnVerifierAddress` is not a valid
-/// C-address, or an `acceptedWasmHashes` list that is empty, holds an entry
+/// C-address, an `acceptedWasmHashes` list that is empty, holds an entry
 /// that is not a 64-character hex string, lacks `accountWasmHash`, or holds a
-/// hash without a digest scheme).
+/// hash without a digest scheme, `deployerSigner` set together with
+/// `deployerKeypair`, or a `deployerSigner` address that is not a G-address).
 class OZSmartAccountConfig {
   /// Constructs a configuration for OpenZeppelin Smart Account operations.
   ///
@@ -94,6 +111,7 @@ class OZSmartAccountConfig {
     required this.accountWasmHash,
     required this.webauthnVerifierAddress,
     this.deployerKeypair,
+    this.deployerSigner,
     this.sessionExpiryMs = OZConstants.defaultSessionExpiryMs,
     this.signatureExpirationLedgers = Util.ledgersPerHour,
     this.timeoutInSeconds = OZConstants.defaultTimeoutSeconds,
@@ -140,6 +158,21 @@ class OZSmartAccountConfig {
         'webauthnVerifierAddress must be a valid contract address '
         '(C...), got: ${keyForMessage(webauthnVerifierAddress)}',
       );
+    }
+    final signer = deployerSigner;
+    if (signer != null) {
+      if (deployerKeypair != null) {
+        throw SmartAccountConfigurationException.invalidConfig(
+          'deployerKeypair and deployerSigner are mutually exclusive; '
+          'set one of them',
+        );
+      }
+      if (!StrKey.isValidStellarAccountId(signer.address)) {
+        throw SmartAccountConfigurationException.invalidConfig(
+          'deployerSigner.address must be an account (G...) address, got: '
+          '${addressForMessage(signer.address)}',
+        );
+      }
     }
     if (maxContextRuleScanId < 0) {
       throw SmartAccountConfigurationException.invalidConfig(
@@ -306,7 +339,7 @@ class OZSmartAccountConfig {
 
   /// Keypair used for deploying smart account contracts.
   ///
-  /// When `null` a deterministic deployer is derived from
+  /// When neither it nor [deployerSigner] is set, a deployer is derived from
   /// `SHA256("openzeppelin-smart-account-kit")`. Production apps typically
   /// use a custom deployer for attribution and traceability. A custom deployer
   /// supplies the sequence and pays the fees of deployments and transactions
@@ -315,6 +348,11 @@ class OZSmartAccountConfig {
   /// deployment and every transaction need a relayer. Neither controls user
   /// wallets.
   final KeyPair? deployerKeypair;
+
+  /// Signs the deployments of the app's own deployer without its secret.
+  /// That deployer never sources or pays a transaction, so submissions need
+  /// a relayer. Mutually exclusive with [deployerKeypair]. Default: `null`.
+  final OZDeployerSigner? deployerSigner;
 
   /// Session expiry time in milliseconds. Sessions enable silent
   /// reconnection without re-authentication. Default: 604_800_000
@@ -487,17 +525,11 @@ class OZSmartAccountConfig {
   static Future<bool> isSharedDeployer(KeyPair deployer) async =>
       deployer.accountId == (await createDefaultDeployer()).accountId;
 
-  /// Recognizes the shared deployer on a route that would make it the
-  /// envelope source: [method] is the RPC, or the relayer while no relayer is
-  /// configured.
+  /// Whether [deployer] signs only deployment authorization entries: it is
+  /// the shared default deployer, or [deployerSigner] is set.
   @internal
-  static Future<bool> isSharedDeployerOnEnvelopeRoute(
-    KeyPair deployer,
-    OZSubmissionMethod method, {
-    required bool relayerConfigured,
-  }) async =>
-      (method != OZSubmissionMethod.relayer || !relayerConfigured) &&
-      await isSharedDeployer(deployer);
+  Future<bool> isSignOnlyDeployer(KeyPair deployer) async =>
+      deployerSigner != null || await isSharedDeployer(deployer);
 
   /// Returns a [OZSmartAccountConfigBuilder] for fluent construction. See the
   /// class-level doc for a usage example.
@@ -527,7 +559,7 @@ class OZSmartAccountConfig {
   );
 
   /// Returns the deployer keypair, creating the deterministic default if
-  /// none is configured.
+  /// none is configured. With [deployerSigner] it holds no secret.
   ///
   /// Asynchronous because the default-deployer derivation hashes a fixed
   /// seed and constructs an Ed25519 keypair.
@@ -536,6 +568,8 @@ class OZSmartAccountConfig {
   Future<KeyPair> effectiveDeployer() async {
     final configured = deployerKeypair;
     if (configured != null) return configured;
+    final signer = deployerSigner;
+    if (signer != null) return KeyPair.fromAccountId(signer.address);
     return createDefaultDeployer();
   }
 
@@ -551,10 +585,11 @@ class OZSmartAccountConfig {
   /// Returns a copy of this configuration with the given fields replaced.
   ///
   /// Each named argument defaults to the current value of the corresponding
-  /// field. Pass [setDeployerKeypair] / [setRelayerUrl] /
-  /// [setIndexerUrl] / [setWebauthnProvider] / [setExternalWallet] /
-  /// [setExternalEd25519Adapter] / [setSorobanServer] as `true` together
-  /// with the corresponding `null` argument to clear an optional field.
+  /// field. Pass [setDeployerKeypair] / [setDeployerSigner] /
+  /// [setRelayerUrl] / [setIndexerUrl] / [setWebauthnProvider] /
+  /// [setExternalWallet] / [setExternalEd25519Adapter] / [setSorobanServer]
+  /// as `true` together with the corresponding `null` argument to clear an
+  /// optional field.
   OZSmartAccountConfig copyWith({
     String? rpcUrl,
     String? networkPassphrase,
@@ -562,6 +597,8 @@ class OZSmartAccountConfig {
     String? webauthnVerifierAddress,
     KeyPair? deployerKeypair,
     bool setDeployerKeypair = false,
+    OZDeployerSigner? deployerSigner,
+    bool setDeployerSigner = false,
     int? sessionExpiryMs,
     int? signatureExpirationLedgers,
     int? timeoutInSeconds,
@@ -594,6 +631,9 @@ class OZSmartAccountConfig {
       deployerKeypair: setDeployerKeypair
           ? deployerKeypair
           : (deployerKeypair ?? this.deployerKeypair),
+      deployerSigner: setDeployerSigner
+          ? deployerSigner
+          : (deployerSigner ?? this.deployerSigner),
       sessionExpiryMs: sessionExpiryMs ?? this.sessionExpiryMs,
       signatureExpirationLedgers:
           signatureExpirationLedgers ?? this.signatureExpirationLedgers,
@@ -633,6 +673,8 @@ class OZSmartAccountConfig {
         accountWasmHash == other.accountWasmHash &&
         webauthnVerifierAddress == other.webauthnVerifierAddress &&
         deployerKeypair == other.deployerKeypair &&
+        // Identity: a deployer signer is stateful, as the adapters below.
+        identical(deployerSigner, other.deployerSigner) &&
         sessionExpiryMs == other.sessionExpiryMs &&
         signatureExpirationLedgers == other.signatureExpirationLedgers &&
         timeoutInSeconds == other.timeoutInSeconds &&
@@ -675,6 +717,7 @@ class OZSmartAccountConfig {
     accountWasmHash,
     webauthnVerifierAddress,
     deployerKeypair,
+    identityHashCode(deployerSigner),
     sessionExpiryMs,
     signatureExpirationLedgers,
     timeoutInSeconds,
@@ -725,6 +768,7 @@ class OZSmartAccountConfigBuilder {
   final String _accountWasmHash;
   final String _webauthnVerifierAddress;
   KeyPair? _deployerKeypair;
+  OZDeployerSigner? _deployerSigner;
   int _sessionExpiryMs = OZConstants.defaultSessionExpiryMs;
   int _signatureExpirationLedgers = Util.ledgersPerHour;
   int _timeoutInSeconds = OZConstants.defaultTimeoutSeconds;
@@ -744,10 +788,16 @@ class OZSmartAccountConfigBuilder {
       const <String, OZAuthDigestScheme>{};
   List<String>? _acceptedWasmHashes;
 
-  /// Sets the deployer keypair. Pass `null` to use the deterministic
-  /// default.
+  /// Sets the deployer keypair. With `null` and no deployer signer the kit
+  /// uses the deterministic default.
   OZSmartAccountConfigBuilder deployerKeypair(KeyPair? value) {
     _deployerKeypair = value;
+    return this;
+  }
+
+  /// Sets [OZSmartAccountConfig.deployerSigner].
+  OZSmartAccountConfigBuilder deployerSigner(OZDeployerSigner? value) {
+    _deployerSigner = value;
     return this;
   }
 
@@ -878,6 +928,7 @@ class OZSmartAccountConfigBuilder {
       accountWasmHash: _accountWasmHash,
       webauthnVerifierAddress: _webauthnVerifierAddress,
       deployerKeypair: _deployerKeypair,
+      deployerSigner: _deployerSigner,
       sessionExpiryMs: _sessionExpiryMs,
       signatureExpirationLedgers: _signatureExpirationLedgers,
       timeoutInSeconds: _timeoutInSeconds,
