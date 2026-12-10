@@ -189,6 +189,10 @@ class _DeploymentHarness {
     );
     mock.getAccountResponses.add(_deployerAccount(this.deployer));
     mock.simulateResponses.add(_simResponseEmpty(minResourceFee: 500));
+    // A failed creation reads whether its address holds a contract.
+    mock.ledgerEntriesDefault = GetLedgerEntriesResponse(<String, dynamic>{})
+      ..entries = []
+      ..latestLedger = 1000;
     kit = FakePipelineKit(
       config: OZSmartAccountConfig(
         rpcUrl: 'https://rpc.invalid',
@@ -205,6 +209,7 @@ class _DeploymentHarness {
       credentialManager: credentials,
       relayerClient: relayer,
       storage: storage,
+      contextRuleManager: OZContextRuleManager(FakePipelineKit()),
     );
     kit.events.addListener(events.add);
   }
@@ -332,6 +337,17 @@ Future<void> _expectNoConnection(
   expect(events.whereType<OZSmartAccountEventWalletConnected>(), isEmpty);
 }
 
+void _expectDeploymentPending(
+  StubCredentialManager credentials,
+  String reason,
+  String hash,
+) {
+  final stored = credentials.peek(_credentialIdB64)!;
+  expect(stored.deploymentStatus, OZCredentialDeploymentStatus.pending);
+  expect(stored.deploymentError, 'Transaction submission failed: $reason');
+  expect(stored.deploymentTransactionHash, hash);
+}
+
 void _expectDeploymentFailure(
   StubCredentialManager credentials,
   String reason, {
@@ -401,6 +417,16 @@ Future<Object> _deploy(
     : TestWalletOperations(
         h.kit,
       ).createWallet(autoSubmit: autoSubmit, cancelToken: cancelToken);
+
+/// Expects the record of the created wallet approved for it: `deployed` with
+/// the birth WASM of the configured account build.
+void _expectApproved(_DeploymentHarness h) {
+  final record = h.credentials.peek(_credentialIdB64)!;
+  expect(record.deploymentStatus, OZCredentialDeploymentStatus.deployed);
+  expect(record.birthWasmHash, fakeKitWasmHash);
+  expect(record.contractId, h.contractId);
+  expect(record.isPrimary, isTrue);
+}
 
 /// A deployment through the shared default deployer, or through [signer]
 /// as `deployerSigner` when one is given, whose simulation answers as
@@ -710,7 +736,7 @@ void main() {
         }
         expect(h.mock.sendCalls, isEmpty);
         expect(h.mock.getAccountCalls, isEmpty);
-        expect(h.credentials.peek(_credentialIdB64), isNull);
+        _expectApproved(h);
         await _expectConnectedSession(h.kit, h.contractId);
       });
     }
@@ -718,13 +744,16 @@ void main() {
     test('retry refuses before rebuild and leaves status unchanged', () async {
       final h = await _sharedHarness();
       h.injectPending();
-      await h.credentials.recordDeploymentOutcome(
-        status: OZCredentialDeploymentStatus.failed,
-        credentialId: _credentialIdB64,
-        error: 'earlier',
+      h.credentials.inject(
+        h.credentials
+            .peek(_credentialIdB64)!
+            .copyWith(
+              deploymentStatus: OZCredentialDeploymentStatus.failed,
+              deploymentError: 'earlier',
+            ),
       );
       final before = h.credentials.peek(_credentialIdB64);
-      h.credentials.recordedOutcomes.clear();
+      h.credentials.savedRecords.clear();
       await expectLater(
         TestWalletOperations(
           h.kit,
@@ -1020,31 +1049,35 @@ void main() {
     }
   });
 
-  test('createWallet_cancelledRegistration_savesPendingNotPrimary', () async {
-    final h = _DeploymentHarness();
-    final provider = h.kit.config.webauthnProvider as RecordingWebAuthnProvider;
-    final registration = provider.registerResponses.single;
-    final token = dio.CancelToken();
-    provider.registerResponses[0] = () {
-      token.cancel();
-      return registration;
-    };
-    expect(
-      await captureError(
-        () => TestWalletOperations(
-          h.kit,
-        ).createWallet(autoSubmit: true, cancelToken: token),
-      ),
-      cancelledFailure(token.cancelError!),
-    );
-    final stored = h.credentials.peek(_credentialIdB64)!;
-    expect(stored.deploymentStatus, OZCredentialDeploymentStatus.pending);
-    expect(stored.isPrimary, isFalse);
-    expect(h.credentials.recordedOutcomes, isEmpty);
-    expect(h.mock.simulateCalls, isEmpty);
-    expect(h.mock.sendCalls, isEmpty);
-    await _expectNoConnection(h.kit, h.events);
-  });
+  test(
+    'createWallet_cancelledRegistration_savesPrimaryPendingRecord',
+    () async {
+      final h = _DeploymentHarness();
+      final provider =
+          h.kit.config.webauthnProvider as RecordingWebAuthnProvider;
+      final registration = provider.registerResponses.single;
+      final token = dio.CancelToken();
+      provider.registerResponses[0] = () {
+        token.cancel();
+        return registration;
+      };
+      expect(
+        await captureError(
+          () => TestWalletOperations(
+            h.kit,
+          ).createWallet(autoSubmit: true, cancelToken: token),
+        ),
+        cancelledFailure(token.cancelError!),
+      );
+      final stored = h.credentials.peek(_credentialIdB64)!;
+      expect(stored.deploymentStatus, OZCredentialDeploymentStatus.pending);
+      expect(stored.isPrimary, isTrue);
+      expect(h.credentials.recordedOutcomes, isEmpty);
+      expect(h.mock.simulateCalls, isEmpty);
+      expect(h.mock.sendCalls, isEmpty);
+      await _expectNoConnection(h.kit, h.events);
+    },
+  );
 
   test('cancelled boundary never invokes its body', () async {
     final token = dio.CancelToken()..cancel();
@@ -1088,22 +1121,26 @@ void main() {
       Future<OZStoredCredential?> prepare(_DeploymentHarness h) async {
         if (!retry) return null;
         h.injectPending();
-        await h.credentials.recordDeploymentOutcome(
-          status: OZCredentialDeploymentStatus.failed,
-          credentialId: _credentialIdB64,
-          error: 'earlier deployment failed',
+        h.credentials.inject(
+          h.credentials
+              .peek(_credentialIdB64)!
+              .copyWith(
+                deploymentStatus: OZCredentialDeploymentStatus.failed,
+                deploymentError: 'earlier deployment failed',
+              ),
         );
-        h.credentials.recordedOutcomes.clear();
+        h.credentials.savedRecords.clear();
         return h.credentials.peek(_credentialIdB64);
       }
 
+      // The deployment status and error stay; the build may have stored the
+      // hash of the signed transaction.
       void expectUnchanged(_DeploymentHarness h, OZStoredCredential? before) {
-        expect(h.credentials.recordedOutcomes, isEmpty);
-        expect(h.credentials.deletedCredentialIds, isEmpty);
         if (retry) {
-          expect(h.credentials.peek(_credentialIdB64), same(before));
+          final record = h.credentials.peek(_credentialIdB64)!;
           expect(before!.deploymentStatus, OZCredentialDeploymentStatus.failed);
-          expect(before.deploymentError, 'earlier deployment failed');
+          expect(record.deploymentStatus, before.deploymentStatus);
+          expect(record.deploymentError, 'earlier deployment failed');
         } else {
           expect(
             h.credentials.peek(_credentialIdB64)!.deploymentStatus,
@@ -1183,7 +1220,7 @@ void main() {
               throw error;
             }),
           );
-          final before = await prepare(h);
+          await prepare(h);
           h.confirmSubmitted();
           expect(
             await captureError(() => run(h, token)),
@@ -1194,11 +1231,11 @@ void main() {
             h.events.whereType<OZSmartAccountEventWalletConnected>(),
             hasLength(1),
           );
-          expectUnchanged(h, before);
+          _expectApproved(h);
         }
       });
 
-      test('${method}_cancelBeforeDeletion_keepsConnectedCredential', () async {
+      test('${method}_cancelDuringSessionWrite_keepsApprovedRecord', () async {
         final token = dio.CancelToken();
         final h = _DeploymentHarness(
           storage: RecordingSessionStorage(token.cancel),
@@ -1214,12 +1251,16 @@ void main() {
           h.events.whereType<OZSmartAccountEventWalletConnected>(),
           hasLength(1),
         );
-        expectUnchanged(h, before);
+        _expectApproved(h);
+        expect(
+          before?.deploymentStatus ?? OZCredentialDeploymentStatus.pending,
+          isNot(OZCredentialDeploymentStatus.deployed),
+        );
       });
 
       test('${method}_cancelDuringVisibility_keepsRefusedConnection', () async {
         final h = _DeploymentHarness();
-        final before = await prepare(h);
+        await prepare(h);
         final token = dio.CancelToken();
         h.confirmSubmitted();
         h.mock.getContractDataResponses.add(() {
@@ -1240,11 +1281,11 @@ void main() {
           h.events.whereType<OZSmartAccountEventWalletConnected>(),
           hasLength(1),
         );
-        expectUnchanged(h, before);
+        _expectApproved(h);
         expect(funding.fundWalletCalls, isEmpty);
       });
 
-      for (final stage in ['send', 'poll', 'mark', 'delete']) {
+      for (final stage in ['send', 'poll', 'mark']) {
         test(
           '${method}_${stage}DioCancellation_isNotSwallowedOrRetried',
           () async {
@@ -1261,14 +1302,10 @@ void main() {
               h.mock.sendResponses.add(
                 SendTransactionResponse({})..status = 'ERROR',
               );
-              h.credentials.recordDeploymentOutcomeError = error;
+              h.credentials.markError = error;
             } else {
               h.confirmSubmitted();
-              if (stage == 'poll') {
-                h.mock.getTransactionResponses[0] = error;
-              } else {
-                h.credentials.deleteCredentialError = error;
-              }
+              h.mock.getTransactionResponses[0] = error;
             }
             expect(
               await captureError(() => run(h, token)),
@@ -1277,27 +1314,14 @@ void main() {
             expect(token.isCancelled, isFalse);
             expect(
               h.mock.getTransactionCalls,
-              hasLength(stage == 'poll' || stage == 'delete' ? 1 : 0),
+              hasLength(stage == 'poll' ? 1 : 0),
             );
-            if (stage == 'delete') {
-              await _expectConnectedSession(h.kit, h.contractId);
-              expect(h.credentials.deletedCredentialIds, [_credentialIdB64]);
-            } else {
-              await _expectNoConnection(h.kit, h.events);
-            }
-            if (stage == 'mark') {
-              expect(h.credentials.recordedOutcomes, hasLength(1));
-            } else {
-              expect(h.credentials.recordedOutcomes, isEmpty);
-            }
-            if (retry) {
-              expect(h.credentials.peek(_credentialIdB64), same(before));
-            } else {
-              expect(
-                h.credentials.peek(_credentialIdB64)!.deploymentStatus,
-                OZCredentialDeploymentStatus.pending,
-              );
-            }
+            await _expectNoConnection(h.kit, h.events);
+            expect(
+              h.credentials.recordedOutcomes,
+              hasLength(stage == 'mark' ? 1 : 0),
+            );
+            expectUnchanged(h, before);
           },
         );
       }
@@ -1371,7 +1395,8 @@ void main() {
               );
               _expectDeploymentFailure(
                 h.credentials,
-                'Relayer error: Request cancelled',
+                'Transaction submission failed: Deployment relayer error: '
+                'Request cancelled',
               );
             }
             expect(h.mock.getTransactionCalls, isEmpty);
@@ -1381,35 +1406,17 @@ void main() {
       }
     }
 
-    test('createWallet_primaryStateError_isSwallowed', () async {
+    test('createWallet_writesThePrimaryPendingRecordOnce', () async {
       final h = _DeploymentHarness();
-      h.credentials.setPrimaryError = StateError(
-        'primary metadata unavailable',
-      );
 
-      final result = await TestWalletOperations(h.kit).createWallet();
+      await TestWalletOperations(h.kit).createWallet();
 
-      expect(result.credentialId, _credentialIdB64);
-      expect(result.contractId, h.contractId);
-      expect(result.signedTransactionXdr, isNotEmpty);
-      expect(result.relayerPayload, isNull);
-      expect(result.fundResult, isNull);
-    });
-
-    test('createWallet_primaryDioCancellation_isNotSwallowed', () async {
-      final h = _DeploymentHarness();
-      final error = dio.DioException.requestCancelled(
-        requestOptions: dio.RequestOptions(path: '/primary'),
-        reason: 'cancelled',
-      );
-      h.credentials.setPrimaryError = error;
-      expect(
-        await captureError(() => TestWalletOperations(h.kit).createWallet()),
-        cancelledFailure(error),
-      );
-      expect(h.mock.getAccountCalls, isEmpty);
-      expect(h.credentials.recordedOutcomes, isEmpty);
-      await _expectNoConnection(h.kit, h.events);
+      final first = h.credentials.savedRecords.first;
+      expect(first.deploymentStatus, OZCredentialDeploymentStatus.pending);
+      expect(first.isPrimary, isTrue);
+      expect(first.contractId, h.contractId);
+      expect(first.birthWasmHash, isNull);
+      expect(h.credentials.peek(_credentialIdB64)!.isPrimary, isTrue);
     });
 
     for (final cancel in [false, true]) {
@@ -1446,7 +1453,7 @@ void main() {
           requestOptions: dio.RequestOptions(path: '/mark'),
           reason: 'marking cancelled',
         );
-        h.credentials.recordDeploymentOutcomeError = error;
+        h.credentials.markError = error;
         h.mock.sendResponses.add(_sendPending(hash: 'unfound'));
         h.mock.getTransactionDefault = Exception('RPC unavailable');
         expect(
@@ -1578,8 +1585,7 @@ void main() {
         );
         expect(fund.transactionHash, isNull);
         await _expectConnectedSession(h.kit, h.contractId);
-        expect(h.credentials.peek(_credentialIdB64), isNull);
-        expect(h.credentials.deletedCredentialIds, [_credentialIdB64]);
+        _expectApproved(h);
         expect(funding.fundWalletCalls, isEmpty);
       });
 
@@ -1616,7 +1622,7 @@ void main() {
                   ? isA<SmartAccountTransactionSubmissionFailed>()
                   : isA<SmartAccountTransactionTimeout>(),
             );
-            expect(h.credentials.peek(_credentialIdB64), isNull);
+            _expectApproved(h);
             await _expectConnectedSession(h.kit, h.contractId);
           },
         );
@@ -1657,7 +1663,7 @@ void main() {
                 ? result.fundResult
                 : (result as OZDeployPendingResult).fundResult;
             expect(fund, funding.fundResultDefault);
-            expect(h.credentials.peek(_credentialIdB64), isNull);
+            _expectApproved(h);
             await _expectConnectedSession(h.kit, h.contractId);
           },
         );
@@ -1826,27 +1832,6 @@ void main() {
         },
       );
 
-      test('${method}_deleteFailure_keepsConnection', () async {
-        final h = _DeploymentHarness();
-        if (retry) h.injectPending();
-        h.confirmSubmitted();
-        h.credentials.deleteCredentialError = StateError('deletion failed');
-        if (retry) {
-          final result = await TestWalletOperations(
-            h.kit,
-          ).deployPendingCredential(credentialId: _credentialIdB64);
-          expect(result.contractId, h.contractId);
-        } else {
-          final result = await TestWalletOperations(
-            h.kit,
-          ).createWallet(autoSubmit: true);
-          expect(result.contractId, h.contractId);
-        }
-        await _expectConnectedSession(h.kit, h.contractId);
-        expect(h.credentials.deletedCredentialIds, [_credentialIdB64]);
-        expect(h.credentials.peek(_credentialIdB64), isNotNull);
-      });
-
       test('${method}_storageFailure_staysUnconnected', () async {
         final h = _DeploymentHarness();
         final error = retry
@@ -1874,21 +1859,28 @@ void main() {
 
     test('deployPendingCredential_buildOnly_keepsFailedUnconnected', () async {
       final h = _DeploymentHarness()..injectPending();
-      await h.credentials.recordDeploymentOutcome(
-        status: OZCredentialDeploymentStatus.failed,
-        credentialId: _credentialIdB64,
-        error: 'earlier deployment failed',
+      h.credentials.inject(
+        h.credentials
+            .peek(_credentialIdB64)!
+            .copyWith(
+              deploymentStatus: OZCredentialDeploymentStatus.failed,
+              deploymentError: 'earlier deployment failed',
+            ),
       );
-      final failed = h.credentials.peek(_credentialIdB64);
       final result = await TestWalletOperations(h.kit).deployPendingCredential(
         credentialId: _credentialIdB64,
         autoSubmit: false,
       );
       expect(result.contractId, h.contractId);
-      expect(h.credentials.peek(_credentialIdB64), same(failed));
+      final record = h.credentials.peek(_credentialIdB64)!;
+      expect(record.deploymentStatus, OZCredentialDeploymentStatus.failed);
       expect(
-        h.credentials.peek(_credentialIdB64)!.deploymentStatus,
-        OZCredentialDeploymentStatus.failed,
+        record.deploymentTransactionHash,
+        _deploymentHash(
+          AbstractTransaction.fromEnvelopeXdrString(
+            result.signedTransactionXdr!,
+          ),
+        ),
       );
       await _expectNoConnection(h.kit, h.events);
     });
@@ -1897,13 +1889,16 @@ void main() {
       'deployPendingCredential_buildOnly_thenConnectByCredentialId_connects',
       () async {
         final h = _DeploymentHarness()..injectPending();
-        await h.credentials.recordDeploymentOutcome(
-          status: OZCredentialDeploymentStatus.failed,
-          credentialId: _credentialIdB64,
-          error: 'earlier deployment failed',
+        h.credentials.inject(
+          h.credentials
+              .peek(_credentialIdB64)!
+              .copyWith(
+                deploymentStatus: OZCredentialDeploymentStatus.failed,
+                deploymentError: 'earlier deployment failed',
+              ),
         );
         final ops = TestWalletOperations(h.kit);
-        await ops.deployPendingCredential(
+        final built = await ops.deployPendingCredential(
           credentialId: _credentialIdB64,
           autoSubmit: false,
         );
@@ -1911,8 +1906,33 @@ void main() {
           h.credentials.peek(_credentialIdB64)!.deploymentStatus,
           OZCredentialDeploymentStatus.failed,
         );
-        h.mock.getContractDataResponses.add(
-          walletInstanceLedgerEntries(h.contractId).entries!.single,
+        // The app submitted the signed transaction; the connect finds it
+        // by the hash the build stored.
+        h.mock.ledgerEntriesResponses.add(
+          walletInstanceLedgerEntries(h.contractId),
+        );
+        h.mock.getTransactionResponses.add(
+          _confirmedEnvelope(built.signedTransactionXdr!),
+        );
+        h.mock.simulateResponses
+          ..add(
+            simulationReturning(
+              contextRuleScVal(
+                signers: webAuthnSignersScVal(
+                  _validSecp256r1PublicKey(),
+                  base64Url.decode(base64Url.normalize(_credentialIdB64)),
+                  verifier: _contractA,
+                ).vec!,
+              ),
+            ),
+          )
+          ..add(simulationReturning(XdrSCVal.forBool(true)));
+        h.provider.authenticateResponses.add(
+          ConnectableWallet(
+            credentialId: base64Url.decode(
+              base64Url.normalize(_credentialIdB64),
+            ),
+          ).assertion(),
         );
 
         final result = await ops.connectWallet(
@@ -1921,7 +1941,7 @@ void main() {
 
         expect(result, isA<OZConnectWalletConnected>());
         expect((result! as OZConnectWalletConnected).contractId, h.contractId);
-        expect(h.credentials.peek(_credentialIdB64), isNull);
+        _expectApproved(h);
         await _expectConnectedSession(h.kit, h.contractId);
         expect(h.mock.sendCalls, isEmpty);
       },
@@ -1936,12 +1956,15 @@ void main() {
           OZStoredCredential? failed;
           if (retry) {
             h.injectPending();
-            await h.credentials.recordDeploymentOutcome(
-              status: OZCredentialDeploymentStatus.failed,
-              credentialId: _credentialIdB64,
-              error: 'earlier deployment failed',
+            h.credentials.inject(
+              h.credentials
+                  .peek(_credentialIdB64)!
+                  .copyWith(
+                    deploymentStatus: OZCredentialDeploymentStatus.failed,
+                    deploymentError: 'earlier deployment failed',
+                  ),
             );
-            h.credentials.recordedOutcomes.clear();
+            h.credentials.savedRecords.clear();
             failed = h.credentials.peek(_credentialIdB64);
           }
           final token = dio.CancelToken();
@@ -1977,12 +2000,10 @@ void main() {
             isEmpty,
           );
           if (retry) {
-            expect(h.credentials.peek(_credentialIdB64), same(failed));
-            expect(
-              failed!.deploymentStatus,
-              OZCredentialDeploymentStatus.failed,
-            );
-            expect(failed.deploymentError, 'earlier deployment failed');
+            // Only the hash of the built transaction was stored.
+            final record = h.credentials.peek(_credentialIdB64)!;
+            expect(record.deploymentStatus, failed!.deploymentStatus);
+            expect(record.deploymentError, 'earlier deployment failed');
           } else {
             expect(
               h.credentials.peek(_credentialIdB64)!.deploymentStatus,
@@ -1995,6 +2016,203 @@ void main() {
         });
       }
     }
+  });
+
+  group('creation record outcomes', () {
+    OZStoredCredential stored(_DeploymentHarness h) =>
+        h.credentials.peek(_credentialIdB64)!;
+
+    test('the hash is stored before the transaction is sent', () async {
+      final h = _DeploymentHarness();
+      String? storedAtSend;
+      h.mock.sendResponses.add(() {
+        storedAtSend = stored(h).deploymentTransactionHash;
+        return _sendPending(hash: _deploymentHash(h.mock.sendCalls.last));
+      });
+      h.mock.getTransactionResponses.add(
+        () => _confirmedEnvelope(h.mock.sendCalls.last.toEnvelopeXdrBase64()),
+      );
+
+      await TestWalletOperations(h.kit).createWallet(autoSubmit: true);
+
+      expect(storedAtSend, _deploymentHash(h.mock.sendCalls.single));
+      _expectApproved(h);
+    });
+
+    test(
+      'a confirmation in ledger 0 leaves the record pending, in ledger 1 approves it',
+      () async {
+        for (final ledger in [0, 1]) {
+          final h = _DeploymentHarness();
+          h.mock.sendResponses.add(
+            () => _sendPending(hash: _deploymentHash(h.mock.sendCalls.last)),
+          );
+          h.mock.getTransactionResponses.add(
+            () =>
+                _confirmedEnvelope(h.mock.sendCalls.last.toEnvelopeXdrBase64())
+                  ..ledger = ledger,
+          );
+
+          final created = TestWalletOperations(
+            h.kit,
+          ).createWallet(autoSubmit: true);
+          if (ledger == 0) {
+            await expectLater(
+              created,
+              throwsA(isA<SmartAccountTransactionSubmissionFailed>()),
+            );
+            expect(
+              stored(h).deploymentStatus,
+              OZCredentialDeploymentStatus.pending,
+            );
+            await _expectNoConnection(h.kit, h.events);
+          } else {
+            await created;
+            _expectApproved(h);
+          }
+        }
+      },
+    );
+
+    test(
+      'a refused send marks the record failed when the address read fails',
+      () async {
+        final h = _DeploymentHarness();
+        h.mock.ledgerEntriesResponses.add(Exception('connection reset'));
+        h.mock.sendResponses.add(SendTransactionResponse({})..status = 'ERROR');
+
+        await expectLater(
+          TestWalletOperations(h.kit).createWallet(autoSubmit: true),
+          throwsA(isA<SmartAccountTransactionSubmissionFailed>()),
+        );
+        expect(stored(h).deploymentStatus, OZCredentialDeploymentStatus.failed);
+      },
+    );
+
+    test(
+      'a refused send keeps the record when the address holds a contract',
+      () async {
+        for (final occupied in [false, true]) {
+          final h = _DeploymentHarness();
+          if (occupied) {
+            h.mock.ledgerEntriesResponses.add(
+              walletInstanceLedgerEntries(h.contractId),
+            );
+          }
+          h.mock.sendResponses.add(
+            SendTransactionResponse({})..status = 'ERROR',
+          );
+
+          await expectLater(
+            TestWalletOperations(h.kit).createWallet(autoSubmit: true),
+            throwsA(isA<SmartAccountTransactionSubmissionFailed>()),
+          );
+          expect(
+            stored(h).deploymentStatus,
+            occupied
+                ? OZCredentialDeploymentStatus.pending
+                : OZCredentialDeploymentStatus.failed,
+            reason: 'occupied=$occupied',
+          );
+          expect(h.mock.ledgerEntriesCalls, hasLength(1));
+        }
+      },
+    );
+
+    test(
+      'an on-chain failure marks the record failed only on an empty address',
+      () async {
+        for (final occupied in [false, true]) {
+          final h = _DeploymentHarness();
+          if (occupied) {
+            h.mock.ledgerEntriesResponses.add(
+              walletInstanceLedgerEntries(h.contractId),
+            );
+          }
+          h.mock.sendResponses.add(
+            () => _sendPending(hash: _deploymentHash(h.mock.sendCalls.last)),
+          );
+          h.mock.getTransactionResponses.add(
+            GetTransactionResponse({})
+              ..status = GetTransactionResponse.STATUS_FAILED
+              ..ledger = 50,
+          );
+
+          await expectLater(
+            TestWalletOperations(h.kit).createWallet(autoSubmit: true),
+            throwsA(isA<SmartAccountTransactionSubmissionFailed>()),
+          );
+          expect(
+            stored(h).deploymentStatus,
+            occupied
+                ? OZCredentialDeploymentStatus.pending
+                : OZCredentialDeploymentStatus.failed,
+            reason: 'occupied=$occupied',
+          );
+        }
+      },
+    );
+
+    test(
+      'a send whose outcome is unknown leaves the record pending with its hash',
+      () async {
+        final h = _DeploymentHarness();
+        h.mock.sendResponses.add(Exception('connection reset'));
+
+        await expectLater(
+          TestWalletOperations(h.kit).createWallet(autoSubmit: true),
+          throwsA(isA<SmartAccountTransactionSubmissionFailed>()),
+        );
+        expect(
+          stored(h).deploymentStatus,
+          OZCredentialDeploymentStatus.pending,
+        );
+        expect(
+          stored(h).deploymentTransactionHash,
+          _deploymentHash(h.mock.sendCalls.single),
+        );
+        expect(h.mock.ledgerEntriesCalls, isEmpty);
+      },
+    );
+
+    test(
+      'a relayer timeout of an authorization payload marks the record failed',
+      () async {
+        final relayer = buildRelayerHarness(
+          throwError: dio.DioException(
+            requestOptions: dio.RequestOptions(),
+            type: dio.DioExceptionType.receiveTimeout,
+          ),
+        );
+        final h = await _sharedHarness(relayer: relayer.client);
+
+        await expectLater(
+          TestWalletOperations(h.kit).createWallet(autoSubmit: true),
+          throwsA(isA<SmartAccountTransactionSubmissionFailed>()),
+        );
+        expect(stored(h).deploymentStatus, OZCredentialDeploymentStatus.failed);
+        expect(stored(h).deploymentTransactionHash, isNull);
+      },
+    );
+
+    test('the approval is written before funding', () async {
+      final h = _DeploymentHarness();
+      h.confirmSubmitted();
+      OZCredentialDeploymentStatus? statusAtFunding;
+      h.mock.getContractDataDefault = () {
+        statusAtFunding = stored(h).deploymentStatus;
+        throw Exception('not visible yet');
+      };
+
+      final result = await _FastVisibilityWalletOperations(h.kit).createWallet(
+        autoSubmit: true,
+        autoFund: true,
+        nativeTokenContract: _contractA,
+      );
+
+      expect(result.fundResult!.success, isFalse);
+      expect(statusAtFunding, OZCredentialDeploymentStatus.deployed);
+    });
   });
 
   group('deployment confirmation refusals', () {
@@ -2027,14 +2245,6 @@ void main() {
         name: 'createWallet_wrongHash_failsUnconnected',
         confirm: (submitted) =>
             _confirmation(submitted, reportedHash: 'A' * 64),
-        reason: _wrongHashReason,
-      ),
-      (
-        name: 'createWallet_rpcInnerHash_failsUnconnected',
-        confirm: (submitted) => _confirmation(
-          wrapDeploymentFeeBump(submitted),
-          reportedHash: _deploymentHash(submitted),
-        ),
         reason: _wrongHashReason,
       ),
       (
@@ -2072,7 +2282,7 @@ void main() {
         expect(error, _submissionFailure(reason));
         _expectDeploymentFailure(
           h.credentials,
-          reason,
+          'Transaction submission failed: $reason',
           hash: confirmed.reportedHash,
         );
         await _expectNoConnection(h.kit, h.events);
@@ -2081,7 +2291,7 @@ void main() {
 
     test('createWallet_markFailure_keepsRefusal', () async {
       final h = _DeploymentHarness();
-      h.credentials.recordDeploymentOutcomeError = StateError('mark failed');
+      h.credentials.markError = StateError('mark failed');
       late _Confirmation confirmed;
       h.mock.sendResponses.add(() {
         confirmed = _confirmation(
@@ -2101,31 +2311,32 @@ void main() {
         h.credentials.peek(_credentialIdB64)!.deploymentStatus,
         OZCredentialDeploymentStatus.pending,
       );
-      expect(h.credentials.recordedOutcomes.single.error, reason);
+      expect(
+        h.credentials.recordedOutcomes.single.deploymentError,
+        'Transaction submission failed: $reason',
+      );
       await _expectNoConnection(h.kit, h.events);
     });
 
-    test('createWallet_relayerInnerHash_failsUnconnected', () async {
-      late String reportedHash;
+    test('createWallet_relayerInnerHash_connects', () async {
       late String envelope;
       final relayer = buildRelayerHarness(
         responseForBody: (body) {
           final submitted = decodeRelayerTransaction(body);
-          reportedHash = _deploymentHash(submitted);
           envelope = wrapDeploymentFeeBump(submitted).toEnvelopeXdrBase64();
-          return jsonEncode({'success': true, 'hash': reportedHash});
+          return jsonEncode({
+            'success': true,
+            'hash': _deploymentHash(submitted),
+          });
         },
       );
       final h = _DeploymentHarness(relayer: relayer.client);
       h.mock.getTransactionResponses.add(() => _confirmedEnvelope(envelope));
-      final error = await captureError(
-        () => TestWalletOperations(h.kit).createWallet(autoSubmit: true),
-      );
-      final reason =
-          'The confirmed deployment envelope has the wrong transaction hash (transaction $reportedHash)';
-      expect(error, _submissionFailure(reason));
-      _expectDeploymentFailure(h.credentials, reason, hash: reportedHash);
-      await _expectNoConnection(h.kit, h.events);
+
+      await TestWalletOperations(h.kit).createWallet(autoSubmit: true);
+
+      _expectApproved(h);
+      await _expectConnectedSession(h.kit, h.contractId);
     });
 
     for (final transport in [false, true]) {
@@ -2246,7 +2457,14 @@ void main() {
             TestWalletOperations(h.kit).createWallet(autoSubmit: true),
             throwsA(_submissionFailure(reason)),
           );
-          _expectDeploymentFailure(h.credentials, reason);
+          // The signed transaction may land; its hash stays known.
+          _expectDeploymentPending(
+            h.credentials,
+            reason,
+            _deploymentHash(
+              decodeRelayerTransaction(relayer.adapter.capturedBodies.single),
+            ),
+          );
           expect(h.mock.getTransactionCalls, isEmpty);
           await _expectNoConnection(h.kit, h.events);
         },
@@ -2271,7 +2489,11 @@ void main() {
             TestWalletOperations(h.kit).createWallet(autoSubmit: true),
             throwsA(_submissionFailure(reason)),
           );
-          _expectDeploymentFailure(h.credentials, reason);
+          _expectDeploymentPending(
+            h.credentials,
+            reason,
+            _deploymentHash(h.mock.sendCalls.single),
+          );
           expect(h.mock.getTransactionCalls, isEmpty);
           await _expectNoConnection(h.kit, h.events);
         },
@@ -2300,13 +2522,10 @@ void main() {
         h.events.whereType<OZSmartAccountEventWalletConnected>(),
         hasLength(1),
       );
-      expect(
-        h.credentials.peek(_credentialIdB64)!.deploymentStatus,
-        OZCredentialDeploymentStatus.pending,
-      );
+      // The approval comes before the session write.
+      _expectApproved(h);
       expect(funding.fundWalletCalls, isEmpty);
       expect(h.mock.getContractDataCalls, isEmpty);
-      expect(h.credentials.deletedCredentialIds, isEmpty);
     });
 
     test('createWallet_cancelAfterSend_keepsPendingUnconnected', () async {
@@ -2683,13 +2902,20 @@ void main() {
           final mock = MockSorobanServer();
           final provider = RecordingWebAuthnProvider();
           final credentials = StubCredentialManager();
-          credentials.inject(
-            OZStoredCredential(
-              credentialId: _credentialIdB64,
-              publicKey: _validSecp256r1PublicKey(),
-              contractId: deriveWalletAddress(_credentialIdB64, deployer),
-            ),
-          );
+          if (pending) {
+            credentials.inject(
+              OZStoredCredential(
+                credentialId: _credentialIdB64,
+                publicKey: _validSecp256r1PublicKey(),
+                contractId: deriveWalletAddress(_credentialIdB64, deployer),
+              ),
+            );
+          }
+          // The failed build reads whether the address holds a contract.
+          mock.ledgerEntriesDefault =
+              GetLedgerEntriesResponse(<String, dynamic>{})
+                ..entries = []
+                ..latestLedger = 1000;
           provider.registerResponses.add(
             WebAuthnRegistrationResult(
               credentialId: base64Url.decode(
@@ -2781,7 +3007,10 @@ void main() {
             );
           }
           if (pending) {
-            expect(credentials.recordedOutcomes.single.error, e.message);
+            expect(
+              credentials.recordedOutcomes.single.deploymentError,
+              e.message,
+            );
             expect(
               (await credentials.getCredential(
                 _credentialIdB64,

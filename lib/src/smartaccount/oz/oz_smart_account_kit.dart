@@ -8,6 +8,7 @@ import 'package:meta/meta.dart';
 
 import '../../key_pair.dart';
 import '../../soroban/soroban_server.dart';
+import '../../stellar_sdk.dart';
 import '../core/smart_account_errors.dart';
 import 'oz_constants.dart';
 import 'oz_context_rule_manager.dart';
@@ -84,6 +85,7 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
     required this.indexerClient,
     required OZExternalSignerManager externalSigners,
     required this.sorobanServer,
+    required this.horizon,
   }) : _storage = storage,
        _externalSigners = externalSigners;
 
@@ -96,6 +98,7 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
     required OZIndexerClient? indexerClient,
     required OZExternalSignerManager externalSigners,
     required SorobanServer sorobanServer,
+    StellarSDK? horizon,
   }) : this._(
          config: config,
          storage: storage,
@@ -103,6 +106,7 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
          indexerClient: indexerClient,
          externalSigners: externalSigners,
          sorobanServer: sorobanServer,
+         horizon: horizon,
        );
 
   // Configuration and held resources
@@ -116,6 +120,15 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
   /// [OZSmartAccountConfig.relayerUrl] is unset on [config].
   @override
   final OZRelayerClient? relayerClient;
+
+  /// Horizon client for the creation transactions the RPC no longer holds,
+  /// built from [OZSmartAccountConfig.effectiveHorizonUrl]; `null` when that
+  /// is `null`. Released by [close].
+  ///
+  /// Not part of the public API.
+  @internal
+  @override
+  final StellarSDK? horizon;
 
   /// Optional credential-to-contract indexer client. `null` when the
   /// configuration has no explicit [OZSmartAccountConfig.indexerUrl] and
@@ -390,7 +403,7 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
   /// registered event listener.
   ///
   /// Closes the shared [sorobanServer] transport first, then the optional
-  /// [indexerClient] and [relayerClient] HTTP clients, and finally tears
+  /// [indexerClient], [relayerClient] and [horizon] HTTP clients, and finally tears
   /// down the kit's [events] subscriptions. The Soroban RPC client is
   /// released first because every manager funnels through it; the
   /// auxiliary HTTP clients are torn down afterwards. Idempotent — a
@@ -414,6 +427,7 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
       sorobanServer.close();
       await indexerClient?.close();
       await relayerClient?.close();
+      horizon?.httpClient.close();
       events.removeAllListeners();
       // Drop in-memory signing secrets (registered keypairs / Ed25519 keys).
       // Persisted wallet connections and the external-wallet adapter are left intact.
@@ -523,6 +537,8 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
             ),
           );
 
+    final horizonUrl = config.effectiveHorizonUrl();
+
     final externalSigners = OZExternalSignerManager(
       networkPassphrase: config.networkPassphrase,
       walletAdapter: config.externalWallet,
@@ -536,6 +552,7 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
       indexerClient: indexerClient,
       externalSigners: externalSigners,
       sorobanServer: config.sorobanServer ?? SorobanServer(config.rpcUrl),
+      horizon: horizonUrl == null ? null : StellarSDK(horizonUrl),
     );
   }
 }

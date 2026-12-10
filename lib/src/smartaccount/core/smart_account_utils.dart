@@ -370,19 +370,26 @@ abstract class SmartAccountUtils {
       );
     }
 
-    final networkIdBytes = Uint8List.fromList(
-      crypto.sha256.convert(utf8.encode(networkPassphrase)).bytes,
-    );
-
-    final fromAddress = XdrContractIDPreimageFromAddress(
-      deployerAddress,
-      XdrUint256(contractSalt),
-    );
-
     final contractIdPreimage = XdrContractIDPreimage(
       XdrContractIDPreimageType.CONTRACT_ID_PREIMAGE_FROM_ADDRESS,
     );
-    contractIdPreimage.fromAddress = fromAddress;
+    contractIdPreimage.fromAddress = XdrContractIDPreimageFromAddress(
+      deployerAddress,
+      XdrUint256(contractSalt),
+    );
+    return contractIdFromPreimage(contractIdPreimage, networkPassphrase);
+  }
+
+  /// Returns the address (C...) of the contract that [contractIdPreimage]
+  /// creates on the network of [networkPassphrase].
+  @internal
+  static String contractIdFromPreimage(
+    XdrContractIDPreimage contractIdPreimage,
+    String networkPassphrase,
+  ) {
+    final networkIdBytes = Uint8List.fromList(
+      crypto.sha256.convert(utf8.encode(networkPassphrase)).bytes,
+    );
 
     final hashIdPreimageContractId = XdrHashIDPreimageContractID(
       XdrHash(networkIdBytes),

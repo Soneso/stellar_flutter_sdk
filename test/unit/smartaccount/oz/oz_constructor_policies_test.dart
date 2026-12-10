@@ -88,6 +88,8 @@ OZSmartAccountConfig _config({
   WebAuthnProvider? provider,
   Map<String, OZPolicyInstallParams> defaultPolicies =
       const <String, OZPolicyInstallParams>{},
+  List<Map<String, OZPolicyInstallParams>> acceptedPolicySets =
+      const <Map<String, OZPolicyInstallParams>>[],
 }) {
   return OZSmartAccountConfig(
     rpcUrl: 'https://soroban-testnet.stellar.org',
@@ -97,6 +99,7 @@ OZSmartAccountConfig _config({
     webauthnVerifierAddress: _contractA,
     webauthnProvider: provider,
     defaultPolicies: defaultPolicies,
+    acceptedPolicySets: acceptedPolicySets,
   );
 }
 
@@ -310,7 +313,11 @@ void main() {
       mock.simulateResponses.add(_simResponseEmpty(minResourceFee: 500));
 
       final kit = FakePipelineKit(
-        config: _config(provider: provider, defaultPolicies: _policies(1)),
+        config: _config(
+          provider: provider,
+          defaultPolicies: _policies(1),
+          acceptedPolicySets: const [<String, OZPolicyInstallParams>{}],
+        ),
         sorobanServer: mock,
         deployer: deployer,
       );
@@ -357,6 +364,51 @@ void main() {
     );
   });
 
+  group('birth profile of created wallets', () {
+    final refused = throwsA(
+      isA<SmartAccountInvalidInput>().having(
+        (e) => e.message,
+        'message',
+        allOf(contains('defaultPolicies'), contains('acceptedPolicySets')),
+      ),
+    );
+
+    test(
+      'createWallet refuses policies outside the profile before the ceremony',
+      () async {
+        final provider = RecordingWebAuthnProvider();
+        _queueRegistration(provider);
+        final kit = FakePipelineKit(config: _config(provider: provider));
+
+        await expectLater(
+          OZWalletOperations(kit).createWallet(policies: _policies(1)),
+          refused,
+        );
+        expect(provider.registerCalls, isEmpty);
+      },
+    );
+
+    test(
+      'deployPendingCredential refuses them before any storage access',
+      () async {
+        final credentialManager = StubCredentialManager()
+          ..getCredentialError = StateError('storage read');
+        final kit = FakePipelineKit(
+          config: _config(),
+          credentialManager: credentialManager,
+        );
+
+        await expectLater(
+          OZWalletOperations(kit).deployPendingCredential(
+            credentialId: _credentialIdB64,
+            policies: _policies(1),
+          ),
+          refused,
+        );
+      },
+    );
+  });
+
   group('deploy transaction constructor-policies wiring', () {
     Future<OZCreateWalletResult> createWallet({
       Map<String, OZPolicyInstallParams>? policies,
@@ -371,7 +423,11 @@ void main() {
       mock.simulateResponses.add(_simResponseEmpty(minResourceFee: 500));
 
       final kit = FakePipelineKit(
-        config: _config(provider: provider, defaultPolicies: defaultPolicies),
+        config: _config(
+          provider: provider,
+          defaultPolicies: defaultPolicies,
+          acceptedPolicySets: [if (policies != null) policies],
+        ),
         sorobanServer: mock,
         deployer: deployer,
       );
@@ -441,8 +497,9 @@ void main() {
       mock.getAccountResponses.add(_deployerAccount(deployer));
       mock.simulateResponses.add(_simResponseEmpty(minResourceFee: 500));
 
+      final p = _policies(2);
       final kit = FakePipelineKit(
-        config: _config(),
+        config: _config(acceptedPolicySets: [p]),
         sorobanServer: mock,
         deployer: deployer,
         credentialManager: credentialManager,
@@ -461,7 +518,6 @@ void main() {
       );
       final ops = OZWalletOperations(kit);
 
-      final p = _policies(2);
       final result = await ops.deployPendingCredential(
         credentialId: _credentialIdB64,
         autoSubmit: false,

@@ -116,6 +116,16 @@ XdrSCVal _buildFullRuleMap({
   ]);
 }
 
+/// A complete rule whose field [key] holds [value], or lacks [key] when
+/// [value] is null.
+XdrSCVal _ruleWith(String key, XdrSCVal? value) => XdrSCVal.forMap([
+  for (final entry in _buildFullRuleMap().map!)
+    if (entry.key.sym != key)
+      entry
+    else if (value != null)
+      XdrSCMapEntry(entry.key, value),
+]);
+
 Uint8List _secp256r1Key() {
   final key = Uint8List(65);
   key[0] = 0x04; // uncompressed prefix
@@ -262,19 +272,16 @@ void main() {
       expect(result.validUntil, 12345678);
     });
 
-    test('validUntilFieldMissing_returnsNull', () {
+    test('signerAndPolicyIdsMissing_readAsEmpty', () {
       final manager = _manager(_buildKit());
-      final ruleMap = _buildMapScVal(<MapEntry<String, XdrSCVal>>[
-        MapEntry('id', XdrSCVal.forU32(1)),
-        MapEntry('name', XdrSCVal.forString('NoExpiry')),
-        MapEntry('context_type', _defaultContextTypeScVal()),
-        MapEntry('signers', XdrSCVal.forVec(const <XdrSCVal>[])),
-        MapEntry('signer_ids', XdrSCVal.forVec(const <XdrSCVal>[])),
-        MapEntry('policies', XdrSCVal.forVec(const <XdrSCVal>[])),
-        MapEntry('policy_ids', XdrSCVal.forVec(const <XdrSCVal>[])),
+      final rule = XdrSCVal.forMap([
+        for (final entry in _buildFullRuleMap().map!)
+          if (entry.key.sym != 'signer_ids' && entry.key.sym != 'policy_ids')
+            entry,
       ]);
-      final result = manager.parseContextRule(ruleMap);
-      expect(result.validUntil, isNull);
+      final result = manager.parseContextRule(rule);
+      expect(result.signerIds, isEmpty);
+      expect(result.policyIds, isEmpty);
     });
   });
 
@@ -407,15 +414,10 @@ void main() {
 
     test('signerIdsEntryNotU32_throwsValidationException', () {
       final manager = _manager(_buildKit());
-      final ruleMap = _buildMapScVal(<MapEntry<String, XdrSCVal>>[
-        MapEntry('id', XdrSCVal.forU32(1)),
-        MapEntry('name', XdrSCVal.forString('TestRule')),
-        MapEntry('context_type', _defaultContextTypeScVal()),
-        MapEntry(
-          'signer_ids',
-          XdrSCVal.forVec(<XdrSCVal>[XdrSCVal.forString('not-a-u32')]),
-        ),
-      ]);
+      final ruleMap = _ruleWith(
+        'signer_ids',
+        XdrSCVal.forVec(<XdrSCVal>[XdrSCVal.forString('not-a-u32')]),
+      );
 
       try {
         manager.parseContextRule(ruleMap);
@@ -1026,42 +1028,52 @@ void main() {
     });
   });
 
-  group('parseContextRule non-symbol keys skipped', () {
-    test('nonSymbolKeysIgnored', () {
+  group('parseContextRule strict keys', () {
+    test('missingFieldsOtherThanIds_throw', () {
       final manager = _manager(_buildKit());
-      final entries = <XdrSCMapEntry>[
-        XdrSCMapEntry(XdrSCVal.forU32(0), XdrSCVal.forString('ignored')),
-        XdrSCMapEntry(XdrSCVal.forSymbol('id'), XdrSCVal.forU32(7)),
-        XdrSCMapEntry(
-          XdrSCVal.forSymbol('name'),
-          XdrSCVal.forString('WithExtra'),
-        ),
-        XdrSCMapEntry(
-          XdrSCVal.forSymbol('context_type'),
-          _defaultContextTypeScVal(),
-        ),
-        XdrSCMapEntry(XdrSCVal.forBytes(Uint8List(4)), XdrSCVal.forVoid()),
-      ];
-      final ruleMap = XdrSCVal.forMap(entries);
+      for (final key in ['valid_until', 'signers', 'policies']) {
+        expect(
+          () => manager.parseContextRule(_ruleWith(key, null)),
+          throwsA(
+            isA<SmartAccountValidationException>().having(
+              (e) => e.message,
+              'message',
+              contains('Missing required field: $key'),
+            ),
+          ),
+          reason: key,
+        );
+      }
+    });
 
-      final result = manager.parseContextRule(ruleMap);
-      expect(result.id, 7);
-      expect(result.name, 'WithExtra');
+    test('nonSymbolOrUnknownKey_throws', () {
+      final manager = _manager(_buildKit());
+      for (final key in [XdrSCVal.forU32(0), XdrSCVal.forSymbol('extra')]) {
+        final rule = XdrSCVal.forMap([
+          ..._buildFullRuleMap().map!,
+          XdrSCMapEntry(key, XdrSCVal.forVoid()),
+        ]);
+        expect(
+          () => manager.parseContextRule(rule),
+          throwsA(
+            isA<SmartAccountValidationException>().having(
+              (e) => e.message,
+              'message',
+              contains('Unexpected context rule key'),
+            ),
+          ),
+        );
+      }
     });
   });
 
   group('parseContextRule policy parsing errors', () {
     test('policiesEntryNotAddress_throwsValidationException', () {
       final manager = _manager(_buildKit());
-      final ruleMap = _buildMapScVal(<MapEntry<String, XdrSCVal>>[
-        MapEntry('id', XdrSCVal.forU32(1)),
-        MapEntry('name', XdrSCVal.forString('BadPolicies')),
-        MapEntry('context_type', _defaultContextTypeScVal()),
-        MapEntry(
-          'policies',
-          XdrSCVal.forVec(<XdrSCVal>[XdrSCVal.forString('not-an-address')]),
-        ),
-      ]);
+      final ruleMap = _ruleWith(
+        'policies',
+        XdrSCVal.forVec(<XdrSCVal>[XdrSCVal.forString('not-an-address')]),
+      );
 
       try {
         manager.parseContextRule(ruleMap);
@@ -1073,12 +1085,7 @@ void main() {
 
     test('policyIdsNotVec_throwsValidationException', () {
       final manager = _manager(_buildKit());
-      final ruleMap = _buildMapScVal(<MapEntry<String, XdrSCVal>>[
-        MapEntry('id', XdrSCVal.forU32(1)),
-        MapEntry('name', XdrSCVal.forString('BadPolicyIds')),
-        MapEntry('context_type', _defaultContextTypeScVal()),
-        MapEntry('policy_ids', XdrSCVal.forString('not-a-vec')),
-      ]);
+      final ruleMap = _ruleWith('policy_ids', XdrSCVal.forString('not-a-vec'));
 
       try {
         manager.parseContextRule(ruleMap);
@@ -1090,15 +1097,10 @@ void main() {
 
     test('policyIdsEntryNotU32_throwsValidationException', () {
       final manager = _manager(_buildKit());
-      final ruleMap = _buildMapScVal(<MapEntry<String, XdrSCVal>>[
-        MapEntry('id', XdrSCVal.forU32(1)),
-        MapEntry('name', XdrSCVal.forString('BadPolicyIdEntry')),
-        MapEntry('context_type', _defaultContextTypeScVal()),
-        MapEntry(
-          'policy_ids',
-          XdrSCVal.forVec(<XdrSCVal>[XdrSCVal.forString('not-a-u32')]),
-        ),
-      ]);
+      final ruleMap = _ruleWith(
+        'policy_ids',
+        XdrSCVal.forVec(<XdrSCVal>[XdrSCVal.forString('not-a-u32')]),
+      );
 
       try {
         manager.parseContextRule(ruleMap);

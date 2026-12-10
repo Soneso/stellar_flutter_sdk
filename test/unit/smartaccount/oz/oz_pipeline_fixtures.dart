@@ -41,7 +41,15 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart'
         Network,
         HostFunction,
         InvokeHostFunctionOperation,
-        SACClient;
+        SACClient,
+        SmartAccountCredentialException,
+        StellarSDK,
+        MuxedAccount,
+        Memo,
+        OZContextRuleManager,
+        OZCredentialDeploymentStatus;
+
+import '../core/mock_webauthn_provider.dart' show p256GeneratorPublicKey;
 
 export '../core/mock_webauthn_provider.dart' show p256GeneratorPublicKey;
 
@@ -63,7 +71,9 @@ class FakePipelineKit implements OZSmartAccountWalletKitInterface {
     OZTransactionOperations? transactionOperations,
     Object? multiSignerManager,
     OZExternalSignerManager? externalSigners,
-  }) : _config =
+    StellarSDK? horizon,
+  }) : horizon = horizon,
+       _config =
            config ??
            OZSmartAccountConfig(
              rpcUrl: 'https://soroban-testnet.stellar.org',
@@ -95,6 +105,8 @@ class FakePipelineKit implements OZSmartAccountWalletKitInterface {
   final SorobanServer _sorobanServer;
   final OZIndexerClient? _indexerClient;
   final OZRelayerClient? _relayerClient;
+  @override
+  final StellarSDK? horizon;
   final KeyPair _deployer;
   final OZWalletCredentialManagerInterface _credentialManager;
   final OZContextRuleManagerInterface _contextRuleManager;
@@ -306,15 +318,20 @@ class StubCredentialManager implements OZWalletCredentialManagerInterface {
 
   Object? createPendingError;
   Object? getCredentialError;
-  Object? recordDeploymentOutcomeError;
+  Object? saveRecordError;
+
+  /// Thrown by `saveRecord` for a write that [recordedOutcomes] records.
+  Object? markError;
   Object? deleteCredentialError;
   void Function()? onDeleteCredential;
-  Object? setPrimaryError;
 
-  /// Records every `recordDeploymentOutcome` call so tests can assert on
-  /// outcome propagation.
-  final List<({String credentialId, String error})> recordedOutcomes =
-      <({String credentialId, String error})>[];
+  /// Records every record written through `saveNewRecord` and `saveRecord`,
+  /// in order.
+  final List<OZStoredCredential> savedRecords = <OZStoredCredential>[];
+
+  /// The `saveRecord` writes that marked a stored record failed or pending
+  /// with a changed status or error, in order.
+  final List<OZStoredCredential> recordedOutcomes = <OZStoredCredential>[];
 
   /// Records every `deleteCredential` call.
   final List<String> deletedCredentialIds = <String>[];
@@ -360,32 +377,28 @@ class StubCredentialManager implements OZWalletCredentialManagerInterface {
   }
 
   @override
-  Future<void> recordDeploymentOutcome({
-    required String credentialId,
-    required String error,
-    required OZCredentialDeploymentStatus status,
-    String? transactionHash,
-  }) async {
-    recordedOutcomes.add((credentialId: credentialId, error: error));
-    if (recordDeploymentOutcomeError != null)
-      throw recordDeploymentOutcomeError!;
-    final existing = _store[credentialId];
-    if (existing != null) {
-      _store[credentialId] = existing.copyWith(
-        deploymentStatus: status,
-        deploymentError: error,
-        deploymentTransactionHash: transactionHash,
-      );
+  Future<void> saveNewRecord(OZStoredCredential record) async {
+    if (createPendingError != null) throw createPendingError!;
+    if (_store.containsKey(record.credentialId)) {
+      throw SmartAccountCredentialException.alreadyExists(record.credentialId);
     }
+    savedRecords.add(record);
+    _store[record.credentialId] = record;
   }
 
   @override
-  Future<void> setPrimary(String credentialId) async {
-    if (setPrimaryError != null) throw setPrimaryError!;
-    final existing = _store[credentialId];
-    if (existing != null) {
-      _store[credentialId] = existing.copyWith(isPrimary: true);
+  Future<void> saveRecord(OZStoredCredential record) async {
+    if (saveRecordError != null) throw saveRecordError!;
+    savedRecords.add(record);
+    final previous = _store[record.credentialId];
+    if (previous != null &&
+        record.deploymentStatus != OZCredentialDeploymentStatus.deployed &&
+        (previous.deploymentStatus != record.deploymentStatus ||
+            previous.deploymentError != record.deploymentError)) {
+      recordedOutcomes.add(record);
+      if (markError != null) throw markError!;
     }
+    _store[record.credentialId] = record;
   }
 
   @override
@@ -1423,5 +1436,299 @@ class _PipelineClock {
 
   Future<void> delay(Duration duration) async {
     _now = _now.add(duration);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Wallet birth: creation transactions, indexer answers and context rules.
+// ---------------------------------------------------------------------------
+
+/// The WebAuthn verifier and account WASM of [FakePipelineKit]'s default
+/// configuration.
+const String fakeKitVerifier =
+    'CDCYWK73YTYFJZZSJ5V7EDFNHYBG4QN3VUNG2IGD27KJDDPNCZKBCBXK';
+const String fakeKitWasmHash =
+    '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a';
+
+/// The signer vector of an account constructor: one WebAuthn signer of
+/// [verifier] with the key data of [publicKey] and [credentialId].
+XdrSCVal webAuthnSignersScVal(
+  Uint8List publicKey,
+  Uint8List credentialId, {
+  String verifier = fakeKitVerifier,
+}) => XdrSCVal.forVec([
+  OZExternalSigner(
+    verifier,
+    Uint8List.fromList([...publicKey, ...credentialId]),
+  ).toScVal(),
+]);
+
+/// A transaction of [deployer] that creates the wallet of [credentialId] as
+/// the kit builds it, with each part replaceable to break the birth
+/// profile; [copies] repeats the creation.
+Transaction walletCreation({
+  required KeyPair deployer,
+  required Uint8List credentialId,
+  Uint8List? publicKey,
+  String wasmHash = fakeKitWasmHash,
+  List<XdrSCVal>? constructorArgs,
+  Uint8List? salt,
+  int copies = 1,
+}) {
+  final preimage =
+      XdrContractIDPreimage(
+          XdrContractIDPreimageType.CONTRACT_ID_PREIMAGE_FROM_ADDRESS,
+        )
+        ..fromAddress = XdrContractIDPreimageFromAddress(
+          XdrSCAddress.forAccountId(deployer.accountId),
+          XdrUint256(salt ?? SmartAccountUtils.getContractSalt(credentialId)),
+        );
+  final function =
+      XdrHostFunction(XdrHostFunctionType.HOST_FUNCTION_TYPE_CREATE_CONTRACT_V2)
+        ..createContractV2 = XdrCreateContractArgsV2(
+          preimage,
+          XdrContractExecutable.forWasm(Util.hexToBytes(wasmHash)),
+          constructorArgs ??
+              [
+                webAuthnSignersScVal(
+                  publicKey ?? p256GeneratorPublicKey(),
+                  credentialId,
+                ),
+                XdrSCVal.forMap(<XdrSCMapEntry>[]),
+              ],
+        );
+  return Transaction(
+    MuxedAccount.fromAccountId(deployer.accountId)!,
+    100,
+    BigInt.one,
+    List.generate(
+      copies,
+      (_) => InvokeHostFunctionOperation(HostFunction.fromXdr(function)),
+    ),
+    Memo.none(),
+    null,
+  );
+}
+
+/// The hash of [transaction] on testnet, as lowercase hex.
+String testnetHash(AbstractTransaction transaction) =>
+    Util.bytesToHex(transaction.hash(Network.TESTNET));
+
+/// The RPC answer for an applied [transaction].
+GetTransactionResponse transactionFound(
+  AbstractTransaction transaction, {
+  bool successful = true,
+  int? ledger = 50,
+}) => GetTransactionResponse(<String, dynamic>{})
+  ..status = successful
+      ? GetTransactionResponse.STATUS_SUCCESS
+      : GetTransactionResponse.STATUS_FAILED
+  ..envelopeXdr = transaction.toEnvelopeXdrBase64()
+  ..ledger = ledger;
+
+/// The RPC answer for a transaction it does not hold.
+GetTransactionResponse transactionNotFound() =>
+    GetTransactionResponse(<String, dynamic>{})
+      ..status = GetTransactionResponse.STATUS_NOT_FOUND;
+
+/// A schema-2 indexer answer for [credentialId] holding [contracts].
+String indexerAnswer(
+  Uint8List credentialId, {
+  List<Map<String, Object?>> contracts = const [],
+  bool complete = true,
+  int indexedThroughLedger = 1000,
+  List<String>? incompleteReasons,
+}) => jsonEncode({
+  'schema': 2,
+  'complete': complete,
+  'indexed_through_ledger': indexedThroughLedger,
+  'credentialId': Util.bytesToHex(credentialId),
+  'contracts': contracts,
+  'count': contracts.length,
+  if (incompleteReasons != null) 'incompleteReasons': incompleteReasons,
+});
+
+/// A complete indexer candidate for [contractId] created by [creationHash]
+/// in [creationLedger].
+Map<String, Object?> indexerCandidate(
+  String contractId, {
+  required String creationHash,
+  int creationLedger = 50,
+  String birthWasmHash = fakeKitWasmHash,
+}) => {
+  'contract_id': contractId,
+  'context_rule_count': 1,
+  'external_signer_count': 1,
+  'delegated_signer_count': 0,
+  'native_signer_count': 0,
+  'first_seen_ledger': creationLedger,
+  'last_seen_ledger': creationLedger,
+  'context_rule_ids': [0],
+  'birth_wasm_hash': birthWasmHash,
+  'creation_transaction_hash': creationHash,
+  'creation_ledger': creationLedger,
+  'current_wasm_hash': fakeKitWasmHash,
+  'derived_address': true,
+  'collision': false,
+  'incomplete': false,
+};
+
+/// A context rule as `get_context_rule` returns it.
+XdrSCVal contextRuleScVal({
+  int id = 0,
+  required List<XdrSCVal> signers,
+  int? validUntil,
+}) => XdrSCVal.forMap([
+  XdrSCMapEntry(
+    XdrSCVal.forSymbol('context_type'),
+    XdrSCVal.forVec([XdrSCVal.forSymbol('Default')]),
+  ),
+  XdrSCMapEntry(XdrSCVal.forSymbol('id'), XdrSCVal.forU32(id)),
+  XdrSCMapEntry(XdrSCVal.forSymbol('name'), XdrSCVal.forString('default')),
+  XdrSCMapEntry(XdrSCVal.forSymbol('policies'), XdrSCVal.forVec([])),
+  XdrSCMapEntry(XdrSCVal.forSymbol('policy_ids'), XdrSCVal.forVec([])),
+  XdrSCMapEntry(XdrSCVal.forSymbol('signer_ids'), XdrSCVal.forVec([])),
+  XdrSCMapEntry(XdrSCVal.forSymbol('signers'), XdrSCVal.forVec(signers)),
+  XdrSCMapEntry(
+    XdrSCVal.forSymbol('valid_until'),
+    validUntil == null ? XdrSCVal.forVoid() : XdrSCVal.forU32(validUntil),
+  ),
+]);
+
+/// A simulation that returns [value] at [latestLedger].
+SimulateTransactionResponse simulationReturning(
+  XdrSCVal value, {
+  int latestLedger = 1000,
+}) => SimulateTransactionResponse(<String, dynamic>{})
+  ..results = [SimulateTransactionResult(value.toBase64EncodedXdrString(), [])]
+  ..latestLedger = latestLedger;
+
+/// A simulation that fails with [error] at [latestLedger].
+SimulateTransactionResponse simulationFailing(
+  String error, {
+  int latestLedger = 1000,
+}) => SimulateTransactionResponse(<String, dynamic>{})
+  ..resultError = error
+  ..latestLedger = latestLedger;
+
+/// A wallet whose birth signer is the passkey [credentialId], created by
+/// [deployer] as the kit creates it, with the answers a verified connect
+/// reads queued on demand.
+class ConnectableWallet {
+  ConnectableWallet({KeyPair? deployer, Uint8List? credentialId})
+    : deployer = deployer ?? KeyPair.random(),
+      credentialId =
+          credentialId ??
+          Uint8List.fromList(utf8.encode('connectable-passkey'));
+
+  final KeyPair deployer;
+  final Uint8List credentialId;
+
+  /// The credential ID as the SDK stores it.
+  String get credentialIdB64 =>
+      base64Url.encode(credentialId).replaceAll('=', '');
+
+  Uint8List get publicKey => p256GeneratorPublicKey();
+
+  String get contractId => SmartAccountUtils.deriveContractAddress(
+    credentialId: credentialId,
+    deployerPublicKey: deployer.accountId,
+    networkPassphrase: Network.TESTNET.networkPassphrase,
+  );
+
+  Transaction get creation =>
+      walletCreation(deployer: deployer, credentialId: credentialId);
+
+  /// The record of the birth signer approved on this device.
+  OZStoredCredential approvedRecord() => OZStoredCredential(
+    credentialId: credentialIdB64,
+    publicKey: publicKey,
+    contractId: contractId,
+    deploymentStatus: OZCredentialDeploymentStatus.deployed,
+    birthWasmHash: fakeKitWasmHash,
+    isPrimary: true,
+  );
+
+  /// The indexer answer that names the wallet's creation.
+  String get indexerBody => indexerAnswer(
+    credentialId,
+    contracts: [
+      indexerCandidate(contractId, creationHash: testnetHash(creation)),
+    ],
+  );
+
+  /// A passkey assertion of the wallet's passkey with a minimal DER
+  /// signature; the simulated verifier decides whether it verifies.
+  WebAuthnAuthenticationResult assertion() => WebAuthnAuthenticationResult(
+    credentialId: credentialId,
+    authenticatorData: Uint8List(37),
+    clientDataJSON: Uint8List.fromList(utf8.encode('{}')),
+    signature: Uint8List.fromList([0x30, 6, 2, 1, 1, 2, 1, 1]),
+  );
+
+  /// Queues the read of the wallet's instance, running [executable].
+  void queueInstance(
+    MockSorobanServer rpc, {
+    XdrContractExecutable? executable,
+    int latestLedger = 1000,
+  }) => rpc.ledgerEntriesResponses.add(
+    walletInstanceLedgerEntries(
+      contractId,
+      executable: executable,
+      latestLedger: latestLedger,
+    ),
+  );
+
+  /// Queues the RPC answer for the wallet's creation transaction.
+  void queueCreation(MockSorobanServer rpc) =>
+      rpc.getTransactionResponses.add(transactionFound(creation));
+
+  /// Queues rule 0 holding the passkey, expiring at [validUntil].
+  void queueRule(MockSorobanServer rpc, {int? validUntil}) =>
+      rpc.simulateResponses.add(
+        simulationReturning(
+          contextRuleScVal(
+            signers: webAuthnSignersScVal(publicKey, credentialId).vec!,
+            validUntil: validUntil,
+          ),
+        ),
+      );
+
+  /// Queues the verifier's answer for an assertion.
+  void queueVerifier(MockSorobanServer rpc, {bool verified = true}) => rpc
+      .simulateResponses
+      .add(simulationReturning(XdrSCVal.forBool(verified)));
+
+  /// Queues every answer of a first connect on a device without a record:
+  /// instance, creation, rule and verifier.
+  void queueFirstConnect(MockSorobanServer rpc) {
+    queueInstance(rpc);
+    queueCreation(rpc);
+    queueRule(rpc);
+    queueVerifier(rpc);
+  }
+
+  /// A kit whose configured deployer created the wallet, with a real
+  /// context-rule parser and an indexer that names the creation.
+  FakePipelineKit kit({
+    required MockSorobanServer rpc,
+    OZStorageAdapter? storage,
+    OZWalletCredentialManagerInterface? credentialManager,
+    WebAuthnProvider? webauthnProvider,
+  }) {
+    final kit = FakePipelineKit(
+      sorobanServer: rpc,
+      deployer: deployer,
+      storage: storage,
+      credentialManager: credentialManager,
+      indexerClient: buildIndexerHarness(responseBody: indexerBody).client,
+      contextRuleManager: OZContextRuleManager(FakePipelineKit()),
+    );
+    if (webauthnProvider != null) {
+      kit.replaceConfig(
+        kit.config.copyWith(webauthnProvider: webauthnProvider),
+      );
+    }
+    return kit;
   }
 }

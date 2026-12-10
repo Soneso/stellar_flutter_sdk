@@ -23,6 +23,17 @@ import 'oz_submission_routing.dart';
 import 'oz_transaction_operations.dart';
 import 'oz_validation.dart';
 
+const Set<String> _contextRuleKeys = <String>{
+  'context_type',
+  'id',
+  'name',
+  'policies',
+  'policy_ids',
+  'signer_ids',
+  'signers',
+  'valid_until',
+};
+
 /// Manages context rules on OpenZeppelin smart accounts.
 ///
 /// Context rules define the authorisation requirements for different
@@ -305,9 +316,11 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   ///
   /// The Soroban named-struct serialises as `ScVal::Map` with
   /// Symbol-keyed entries; fields are looked up by key name, not
-  /// position. Expected keys (alphabetical): `context_type`, `id`,
-  /// `name`, `policies`, `policy_ids`, `signer_ids`, `signers`,
-  /// `valid_until`.
+  /// position. Keys (alphabetical): `context_type`, `id`, `name`,
+  /// `policies`, `policy_ids`, `signer_ids`, `signers`, `valid_until`.
+  /// Every key is required except `signer_ids` and `policy_ids`, which
+  /// account builds before `1b5f4534` lack and which then read as empty.
+  /// A key outside this set throws.
   @override
   @internal
   OZParsedContextRule parseContextRule(XdrSCVal scVal) {
@@ -322,26 +335,24 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
     final fields = <String, XdrSCVal>{};
     for (final entry in mapEntries) {
       final keySymbol = entry.key.sym;
-      if (keySymbol == null) continue;
+      if (keySymbol == null || !_contextRuleKeys.contains(keySymbol)) {
+        throw SmartAccountValidationException.invalidInput(
+          'contextRule',
+          'Unexpected context rule key: ${entry.key.sym ?? entry.key.discriminant}',
+        );
+      }
       fields[keySymbol] = entry.val;
     }
+    XdrSCVal requireField(String name) =>
+        fields[name] ??
+        (throw SmartAccountValidationException.invalidInput(
+          'contextRule',
+          'Missing required field: $name',
+        ));
 
-    final idField = fields['id'];
-    if (idField == null) {
-      throw SmartAccountValidationException.invalidInput(
-        'contextRule',
-        'Missing required field: id',
-      );
-    }
-    final id = _expectU32(idField, fieldName: 'id');
+    final id = _expectU32(requireField('id'), fieldName: 'id');
 
-    final nameField = fields['name'];
-    if (nameField == null) {
-      throw SmartAccountValidationException.invalidInput(
-        'contextRule',
-        'Missing required field: name',
-      );
-    }
+    final nameField = requireField('name');
     final name = nameField.str;
     if (name == null) {
       throw SmartAccountValidationException.invalidInput(
@@ -350,22 +361,15 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
       );
     }
 
-    final contextTypeField = fields['context_type'];
-    if (contextTypeField == null) {
-      throw SmartAccountValidationException.invalidInput(
-        'contextRule',
-        'Missing required field: context_type',
-      );
-    }
-    final contextType = _parseContextRuleType(contextTypeField);
+    final contextType = _parseContextRuleType(requireField('context_type'));
 
-    final signers = _parseSignersVec(fields['signers']);
+    final signers = _parseSignersVec(requireField('signers'));
     final signerIds = _parseU32Vec(
       fields['signer_ids'],
       fieldName: 'signer_ids',
     );
     final policies = _parseAddressVec(
-      fields['policies'],
+      requireField('policies'),
       fieldName: 'policies',
     );
     final policyIds = _parseU32Vec(
@@ -373,15 +377,10 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
       fieldName: 'policy_ids',
     );
 
-    int? validUntil;
-    final validUntilField = fields['valid_until'];
-    if (validUntilField != null) {
-      if (validUntilField.discriminant == XdrSCValType.SCV_VOID) {
-        validUntil = null;
-      } else {
-        validUntil = _expectU32(validUntilField, fieldName: 'valid_until');
-      }
-    }
+    final validUntilField = requireField('valid_until');
+    final validUntil = validUntilField.discriminant == XdrSCValType.SCV_VOID
+        ? null
+        : _expectU32(validUntilField, fieldName: 'valid_until');
 
     return OZParsedContextRule(
       id: id,
@@ -562,8 +561,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
     }
   }
 
-  List<OZSmartAccountSigner> _parseSignersVec(XdrSCVal? field) {
-    if (field == null) return const <OZSmartAccountSigner>[];
+  List<OZSmartAccountSigner> _parseSignersVec(XdrSCVal field) {
     final vec = field.vec;
     if (vec == null) {
       throw SmartAccountValidationException.invalidInput(
@@ -588,8 +586,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
         .toList(growable: false);
   }
 
-  List<String> _parseAddressVec(XdrSCVal? field, {required String fieldName}) {
-    if (field == null) return const <String>[];
+  List<String> _parseAddressVec(XdrSCVal field, {required String fieldName}) {
     final vec = field.vec;
     if (vec == null) {
       throw SmartAccountValidationException.invalidInput(

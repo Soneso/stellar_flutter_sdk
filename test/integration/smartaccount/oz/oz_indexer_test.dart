@@ -118,6 +118,9 @@ void main() {
         );
         expect(response.count, 0);
         expect(response.contracts, isEmpty);
+        // The answer passed the schema-2 validation of the client.
+        expect(response.schema, 2);
+        expect(response.indexedThroughLedger, greaterThan(0));
       } finally {
         await indexer.close();
       }

@@ -23,90 +23,36 @@ Uint8List _bytes(int length, [int seed = 0]) {
   return out;
 }
 
-// P-256 generator point (valid on-curve public key).
-final BigInt _gx = BigInt.parse(
-  '6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296',
-  radix: 16,
-);
-final BigInt _gy = BigInt.parse(
-  '4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5',
-  radix: 16,
-);
-
-Uint8List _bigIntToBytes(BigInt value, int len) {
-  var hex = value.toRadixString(16);
-  if (hex.length.isOdd) hex = '0$hex';
-  final raw = Uint8List(hex.length ~/ 2);
-  for (var i = 0; i < raw.length; i++) {
-    raw[i] = int.parse(hex.substring(i * 2, i * 2 + 2), radix: 16);
-  }
-  if (raw.length == len) return raw;
-  final padded = Uint8List(len);
-  padded.setRange(len - raw.length, len, raw);
-  return padded;
-}
-
-Uint8List _validSecp256r1PublicKey() {
-  final out = Uint8List(65);
-  out[0] = 0x04;
-  out.setRange(1, 33, _bigIntToBytes(_gx, 32));
-  out.setRange(33, 65, _bigIntToBytes(_gy, 32));
-  return out;
-}
-
-LedgerEntry _fakeLedgerEntry() =>
-    walletInstanceLedgerEntries(_contractA).entries!.single;
-
 void main() {
   group('connect cancellation side effects', () {
     for (final stage in [
-      'missing restore',
-      'refused read',
       'expired',
       'session read',
-      'verify',
-      'delete',
-      'refused clear',
+      'instance read',
+      'refused restore',
       'connected event',
     ]) {
       test(stage, () async {
         final token = dio.CancelToken();
-        final mock = MockSorobanServer();
+        final wallet = ConnectableWallet();
+        final rpc = MockSorobanServer();
         final storage = RecordingSessionStorage();
         final provider = RecordingWebAuthnProvider();
-        final credentials = StubCredentialManager();
-        final kit = FakePipelineKit(
-          sorobanServer: mock,
+        final credentials = StubCredentialManager()
+          ..inject(wallet.approvedRecord());
+        final kit = wallet.kit(
+          rpc: rpc,
           storage: storage,
           credentialManager: credentials,
+          webauthnProvider: provider,
         );
-        kit.replaceConfig(kit.config.copyWith(webauthnProvider: provider));
         var previous = await connectPrevious(kit, contractId: _contractA);
         final events = <OZSmartAccountEvent>[];
         kit.events.addListener(events.add);
-        var options = const OZConnectWalletOptions();
-        if (stage == 'missing restore') {
-          mock.getContractDataResponses.add(() {
-            token.cancel();
-            return null;
-          });
-        } else if (stage == 'refused read' || stage == 'refused clear') {
-          mock.getContractDataResponses.add(() {
-            if (stage == 'refused read') token.cancel();
-            return walletInstanceLedgerEntries(
-              _contractA,
-              executable: XdrContractExecutable.forWasm(_bytes(32, 99)),
-            ).entries!.single;
-          });
-          if (stage == 'refused clear') {
-            storage.onClear = () {
-              if (storage.clearAttempts == 1) {
-                token.cancel();
-                throw Exception('clear failed');
-              }
-            };
-          }
-        } else if (stage == 'expired') {
+        var options = OZConnectWalletOptions(
+          credentialId: wallet.credentialIdB64,
+        );
+        if (stage == 'expired') {
           previous = OZStoredSession(
             credentialId: previous.credentialId,
             contractId: previous.contractId,
@@ -117,25 +63,38 @@ void main() {
           kit.events.on<OZSmartAccountEventSessionExpired>(
             (_) => token.cancel(),
           );
+          options = const OZConnectWalletOptions();
         } else if (stage == 'session read') {
           await storage.clearSession();
           storage.onRead = token.cancel;
           options = const OZConnectWalletOptions(prompt: true);
-        } else {
-          options = const OZConnectWalletOptions(
-            credentialId: _credentialIdB64,
-            contractId: _contractA,
-          );
-          mock.getContractDataResponses.add(() {
-            if (stage == 'verify') token.cancel();
-            return _fakeLedgerEntry();
+        } else if (stage == 'instance read') {
+          rpc.ledgerEntriesResponses.add(() {
+            token.cancel();
+            return walletInstanceLedgerEntries(wallet.contractId);
           });
-          if (stage == 'delete') credentials.onDeleteCredential = token.cancel;
-          if (stage == 'connected event') {
-            kit.events.on<OZSmartAccountEventWalletConnected>(
-              (_) => token.cancel(),
+        } else if (stage == 'refused restore') {
+          previous = OZStoredSession(
+            credentialId: wallet.credentialIdB64,
+            contractId: wallet.contractId,
+            connectedAt: 1,
+            expiresAt: 9999999999999,
+          );
+          await storage.saveSession(previous);
+          rpc.ledgerEntriesResponses.add(() {
+            token.cancel();
+            return walletInstanceLedgerEntries(
+              wallet.contractId,
+              executable: XdrContractExecutable.forWasm(_bytes(32, 99)),
             );
-          }
+          });
+          options = const OZConnectWalletOptions();
+        } else {
+          wallet.queueInstance(rpc);
+          wallet.queueRule(rpc);
+          kit.events.on<OZSmartAccountEventWalletConnected>(
+            (_) => token.cancel(),
+          );
         }
         expect(
           await captureError(
@@ -148,81 +107,21 @@ void main() {
         expect(provider.authenticateCalls, isEmpty);
         expect(
           await storage.getSession(),
-          stage == 'session read' ? isNull : same(previous),
+          // An expired session is cleared before the event is emitted.
+          stage == 'session read' || stage == 'expired'
+              ? isNull
+              : same(previous),
         );
-        if (stage == 'refused clear') {
-          expect(storage.clearAttempts, 1);
-          await expectLater(
-            kit.requireConnected(),
-            throwsA(isA<SmartAccountWalletNotConnected>()),
-          );
-        } else {
-          expect(
-            (await kit.requireConnected()).credentialId,
-            stage == 'connected event' ? _credentialIdB64 : 'previous',
-          );
-        }
+        expect(
+          (await kit.requireConnected()).credentialId,
+          stage == 'connected event' ? wallet.credentialIdB64 : 'previous',
+        );
         expect(
           events.whereType<OZSmartAccountEventWalletConnected>(),
           hasLength(stage == 'connected event' ? 1 : 0),
         );
-        expect(
-          credentials.deletedCredentialIds,
-          stage == 'delete' || stage == 'connected event'
-              ? [_credentialIdB64]
-              : isEmpty,
-        );
       });
     }
-
-    test(
-      'guard: active token swallows dependency cancellation during deletion',
-      () async {
-        final token = dio.CancelToken();
-        final credentials = StubCredentialManager()
-          ..deleteCredentialError = dio.DioException.requestCancelled(
-            requestOptions: dio.RequestOptions(),
-            reason: 'dependency',
-          );
-        final mock = MockSorobanServer()
-          ..getContractDataResponses.add(_fakeLedgerEntry());
-        final kit = FakePipelineKit(
-          sorobanServer: mock,
-          credentialManager: credentials,
-        );
-        final result = await OZWalletOperations(kit).connectWallet(
-          options: const OZConnectWalletOptions(
-            credentialId: _credentialIdB64,
-            contractId: _contractA,
-          ),
-          cancelToken: token,
-        );
-        expect(result, isA<OZConnectWalletConnected>());
-        expect(token.isCancelled, isFalse);
-      },
-    );
-  });
-
-  test('connectWallet_cancelledLookup_preservesTokenCause', () async {
-    final token = dio.CancelToken();
-    final mock = MockSorobanServer();
-    mock.getContractDataResponses.add(() {
-      token.cancel();
-      throw Exception('lookup failed');
-    });
-    final kit = FakePipelineKit(sorobanServer: mock);
-    expect(
-      await captureError(
-        () => OZWalletOperations(kit).connectWallet(
-          options: const OZConnectWalletOptions(
-            credentialId: _credentialIdB64,
-            contractId: _contractA,
-          ),
-          cancelToken: token,
-        ),
-      ),
-      cancelledFailure(token.cancelError!),
-    );
   });
 
   group('OZConnectWalletConnected equality and copyWith', () {
@@ -309,315 +208,784 @@ void main() {
         throwsA(isA<WebAuthnAuthenticationFailed>()),
       );
     });
+  });
 
-    test('connectWallet_derivedContractOnChain_returnsConnected', () async {
-      // _resolveViaDerivation finds the contract on-chain (lines 725-735).
-      // No credential in storage → derivation is tried.
-      // The credential manager has no credential → storage lookup returns null.
-      // Then derivation is tried: deriveContractAddress + verifyContractExists.
-      final provider = RecordingWebAuthnProvider();
-      final credIdBytes = base64Url.decode(
-        base64Url.normalize(_credentialIdB64),
-      );
-      final sig = Uint8List.fromList(<int>[
-        0x30,
-        0x44,
-        0x02,
-        0x20,
-        ..._bytes(32, 1),
-        0x02,
-        0x20,
-        ..._bytes(32, 2),
-      ]);
-      provider.authenticateResponses.add(
-        WebAuthnAuthenticationResult(
-          credentialId: credIdBytes,
-          authenticatorData: _bytes(37, 3),
-          clientDataJSON: utf8.encode(
-            '{"type":"webauthn.get","challenge":"abc","origin":"https://test"}',
-          ),
-          signature: sig,
-        ),
-      );
+  group('verified passkey connect', () {
+    late ConnectableWallet wallet;
+    late MockSorobanServer rpc;
+    late StubCredentialManager credentials;
+    late RecordingWebAuthnProvider provider;
+    late OZInMemoryStorageAdapter storage;
+    late FakePipelineKit kit;
 
-      final mock = MockSorobanServer();
-      // getContractData returns a LedgerEntry → contract is on-chain (derivation succeeds).
-      // Add two entries: one for _resolveViaDerivation, one for _finalizeConnect.
-      mock.getContractDataResponses.add(_fakeLedgerEntry());
-      mock.getContractDataResponses.add(_fakeLedgerEntry());
-
-      final config = OZSmartAccountConfig(
-        rpcUrl: 'https://soroban-testnet.stellar.org',
-        networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash:
-            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
-        webauthnVerifierAddress: _contractA,
+    setUp(() {
+      wallet = ConnectableWallet();
+      rpc = MockSorobanServer();
+      credentials = StubCredentialManager();
+      provider = RecordingWebAuthnProvider();
+      storage = OZInMemoryStorageAdapter();
+      kit = wallet.kit(
+        rpc: rpc,
+        storage: storage,
+        credentialManager: credentials,
         webauthnProvider: provider,
       );
-      // No credential in storage → storage lookup returns null.
-      final kit = FakePipelineKit(config: config, sorobanServer: mock);
-      final ops = OZWalletOperations(kit);
-
-      final result = await ops.connectWallet(
-        options: const OZConnectWalletOptions(prompt: true),
-      );
-
-      expect(result, isNotNull);
-      expect(result, isA<OZConnectWalletConnected>());
     });
-  });
 
-  group('OZWalletOperations.connectWallet indexer edge cases', () {
-    test('indexerReturnsEmpty_throwsWalletNotFound', () async {
-      // _resolveViaIndexer with empty candidates → line 1258 throws SmartAccountWalletNotFound.
-      final provider = RecordingWebAuthnProvider();
-      final credIdBytes = base64Url.decode(
-        base64Url.normalize(_credentialIdB64),
-      );
-      final sig = Uint8List.fromList(<int>[
-        0x30,
-        0x44,
-        0x02,
-        0x20,
-        ..._bytes(32, 1),
-        0x02,
-        0x20,
-        ..._bytes(32, 2),
-      ]);
-      provider.authenticateResponses.add(
-        WebAuthnAuthenticationResult(
-          credentialId: credIdBytes,
-          authenticatorData: _bytes(37),
-          clientDataJSON: utf8.encode(
-            '{"type":"webauthn.get","challenge":"abc"}',
-          ),
-          signature: sig,
-        ),
-      );
+    Future<OZConnectWalletResult?> connect({
+      String? contractId,
+      bool fresh = false,
+      bool byCredential = true,
+    }) => OZWalletOperations(kit).connectWallet(
+      options: byCredential
+          ? OZConnectWalletOptions(
+              credentialId: wallet.credentialIdB64,
+              contractId: contractId,
+              fresh: fresh,
+            )
+          : const OZConnectWalletOptions(prompt: true),
+    );
 
-      final mock = MockSorobanServer();
-      // Storage: no credential. Derivation: not on-chain.
-      mock.getContractDataResponses.add(null); // derivation check
+    OZStoredCredential? stored() => credentials.peek(wallet.credentialIdB64);
 
-      // Indexer returns empty contracts.
-      final indexerJson = jsonEncode(<String, dynamic>{
-        'credentialId': _credentialIdB64,
-        'contracts': <Map<String, dynamic>>[],
-        'count': 0,
-      });
-      final indexerHarness = buildIndexerHarness(responseBody: indexerJson);
-
-      final config = OZSmartAccountConfig(
-        rpcUrl: 'https://soroban-testnet.stellar.org',
-        networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash:
-            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
-        webauthnVerifierAddress: _contractA,
-        webauthnProvider: provider,
-      );
-      final kit = FakePipelineKit(
-        config: config,
-        sorobanServer: mock,
-        indexerClient: indexerHarness.client,
-      );
-      final ops = OZWalletOperations(kit);
-
-      await expectLater(
-        () => ops.connectWallet(
-          options: const OZConnectWalletOptions(prompt: true),
-        ),
-        throwsA(isA<SmartAccountWalletNotFound>()),
-      );
-    });
-  });
-
-  group('OZWalletOperations.connectWallet indexer resolution', () {
-    test('indexerResolvesOneCandidate_contractOnChain_returnsConnected', () async {
-      // _resolveViaIndexer with one candidate that verifies → OZConnectWalletConnected.
-      // Covers lines 1262-1265 in oz_wallet_operations.dart.
-      final provider = RecordingWebAuthnProvider();
-      final credIdBytes = base64Url.decode(
-        base64Url.normalize(_credentialIdB64),
-      );
-      final sig = Uint8List.fromList(<int>[
-        0x30,
-        0x44,
-        0x02,
-        0x20,
-        ..._bytes(32, 1),
-        0x02,
-        0x20,
-        ..._bytes(32, 2),
-      ]);
-      provider.authenticateResponses.add(
-        WebAuthnAuthenticationResult(
-          credentialId: credIdBytes,
-          authenticatorData: _bytes(37, 3),
-          clientDataJSON: utf8.encode(
-            '{"type":"webauthn.get","challenge":"abc","origin":"https://test"}',
-          ),
-          signature: sig,
-        ),
-      );
-
-      // No credential in storage → storage lookup returns null.
-      // No contract at derived address → derivation returns null.
-      // Indexer returns one candidate.
-      final mock = MockSorobanServer();
-      // Derivation check: getContractData returns null (not at derived address).
-      mock.getContractDataResponses.add(null);
-      // Indexer verification: getContractData returns LedgerEntry (candidate exists).
-      mock.getContractDataResponses.add(_fakeLedgerEntry());
-      // _finalizeConnect → _connectWithCredentials → _verifyContractExists.
-      mock.getContractDataResponses.add(_fakeLedgerEntry());
-
-      // Indexer returns one candidate matching _contractA.
-      final indexerJson = jsonEncode(<String, dynamic>{
-        'credentialId': _credentialIdB64,
-        'contracts': <Map<String, dynamic>>[
-          <String, dynamic>{
-            'contract_id': _contractA,
-            'context_rule_count': 1,
-            'external_signer_count': 1,
-            'delegated_signer_count': 0,
-            'native_signer_count': 0,
-            'first_seen_ledger': 1000,
-            'last_seen_ledger': 2000,
-            'context_rule_ids': <int>[0],
-          },
-        ],
-        'count': 1,
-      });
-      final indexerHarness = buildIndexerHarness(responseBody: indexerJson);
-
-      final config = OZSmartAccountConfig(
-        rpcUrl: 'https://soroban-testnet.stellar.org',
-        networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash:
-            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
-        webauthnVerifierAddress: _contractA,
-        webauthnProvider: provider,
-      );
-      final kit = FakePipelineKit(
-        config: config,
-        sorobanServer: mock,
-        indexerClient: indexerHarness.client,
-      );
-      final ops = OZWalletOperations(kit);
-
-      final result = await ops.connectWallet(
-        options: const OZConnectWalletOptions(prompt: true),
-      );
-
-      expect(result, isNotNull);
-      expect(result, isA<OZConnectWalletConnected>());
-      final connected = result as OZConnectWalletConnected;
-      expect(connected.contractId, equals(_contractA));
-    });
-  });
-
-  group('OZWalletOperations.connectWallet session restoration pipeline', () {
-    test('validSession_contractOnChain_returnsConnectedFromSession', () async {
-      // Restore from a valid non-expired session when the contract is on-chain.
-      final storage = OZInMemoryStorageAdapter();
-      await storage.saveSession(
-        OZStoredSession(
-          credentialId: _credentialIdB64,
-          contractId: _contractA,
-          connectedAt: DateTime.now().millisecondsSinceEpoch,
-          expiresAt: DateTime.now().millisecondsSinceEpoch + 60000,
-        ),
-      );
-
-      final mock = MockSorobanServer();
-      // getContractData returns a non-null LedgerEntry → contract is on-chain.
-      mock.getContractDataResponses.add(_fakeLedgerEntry());
-
-      final kit = FakePipelineKit(storage: storage, sorobanServer: mock);
-      final ops = OZWalletOperations(kit);
-
-      final result = await ops.connectWallet();
-
-      expect(result, isNotNull);
-      expect(result, isA<OZConnectWalletConnected>());
-      final connected = result as OZConnectWalletConnected;
-      expect(connected.contractId, equals(_contractA));
-      expect(connected.credentialId, equals(_credentialIdB64));
-      expect(connected.restoredFromSession, isTrue);
-    });
-  });
-
-  group('OZWalletOperations.connectWallet WebAuthn prompt pipeline', () {
     test(
-      'promptConnect_credentialFoundInStorage_contractOnChain_returnsConnected',
+      'a first connect verifies birth, rule and assertion, then approves the record',
       () async {
-        // Prompt=true + WebAuthn auth → credential found in storage → contract on-chain.
-        final credentials = StubCredentialManager();
-        final pubKey = _validSecp256r1PublicKey();
-        credentials.inject(
-          OZStoredCredential(
-            credentialId: _credentialIdB64,
-            publicKey: pubKey,
-            contractId: _contractA,
-            deploymentStatus: OZCredentialDeploymentStatus.pending,
-            createdAt: 1700000000000,
-          ),
-        );
+        provider.authenticateResponses.add(wallet.assertion());
+        wallet.queueFirstConnect(rpc);
 
-        final provider = RecordingWebAuthnProvider();
-        final credIdBytes = base64Url.decode(
-          base64Url.normalize(_credentialIdB64),
-        );
-        final sig = Uint8List.fromList(<int>[
-          0x30,
-          0x44,
-          0x02,
-          0x20,
-          ..._bytes(32, 1),
-          0x02,
-          0x20,
-          ..._bytes(32, 2),
-        ]);
-        provider.authenticateResponses.add(
-          WebAuthnAuthenticationResult(
-            credentialId: credIdBytes,
-            authenticatorData: _bytes(37, 3),
-            clientDataJSON: utf8.encode(
-              '{"type":"webauthn.get","challenge":"abc","origin":"https://test"}',
-            ),
-            signature: sig,
-          ),
-        );
+        final result = await connect(byCredential: false);
 
-        final mock = MockSorobanServer();
-        // getContractData returns a LedgerEntry (contract is on-chain).
-        mock.getContractDataResponses.add(_fakeLedgerEntry());
-
-        final config = OZSmartAccountConfig(
-          rpcUrl: 'https://soroban-testnet.stellar.org',
-          networkPassphrase: Network.TESTNET.networkPassphrase,
-          accountWasmHash:
-              '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
-          webauthnVerifierAddress: _contractA,
-          webauthnProvider: provider,
-        );
-        final kit = FakePipelineKit(
-          config: config,
-          sorobanServer: mock,
-          credentialManager: credentials,
-        );
-        final ops = OZWalletOperations(kit);
-
-        final result = await ops.connectWallet(
-          options: const OZConnectWalletOptions(prompt: true),
-        );
-
-        expect(result, isNotNull);
         expect(result, isA<OZConnectWalletConnected>());
-        final connected = result as OZConnectWalletConnected;
-        expect(connected.contractId, equals(_contractA));
+        expect(rpc.getTransactionCalls, [testnetHash(wallet.creation)]);
+        final verify =
+            rpc.simulateCalls.last.transaction.operations.single
+                as InvokeHostFunctionOperation;
+        expect(verify.function.toXdr().invokeContract!.functionName, 'verify');
+        final record = stored()!;
+        expect(record.deploymentStatus, OZCredentialDeploymentStatus.deployed);
+        expect(record.birthWasmHash, fakeKitWasmHash);
+        expect(record.contractId, wallet.contractId);
+        expect(record.publicKey, wallet.publicKey);
+        expect(record.isPrimary, isTrue);
+        expect((await storage.getSession())!.contractId, wallet.contractId);
       },
     );
+
+    test('the record is saved before the session', () async {
+      final failing = RecordingSessionStorage(
+        () => throw SmartAccountStorageException.writeFailed('session'),
+      );
+      kit = wallet.kit(
+        rpc: rpc,
+        storage: failing,
+        credentialManager: credentials,
+        webauthnProvider: provider,
+      );
+      provider.authenticateResponses.add(wallet.assertion());
+      wallet.queueFirstConnect(rpc);
+
+      await expectLater(
+        connect(),
+        throwsA(isA<SmartAccountStorageWriteFailed>()),
+      );
+      expect(stored()!.deploymentStatus, OZCredentialDeploymentStatus.deployed);
+    });
+
+    test(
+      'a verified connect replaces the whole record and keeps its metadata',
+      () async {
+        credentials.inject(
+          OZStoredCredential(
+            credentialId: wallet.credentialIdB64,
+            publicKey: wallet.publicKey,
+            contractId: wallet.contractId,
+            deploymentStatus: OZCredentialDeploymentStatus.failed,
+            deploymentError: 'earlier',
+            deploymentTransactionHash: 'ab' * 32,
+            nickname: 'phone',
+          ),
+        );
+        provider.authenticateResponses.add(wallet.assertion());
+        // The stored hash names no transaction the RPC holds.
+        rpc.getTransactionResponses.add(transactionNotFound());
+        wallet.queueFirstConnect(rpc);
+
+        await connect();
+
+        final record = stored()!;
+        expect(record.deploymentStatus, OZCredentialDeploymentStatus.deployed);
+        expect(record.deploymentError, isNull);
+        expect(record.deploymentTransactionHash, isNull);
+        expect(record.contextRuleId, isNull);
+        expect(record.nickname, 'phone');
+      },
+    );
+
+    test('an approval connects without history read or assertion', () async {
+      credentials.inject(wallet.approvedRecord());
+      wallet.queueInstance(rpc);
+      wallet.queueRule(rpc);
+
+      expect(await connect(), isA<OZConnectWalletConnected>());
+      expect(rpc.getTransactionCalls, isEmpty);
+      expect(rpc.simulateCalls, hasLength(1));
+      expect(provider.authenticateCalls, isEmpty);
+    });
+
+    test(
+      'fresh asks for an assertion of the named passkey despite an approval',
+      () async {
+        credentials.inject(wallet.approvedRecord());
+        provider.authenticateResponses.add(wallet.assertion());
+        wallet.queueInstance(rpc);
+        wallet.queueRule(rpc);
+        wallet.queueVerifier(rpc);
+
+        await connect(fresh: true);
+
+        expect(
+          provider.authenticateCalls.single.allowCredentials!.single.id,
+          wallet.credentialId,
+        );
+        expect(rpc.simulateCalls, hasLength(2));
+      },
+    );
+
+    test('an assertion of another credential is refused', () async {
+      provider.authenticateResponses.add(
+        ConnectableWallet(credentialId: Uint8List.fromList([9])).assertion(),
+      );
+      wallet.queueInstance(rpc);
+      wallet.queueCreation(rpc);
+      wallet.queueRule(rpc);
+
+      await expectLater(connect(), throwsA(isA<SmartAccountInvalidInput>()));
+      expect(stored(), isNull);
+    });
+
+    test(
+      'a prompt verifies its assertion also for an approved wallet',
+      () async {
+        credentials.inject(wallet.approvedRecord());
+        provider.authenticateResponses.add(wallet.assertion());
+        wallet.queueInstance(rpc);
+        wallet.queueRule(rpc);
+        wallet.queueVerifier(rpc, verified: false);
+
+        await expectLater(
+          connect(byCredential: false),
+          throwsA(isA<SmartAccountWalletOwnershipUnverified>()),
+        );
+        expect(rpc.getTransactionCalls, isEmpty);
+        expect(rpc.simulateCalls, hasLength(2));
+      },
+    );
+
+    test(
+      'a connect by credential to unaccepted code throws and ends the connection',
+      () async {
+        final approved = wallet.approvedRecord();
+        credentials.inject(approved);
+        await kit.setConnectedState(
+          credentialId: 'previous',
+          contractId: wallet.contractId,
+        );
+        wallet.queueInstance(
+          rpc,
+          executable: XdrContractExecutable.forWasm(_bytes(32, 99)),
+        );
+
+        await expectLater(
+          connect(),
+          throwsA(
+            isA<SmartAccountWalletCodeNotAccepted>().having(
+              (e) => e.contractId,
+              'contractId',
+              wallet.contractId,
+            ),
+          ),
+        );
+        expect(kit.isConnected, isFalse);
+        expect(stored(), same(approved));
+      },
+    );
+
+    test('prompt follows an unapproved or refused restore', () async {
+      for (final restore in ['unapproved', 'refused']) {
+        credentials.inject(
+          restore == 'unapproved'
+              ? wallet.approvedRecord().copyWith(
+                  deploymentStatus: OZCredentialDeploymentStatus.pending,
+                )
+              : wallet.approvedRecord(),
+        );
+        await storage.saveSession(
+          OZStoredSession(
+            credentialId: wallet.credentialIdB64,
+            contractId: wallet.contractId,
+            connectedAt: 1,
+            expiresAt: 9999999999999,
+          ),
+        );
+        if (restore == 'refused') {
+          wallet.queueInstance(rpc);
+          rpc.simulateResponses.add(
+            simulationFailing('HostError: Error(Contract, #3000)'),
+          );
+        }
+        provider.authenticateResponses.add(wallet.assertion());
+        wallet.queueInstance(rpc);
+        wallet.queueRule(rpc);
+        wallet.queueVerifier(rpc);
+        if (restore == 'unapproved') wallet.queueCreation(rpc);
+
+        final result = await connect(byCredential: false);
+
+        expect(result, isA<OZConnectWalletConnected>(), reason: restore);
+        expect(
+          (result as OZConnectWalletConnected).restoredFromSession,
+          isFalse,
+        );
+        expect(
+          provider.authenticateCalls,
+          hasLength(restore == 'unapproved' ? 1 : 2),
+        );
+      }
+    });
+
+    test('a refused assertion ends the connection to the wallet', () async {
+      await kit.setConnectedState(
+        credentialId: 'previous',
+        contractId: wallet.contractId,
+      );
+      provider.authenticateResponses.add(wallet.assertion());
+      wallet.queueInstance(rpc);
+      wallet.queueCreation(rpc);
+      wallet.queueRule(rpc);
+      wallet.queueVerifier(rpc, verified: false);
+
+      await expectLater(
+        connect(),
+        throwsA(isA<SmartAccountWalletOwnershipUnverified>()),
+      );
+      expect(kit.isConnected, isFalse);
+      expect(stored(), isNull);
+    });
+
+    test(
+      'a named contract off the derived addresses is refused before any read',
+      () async {
+        await expectLater(
+          connect(contractId: _contractA),
+          throwsA(
+            isA<SmartAccountWalletProvenanceUnverified>()
+                .having(
+                  (e) => e.reason,
+                  'reason',
+                  SmartAccountWalletProvenanceReason.notDerivedAddress,
+                )
+                .having(
+                  (e) => e.message,
+                  'message',
+                  allOf(
+                    contains('confirmPasskeySigner'),
+                    contains('acceptedDeployers'),
+                  ),
+                ),
+          ),
+        );
+        expect(rpc.ledgerEntriesCalls, isEmpty);
+      },
+    );
+
+    test(
+      'a record of neither kind is refused before any read, approved or not',
+      () async {
+        for (final approved in [false, true]) {
+          credentials.inject(
+            wallet.approvedRecord().copyWith(
+              contractId: _contractA,
+              deploymentStatus: approved
+                  ? OZCredentialDeploymentStatus.deployed
+                  : OZCredentialDeploymentStatus.pending,
+            ),
+          );
+          await expectLater(
+            connect(),
+            throwsA(
+              isA<SmartAccountWalletOwnershipUnverified>().having(
+                (e) => e.message,
+                'message',
+                allOf(
+                  contains('acceptedDeployers'),
+                  contains('confirmPasskeySigner'),
+                ),
+              ),
+            ),
+          );
+        }
+        expect(rpc.ledgerEntriesCalls, isEmpty);
+      },
+    );
+
+    test(
+      'an approval outside acceptedBirthWasmHashes is refused without reads',
+      () async {
+        credentials.inject(
+          wallet.approvedRecord().copyWith(birthWasmHash: v080AccountWasmHash),
+        );
+        wallet.queueInstance(rpc);
+
+        await expectLater(
+          connect(),
+          throwsA(
+            isA<SmartAccountWalletProvenanceUnverified>().having(
+              (e) => e.message,
+              'message',
+              contains('acceptedBirthWasmHashes'),
+            ),
+          ),
+        );
+        expect(rpc.simulateCalls, isEmpty);
+        expect(rpc.getTransactionCalls, isEmpty);
+      },
+    );
+
+    test(
+      'an addition marker whose signer is present connects and is approved',
+      () async {
+        final marker = wallet.approvedRecord().copyWith(
+          contractId: _contractA,
+          contextRuleId: 2,
+          deploymentStatus: OZCredentialDeploymentStatus.pending,
+          isPrimary: false,
+        );
+        credentials.inject(marker);
+        rpc.ledgerEntriesResponses.add(walletInstanceLedgerEntries(_contractA));
+        rpc.simulateResponses.add(
+          simulationReturning(
+            contextRuleScVal(
+              id: 2,
+              signers: webAuthnSignersScVal(
+                wallet.publicKey,
+                wallet.credentialId,
+              ).vec!,
+            ),
+          ),
+        );
+
+        await connect();
+
+        final record = stored()!;
+        expect(record.deploymentStatus, OZCredentialDeploymentStatus.deployed);
+        expect(record.contextRuleId, 2);
+        expect(provider.authenticateCalls, isEmpty);
+        final rule =
+            rpc.simulateCalls.single.transaction.operations.single
+                as InvokeHostFunctionOperation;
+        expect(
+          rule.function.toXdr().invokeContract!.args.single.u32!.uint32,
+          2,
+        );
+      },
+    );
+
+    test(
+      'an addition marker without its signer is refused and stays',
+      () async {
+        final marker = wallet.approvedRecord().copyWith(
+          contractId: _contractA,
+          contextRuleId: 2,
+          deploymentStatus: OZCredentialDeploymentStatus.pending,
+        );
+        credentials.inject(marker);
+        rpc.ledgerEntriesResponses.add(walletInstanceLedgerEntries(_contractA));
+        rpc.simulateResponses.add(
+          simulationFailing('HostError: Error(Contract, #3000)'),
+        );
+
+        await expectLater(
+          connect(),
+          throwsA(isA<SmartAccountWalletOwnershipUnverified>()),
+        );
+        expect(stored(), same(marker));
+      },
+    );
+
+    test(
+      'a pending secondary record without birth WASM is no marker',
+      () async {
+        credentials.inject(
+          wallet.approvedRecord().copyWith(
+            contractId: _contractA,
+            contextRuleId: 2,
+            deploymentStatus: OZCredentialDeploymentStatus.pending,
+            birthWasmHash: null,
+            setBirthWasmHash: true,
+          ),
+        );
+        rpc.ledgerEntriesResponses.add(walletInstanceLedgerEntries(_contractA));
+
+        await expectLater(
+          connect(),
+          throwsA(isA<SmartAccountWalletOwnershipUnverified>()),
+        );
+        expect(rpc.simulateCalls, isEmpty);
+      },
+    );
+
+    test('a restore whose wallet is gone ends its connection', () async {
+      credentials.inject(wallet.approvedRecord());
+      await kit.setConnectedState(
+        credentialId: wallet.credentialIdB64,
+        contractId: wallet.contractId,
+      );
+      await storage.saveSession(
+        OZStoredSession(
+          credentialId: wallet.credentialIdB64,
+          contractId: wallet.contractId,
+          connectedAt: 1,
+          expiresAt: 9999999999999,
+        ),
+      );
+      rpc.ledgerEntriesResponses.add(
+        GetLedgerEntriesResponse(<String, dynamic>{})
+          ..entries = []
+          ..latestLedger = 1000,
+      );
+
+      expect(await OZWalletOperations(kit).connectWallet(), isNull);
+      expect(kit.isConnected, isFalse);
+      expect(await storage.getSession(), isNull);
+    });
+
+    test('a secondary record without approval or marker is refused', () async {
+      credentials.inject(
+        wallet.approvedRecord().copyWith(
+          contractId: _contractA,
+          contextRuleId: 2,
+          birthWasmHash: null,
+          setBirthWasmHash: true,
+        ),
+      );
+      rpc.ledgerEntriesResponses.add(walletInstanceLedgerEntries(_contractA));
+
+      await expectLater(
+        connect(),
+        throwsA(
+          isA<SmartAccountWalletOwnershipUnverified>().having(
+            (e) => e.message,
+            'message',
+            contains('confirmPasskeySigner'),
+          ),
+        ),
+      );
+      expect(rpc.simulateCalls, isEmpty);
+    });
+
+    test(
+      'discovery reads the derived addresses: none, one or several',
+      () async {
+        final other = KeyPair.random();
+        kit.replaceConfig(
+          kit.config.copyWith(acceptedDeployers: [other.accountId]),
+        );
+        final otherAddress = ConnectableWallet(
+          deployer: other,
+          credentialId: wallet.credentialId,
+        ).contractId;
+
+        rpc.ledgerEntriesResponses.add(
+          GetLedgerEntriesResponse(<String, dynamic>{})
+            ..entries = []
+            ..latestLedger = 1000,
+        );
+        await expectLater(
+          connect(),
+          throwsA(
+            isA<SmartAccountWalletNotFound>().having(
+              (e) => e.message,
+              'message',
+              allOf(
+                contains('confirmPasskeySigner'),
+                contains('connectToContract'),
+              ),
+            ),
+          ),
+        );
+        expect(rpc.ledgerEntriesCalls.single, hasLength(2));
+
+        rpc.ledgerEntriesResponses.add(
+          GetLedgerEntriesResponse(<String, dynamic>{})
+            ..entries = []
+            ..latestLedger = 1000,
+        );
+        await expectLater(
+          connect(contractId: wallet.contractId),
+          throwsA(
+            isA<SmartAccountWalletNotFound>().having(
+              (e) => e.message,
+              'message',
+              contains('at ${wallet.contractId}'),
+            ),
+          ),
+        );
+
+        rpc.ledgerEntriesResponses.add(
+          GetLedgerEntriesResponse(<String, dynamic>{})
+            ..entries = [
+              ...walletInstanceLedgerEntries(wallet.contractId).entries!,
+              ...walletInstanceLedgerEntries(otherAddress).entries!,
+            ]
+            ..latestLedger = 1000,
+        );
+        final ambiguous = await connect();
+        expect((ambiguous as OZConnectWalletAmbiguous).candidates, [
+          wallet.contractId,
+          otherAddress,
+        ]);
+        expect(kit.isConnected, isFalse);
+      },
+    );
+
+    test(
+      'an approval of another wallet stays, and the connect saves no session',
+      () async {
+        final elsewhere = wallet.approvedRecord().copyWith(
+          contractId: _contractA,
+        );
+        credentials.inject(elsewhere);
+        await connectPrevious(kit, contractId: _contractA);
+        provider.authenticateResponses.add(wallet.assertion());
+        wallet.queueFirstConnect(rpc);
+
+        await connect(contractId: wallet.contractId);
+
+        expect(stored(), same(elsewhere));
+        expect(await storage.getSession(), isNull);
+        expect(kit.contractId, wallet.contractId);
+      },
+    );
+
+    test('an expired session is cleared before the expiry event', () async {
+      final sessions = RecordingSessionStorage();
+      kit = wallet.kit(rpc: rpc, storage: sessions);
+      await sessions.saveSession(
+        OZStoredSession(
+          credentialId: wallet.credentialIdB64,
+          contractId: wallet.contractId,
+          connectedAt: 0,
+          expiresAt: 1,
+        ),
+      );
+      int? clearsAtEvent;
+      kit.events.on<OZSmartAccountEventSessionExpired>(
+        (_) => clearsAtEvent = sessions.clearAttempts,
+      );
+
+      expect(await OZWalletOperations(kit).connectWallet(), isNull);
+      expect(clearsAtEvent, 1);
+    });
+
+    test(
+      'a restore with an unapproved record clears the session before any read',
+      () async {
+        credentials.inject(
+          wallet.approvedRecord().copyWith(
+            deploymentStatus: OZCredentialDeploymentStatus.pending,
+          ),
+        );
+        await storage.saveSession(
+          OZStoredSession(
+            credentialId: wallet.credentialIdB64,
+            contractId: wallet.contractId,
+            connectedAt: 1,
+            expiresAt: 9999999999999,
+          ),
+        );
+
+        expect(await OZWalletOperations(kit).connectWallet(), isNull);
+        expect(await storage.getSession(), isNull);
+        expect(rpc.ledgerEntriesCalls, isEmpty);
+      },
+    );
+
+    test(
+      'a refused restore ends the connection, clears the session and returns null',
+      () async {
+        for (final refusal in ['code', 'rule']) {
+          credentials.inject(wallet.approvedRecord());
+          await kit.setConnectedState(
+            credentialId: wallet.credentialIdB64,
+            contractId: wallet.contractId,
+          );
+          await storage.saveSession(
+            OZStoredSession(
+              credentialId: wallet.credentialIdB64,
+              contractId: wallet.contractId,
+              connectedAt: 1,
+              expiresAt: 9999999999999,
+            ),
+          );
+          if (refusal == 'code') {
+            wallet.queueInstance(
+              rpc,
+              executable: XdrContractExecutable.forWasm(_bytes(32, 99)),
+            );
+          } else {
+            wallet.queueInstance(rpc);
+            rpc.simulateResponses.add(
+              simulationFailing('HostError: Error(Contract, #3000)'),
+            );
+          }
+
+          expect(await OZWalletOperations(kit).connectWallet(), isNull);
+          expect(kit.isConnected, isFalse, reason: refusal);
+          expect(await storage.getSession(), isNull, reason: refusal);
+        }
+      },
+    );
+
+    test(
+      'a restore with an approval renews the session without assertion',
+      () async {
+        credentials.inject(wallet.approvedRecord());
+        await storage.saveSession(
+          OZStoredSession(
+            credentialId: wallet.credentialIdB64,
+            contractId: wallet.contractId,
+            connectedAt: 1,
+            expiresAt: DateTime.now().millisecondsSinceEpoch + 1000,
+          ),
+        );
+        wallet.queueInstance(rpc);
+        wallet.queueRule(rpc);
+
+        final restored = await OZWalletOperations(kit).connectWallet();
+
+        expect(
+          (restored as OZConnectWalletConnected).restoredFromSession,
+          isTrue,
+        );
+        expect(
+          (await storage.getSession())!.expiresAt,
+          greaterThan(DateTime.now().millisecondsSinceEpoch + 60000),
+        );
+        expect(provider.authenticateCalls, isEmpty);
+      },
+    );
+
+    test(
+      'a transport error and a failed storage read throw and keep the session',
+      () async {
+        credentials.inject(wallet.approvedRecord());
+        final session = OZStoredSession(
+          credentialId: wallet.credentialIdB64,
+          contractId: wallet.contractId,
+          connectedAt: 1,
+          expiresAt: 9999999999999,
+        );
+        await storage.saveSession(session);
+        final transport = Exception('connection reset');
+        rpc.ledgerEntriesResponses.add(transport);
+        await expectLater(
+          OZWalletOperations(kit).connectWallet(),
+          throwsA(same(transport)),
+        );
+        expect(await storage.getSession(), session);
+
+        final readFailure = SmartAccountStorageException.readFailed('record');
+        credentials.getCredentialError = readFailure;
+        await expectLater(connect(), throwsA(same(readFailure)));
+      },
+    );
+
+    test(
+      'a stored credential whose wallet is not on chain throws not found with the retry hint',
+      () async {
+        for (final contractId in [wallet.contractId, '']) {
+          credentials.inject(
+            wallet.approvedRecord().copyWith(
+              contractId: contractId,
+              deploymentStatus: OZCredentialDeploymentStatus.failed,
+            ),
+          );
+          rpc.ledgerEntriesResponses.add(
+            GetLedgerEntriesResponse(<String, dynamic>{})
+              ..entries = []
+              ..latestLedger = 1000,
+          );
+          await expectLater(
+            connect(),
+            throwsA(
+              isA<SmartAccountWalletNotFound>().having(
+                (e) => e.message,
+                'message',
+                contains('deployPendingCredential()'),
+              ),
+            ),
+            reason: contractId,
+          );
+        }
+      },
+    );
+
+    test(
+      'an undecodable instance entry throws without connecting; a restore keeps its session',
+      () async {
+        const undecodable = 'AAAAYw==';
+        credentials.inject(wallet.approvedRecord());
+        rpc.ledgerEntriesResponses.add(
+          rawWalletInstanceLedgerEntries(wallet.contractId, undecodable),
+        );
+        await expectLater(
+          connect(),
+          throwsA(instanceEntryDecodeFailed(wallet.contractId, undecodable)),
+        );
+        expect(kit.isConnected, isFalse);
+
+        final session = OZStoredSession(
+          credentialId: wallet.credentialIdB64,
+          contractId: wallet.contractId,
+          connectedAt: 1,
+          expiresAt: 9999999999999,
+        );
+        await storage.saveSession(session);
+        rpc.ledgerEntriesResponses.add(
+          rawWalletInstanceLedgerEntries(wallet.contractId, undecodable),
+        );
+        await expectLater(
+          OZWalletOperations(kit).connectWallet(),
+          throwsA(instanceEntryDecodeFailed(wallet.contractId, undecodable)),
+        );
+        expect(await storage.getSession(), session);
+      },
+    );
+
+    test('a refused restore keeps the connection to another wallet', () async {
+      credentials.inject(wallet.approvedRecord());
+      await kit.setConnectedState(
+        credentialId: 'other',
+        contractId: _contractA,
+      );
+      await storage.saveSession(
+        OZStoredSession(
+          credentialId: wallet.credentialIdB64,
+          contractId: wallet.contractId,
+          connectedAt: 1,
+          expiresAt: 9999999999999,
+        ),
+      );
+      wallet.queueInstance(
+        rpc,
+        executable: XdrContractExecutable.forWasm(_bytes(32, 99)),
+      );
+
+      expect(await OZWalletOperations(kit).connectWallet(), isNull);
+      expect(kit.contractId, _contractA);
+      expect(await storage.getSession(), isNull);
+    });
   });
 
   group('OZWalletOperations.authenticatePasskey edge cases', () {
@@ -735,6 +1103,29 @@ void main() {
   });
 
   group('OZWalletOperations.authenticatePasskey', () {
+    test('a failed storage read throws before and after the prompt', () async {
+      final wallet = ConnectableWallet();
+      final readFailure = SmartAccountStorageException.readFailed('record');
+      for (final restricted in [true, false]) {
+        final provider = RecordingWebAuthnProvider()
+          ..authenticateResponses.add(wallet.assertion());
+        final credentials = StubCredentialManager()
+          ..getCredentialError = readFailure;
+        final kit = wallet.kit(
+          rpc: MockSorobanServer(),
+          credentialManager: credentials,
+          webauthnProvider: provider,
+        );
+        await expectLater(
+          OZWalletOperations(kit).authenticatePasskey(
+            credentialIds: restricted ? [wallet.credentialIdB64] : null,
+          ),
+          throwsA(same(readFailure)),
+        );
+        expect(provider.authenticateCalls, hasLength(restricted ? 0 : 1));
+      }
+    });
+
     test('authenticatePasskey_withProvider_success', () async {
       final provider = RecordingWebAuthnProvider();
       final credIdBytes = base64Url.decode(
@@ -821,56 +1212,5 @@ void main() {
       expect(result.credentialId, equals(_credentialIdB64));
       expect(provider.authenticateCalls.single.challenge, equals(challenge));
     });
-  });
-
-  group('OZWalletOperations.connectWallet code identity refusal', () {
-    test(
-      'connectByCredential_unacceptedCode_throwsLeavesDisconnectedNoSessionAndKeepsCredential',
-      () async {
-        final credentials = StubCredentialManager();
-        credentials.inject(
-          OZStoredCredential(
-            credentialId: _credentialIdB64,
-            publicKey: _validSecp256r1PublicKey(),
-            contractId: _contractA,
-          ),
-        );
-        final mock = MockSorobanServer();
-        mock.getContractDataResponses.add(
-          walletInstanceLedgerEntries(
-            _contractA,
-            executable: XdrContractExecutable.forWasm(
-              Util.hexToBytes('f' * 64),
-            ),
-          ).entries!.single,
-        );
-        final storage = OZInMemoryStorageAdapter();
-        final kit = FakePipelineKit(
-          sorobanServer: mock,
-          credentialManager: credentials,
-          storage: storage,
-        );
-        final ops = OZWalletOperations(kit);
-
-        await expectLater(
-          () => ops.connectWallet(
-            options: const OZConnectWalletOptions(
-              credentialId: _credentialIdB64,
-            ),
-          ),
-          throwsA(
-            isA<SmartAccountWalletCodeNotAccepted>()
-                .having((e) => e.contractId, 'contractId', _contractA)
-                .having((e) => e.actualWasmHash, 'actualWasmHash', 'f' * 64),
-          ),
-        );
-
-        expect(kit.isConnected, isFalse);
-        expect(kit.contractId, isNull);
-        expect(await storage.getSession(), isNull);
-        expect(await credentials.getCredential(_credentialIdB64), isNotNull);
-        expect(credentials.deletedCredentialIds, isEmpty);
-      },
-    );
   });
 }

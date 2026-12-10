@@ -17,19 +17,25 @@ import 'oz_validation.dart';
 
 const DeepCollectionEquality _deepEquality = DeepCollectionEquality();
 
-/// Response from looking up a credential ID in the indexer.
+/// Response from looking up a credential ID in the indexer, in the indexer's
+/// schema 2.
 ///
 /// Contains the credential ID, all contracts where this credential is
-/// registered as a signer, and the total count of contracts.
+/// registered as a signer, the total count of contracts, and how complete
+/// and current the index is.
 class OZCredentialLookupResponse {
   /// Constructs a credential-lookup response.
   const OZCredentialLookupResponse({
     required this.credentialId,
     required this.contracts,
     required this.count,
+    required this.schema,
+    required this.complete,
+    required this.indexedThroughLedger,
+    this.incompleteReasons,
   });
 
-  /// The credential ID looked up.
+  /// The credential ID looked up, as the indexer returns it (hex).
   ///
   /// The indexer returns this top-level field as camelCase
   /// (`credentialId`) even though the inner contract entries use
@@ -42,23 +48,71 @@ class OZCredentialLookupResponse {
   /// The total number of matching contracts.
   final int count;
 
+  /// The response schema version; always 2.
+  final int schema;
+
+  /// Whether every fact of the answer is available and current.
+  final bool complete;
+
+  /// The last ledger the indexer has processed.
+  final int indexedThroughLedger;
+
+  /// Why the answer is incomplete (`reducer_errors`, `index_behind`), when
+  /// the indexer names a reason; `null` otherwise.
+  final List<String>? incompleteReasons;
+
+  /// Decodes a schema-2 credential lookup answer, validated as
+  /// smart-account-kit validates it.
+  ///
+  /// Throws [FormatException] for any other schema, a missing or mistyped
+  /// field, a [count] that differs from the number of [contracts], and
+  /// incompleteness reasons outside the schema.
   factory OZCredentialLookupResponse.fromJson(Map<String, dynamic> json) {
-    final rawContracts = json['contracts'] as List<dynamic>? ?? const [];
+    final credentialId = json['credentialId'];
+    final rawContracts = json['contracts'];
+    final complete = json['complete'];
+    final indexedThroughLedger = _positiveInt(json['indexed_through_ledger']);
+    final count = _nonNegativeInt(json['count']);
+    final reasons = json['incompleteReasons'];
+    if (json['schema'] != 2 ||
+        complete is! bool ||
+        indexedThroughLedger == null ||
+        credentialId is! String ||
+        rawContracts is! List ||
+        count != rawContracts.length ||
+        !(complete
+            ? reasons == null
+            : reasons == null || _isReasonList(reasons, _lookupReasons)) ||
+        !rawContracts.every(_hasValidCandidateReasons)) {
+      throw const FormatException(
+        'Indexer returned an invalid schema-2 credential response',
+      );
+    }
     return OZCredentialLookupResponse(
-      credentialId: json['credentialId'] as String,
+      credentialId: credentialId,
       contracts: rawContracts
           .map(
             (e) => OZIndexedContractSummary.fromJson(e as Map<String, dynamic>),
           )
           .toList(growable: false),
-      count: _asInt(json['count'], 'count'),
+      count: count!,
+      schema: 2,
+      complete: complete,
+      indexedThroughLedger: indexedThroughLedger,
+      incompleteReasons: reasons == null
+          ? null
+          : List<String>.unmodifiable(reasons as List),
     );
   }
 
   Map<String, dynamic> toJson() => <String, dynamic>{
+    'schema': schema,
+    'complete': complete,
+    'indexed_through_ledger': indexedThroughLedger,
     'credentialId': credentialId,
     'contracts': contracts.map((c) => c.toJson()).toList(growable: false),
     'count': count,
+    if (incompleteReasons != null) 'incompleteReasons': incompleteReasons,
   };
 
   @override
@@ -67,12 +121,23 @@ class OZCredentialLookupResponse {
     if (other is! OZCredentialLookupResponse) return false;
     return credentialId == other.credentialId &&
         count == other.count &&
+        schema == other.schema &&
+        complete == other.complete &&
+        indexedThroughLedger == other.indexedThroughLedger &&
+        _deepEquality.equals(incompleteReasons, other.incompleteReasons) &&
         _deepEquality.equals(contracts, other.contracts);
   }
 
   @override
-  int get hashCode =>
-      Object.hash(credentialId, count, _deepEquality.hash(contracts));
+  int get hashCode => Object.hash(
+    credentialId,
+    count,
+    schema,
+    complete,
+    indexedThroughLedger,
+    _deepEquality.hash(incompleteReasons),
+    _deepEquality.hash(contracts),
+  );
 }
 
 /// Response from looking up a signer address in the indexer.
@@ -206,6 +271,14 @@ class OZIndexedContractSummary {
     required this.firstSeenLedger,
     required this.lastSeenLedger,
     required this.contextRuleIds,
+    this.birthWasmHash,
+    this.creationTransactionHash,
+    this.creationLedger,
+    this.currentWasmHash,
+    this.derivedAddress,
+    this.collision,
+    this.incomplete,
+    this.incompleteReasons,
   });
 
   /// The contract ID (`C...` address).
@@ -232,10 +305,50 @@ class OZIndexedContractSummary {
   /// Context rule IDs as the indexer reports them, with no expiry filter.
   final List<int> contextRuleIds;
 
+  /// WASM hash of the transaction that created the contract, as the indexer
+  /// reports it; `null` when absent.
+  final String? birthWasmHash;
+
+  /// Hash of the transaction that created the contract; `null` when absent.
+  final String? creationTransactionHash;
+
+  /// Ledger of the transaction that created the contract; `null` when absent.
+  final int? creationLedger;
+
+  /// WASM hash the contract runs now, as the indexer read it through RPC;
+  /// `null` when absent.
+  final String? currentWasmHash;
+
+  /// Whether the indexer found the address derived from its configured
+  /// deployer and the credential; `null` when absent.
+  final bool? derivedAddress;
+
+  /// Whether derived and other candidates coexist in the answer; `null` when
+  /// absent.
+  final bool? collision;
+
+  /// Whether a fact about this contract is unavailable; `null` when absent.
+  final bool? incomplete;
+
+  /// Why the contract is [incomplete], when it is.
+  final List<String>? incompleteReasons;
+
+  /// Decodes a contract entry of an indexer answer. The count and ledger
+  /// fields are required; a schema-2 field of another JSON type reads as
+  /// absent.
+  ///
+  /// Throws [FormatException] for a missing or mistyped required field.
   factory OZIndexedContractSummary.fromJson(Map<String, dynamic> json) {
-    final rawIds = json['context_rule_ids'] as List<dynamic>? ?? const [];
+    final contractId = json['contract_id'];
+    final rawIds = json['context_rule_ids'] ?? const <dynamic>[];
+    if (contractId is! String || rawIds is! List) {
+      throw const FormatException(
+        'Indexer contract entry needs a contract_id and a context_rule_ids list',
+      );
+    }
+    final reasons = json['incompleteReasons'];
     return OZIndexedContractSummary(
-      contractId: json['contract_id'] as String,
+      contractId: contractId,
       contextRuleCount: _asInt(
         json['context_rule_count'],
         'context_rule_count',
@@ -257,6 +370,18 @@ class OZIndexedContractSummary {
       contextRuleIds: rawIds
           .map((e) => _asInt(e, 'context_rule_ids[]'))
           .toList(growable: false),
+      birthWasmHash: _optionalString(json['birth_wasm_hash']),
+      creationTransactionHash: _optionalString(
+        json['creation_transaction_hash'],
+      ),
+      creationLedger: _positiveInt(json['creation_ledger']),
+      currentWasmHash: _optionalString(json['current_wasm_hash']),
+      derivedAddress: _optionalBool(json['derived_address']),
+      collision: _optionalBool(json['collision']),
+      incomplete: _optionalBool(json['incomplete']),
+      incompleteReasons: reasons is List && reasons.every((r) => r is String)
+          ? List<String>.unmodifiable(reasons)
+          : null,
     );
   }
 
@@ -269,6 +394,15 @@ class OZIndexedContractSummary {
     'first_seen_ledger': firstSeenLedger,
     'last_seen_ledger': lastSeenLedger,
     'context_rule_ids': contextRuleIds,
+    if (birthWasmHash != null) 'birth_wasm_hash': birthWasmHash,
+    if (creationTransactionHash != null)
+      'creation_transaction_hash': creationTransactionHash,
+    if (creationLedger != null) 'creation_ledger': creationLedger,
+    if (currentWasmHash != null) 'current_wasm_hash': currentWasmHash,
+    if (derivedAddress != null) 'derived_address': derivedAddress,
+    if (collision != null) 'collision': collision,
+    if (incomplete != null) 'incomplete': incomplete,
+    if (incompleteReasons != null) 'incompleteReasons': incompleteReasons,
   };
 
   @override
@@ -282,7 +416,15 @@ class OZIndexedContractSummary {
         nativeSignerCount == other.nativeSignerCount &&
         firstSeenLedger == other.firstSeenLedger &&
         lastSeenLedger == other.lastSeenLedger &&
-        _deepEquality.equals(contextRuleIds, other.contextRuleIds);
+        _deepEquality.equals(contextRuleIds, other.contextRuleIds) &&
+        birthWasmHash == other.birthWasmHash &&
+        creationTransactionHash == other.creationTransactionHash &&
+        creationLedger == other.creationLedger &&
+        currentWasmHash == other.currentWasmHash &&
+        derivedAddress == other.derivedAddress &&
+        collision == other.collision &&
+        incomplete == other.incomplete &&
+        _deepEquality.equals(incompleteReasons, other.incompleteReasons);
   }
 
   @override
@@ -295,6 +437,14 @@ class OZIndexedContractSummary {
     firstSeenLedger,
     lastSeenLedger,
     _deepEquality.hash(contextRuleIds),
+    birthWasmHash,
+    creationTransactionHash,
+    creationLedger,
+    currentWasmHash,
+    derivedAddress,
+    collision,
+    incomplete,
+    _deepEquality.hash(incompleteReasons),
   );
 }
 
@@ -654,6 +804,63 @@ int _asInt(Object? value, String field) {
   );
 }
 
+/// Reads a positive integer given as a JSON number or a decimal string.
+int? _positiveInt(Object? value) {
+  final parsed = switch (value) {
+    final int number => number,
+    final String text when RegExp(r'^[1-9][0-9]*$').hasMatch(text) =>
+      int.tryParse(text),
+    _ => null,
+  };
+  return parsed != null && parsed >= 1 ? parsed : null;
+}
+
+int? _nonNegativeInt(Object? value) => switch (value) {
+  final int number when number >= 0 => number,
+  final String text when RegExp(r'^[0-9]+$').hasMatch(text) => int.tryParse(
+    text,
+  ),
+  _ => null,
+};
+
+String? _optionalString(Object? value) => value is String ? value : null;
+
+bool? _optionalBool(Object? value) => value is bool ? value : null;
+
+const Set<String> _lookupReasons = <String>{'reducer_errors', 'index_behind'};
+
+const Set<String> _candidateReasons = <String>{
+  'missing_birth',
+  'rpc_unchecked',
+  'signer_unconfirmed',
+  'instance_missing',
+  'wasm_unresolved',
+  'inconsistent_creation_ledger',
+};
+
+bool _isReasonList(Object? value, Set<String> allowed) =>
+    value is List &&
+    value.isNotEmpty &&
+    value.every((reason) => reason is String && allowed.contains(reason));
+
+/// A contract entry names reasons exactly when it is incomplete.
+bool _hasValidCandidateReasons(Object? entry) {
+  if (entry is! Map<String, dynamic>) return false;
+  return entry['incomplete'] == true
+      ? _isReasonList(entry['incompleteReasons'], _candidateReasons)
+      : entry['incompleteReasons'] == null;
+}
+
+/// Cause of the [SmartAccountIndexerRequestFailed] that
+/// [OZIndexerClient.lookupByCredentialId] throws for an answer that is no
+/// valid schema-2 credential response, which a connect treats as malformed
+/// rather than as a failed request.
+@internal
+final class OZIndexerMalformedResponse extends FormatException {
+  /// Creates the marker with the validation [message].
+  const OZIndexerMalformedResponse(super.message);
+}
+
 const Map<String, String> _defaultIndexerUrls = <String, String>{
   'Test SDF Network ; September 2015':
       'https://testnet.mercurydata.app/rest/smart-account-indexer',
@@ -760,7 +967,8 @@ class OZIndexerClient {
   /// with a `Request cancelled` message.
   ///
   /// Throws [SmartAccountInvalidInput] when [credentialId] is not valid base64url,
-  /// [SmartAccountIndexerRequestFailed] for network or non-2xx errors, and
+  /// [SmartAccountIndexerRequestFailed] for network or non-2xx errors and for
+  /// an answer that is no valid schema-2 response for [credentialId], and
   /// [SmartAccountIndexerTimeout] when the request exceeds the configured timeout.
   Future<OZCredentialLookupResponse> lookupByCredentialId(
     String credentialId, {
@@ -769,7 +977,35 @@ class OZIndexerClient {
     final hexCredentialId = _base64UrlToHex(credentialId);
     final url = '$_baseUrl/api/lookup/$hexCredentialId';
     final body = await _performRequest(url, cancelToken: cancelToken);
-    return OZCredentialLookupResponse.fromJson(_decodeJsonObject(body));
+    try {
+      final Object? decoded;
+      try {
+        decoded = json.decode(body);
+      } on FormatException {
+        throw FormatException(
+          'Failed to parse indexer response as JSON: ${truncateBody(body)}',
+        );
+      }
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('Indexer response is not a JSON object');
+      }
+      final response = OZCredentialLookupResponse.fromJson(decoded);
+      final answeredId = response.credentialId.toLowerCase();
+      if ((answeredId.startsWith('0x')
+              ? answeredId.substring(2)
+              : answeredId) !=
+          hexCredentialId) {
+        throw const FormatException(
+          'Indexer answered for another credential ID',
+        );
+      }
+      return response;
+    } on FormatException catch (e) {
+      throw SmartAccountIndexerException.requestFailed(
+        e.message,
+        cause: OZIndexerMalformedResponse(e.message),
+      );
+    }
   }
 
   /// Looks up smart account contracts by signer address.

@@ -14,6 +14,7 @@ import 'oz_base64url.dart';
 import 'oz_internal_pipeline_interfaces.dart';
 import 'oz_smart_account_events.dart';
 import 'oz_storage_adapter.dart';
+import 'oz_wallet_provenance.dart';
 
 /// Manages the lifecycle of OpenZeppelin smart-account credentials.
 ///
@@ -89,14 +90,8 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
     bool? backedUp,
   }) async {
     SmartAccountUtils.requireUncompressedPublicKey(publicKey);
-    final canonicalId = ozCanonicalCredentialId(credentialId);
-
-    if ((await _findRecord(canonicalId)).record != null) {
-      throw SmartAccountCredentialException.alreadyExists(canonicalId);
-    }
-
     final credential = OZStoredCredential(
-      credentialId: canonicalId,
+      credentialId: ozCanonicalCredentialId(credentialId),
       publicKey: publicKey,
       contractId: contractId,
       deploymentStatus: OZCredentialDeploymentStatus.pending,
@@ -106,8 +101,42 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
       deviceType: deviceType,
       backedUp: backedUp,
     );
-    await _saveRecord(credential, removePadded: false);
+    await saveNewRecord(credential);
     return credential;
+  }
+
+  /// Saves [record] under its unpadded credential ID when no record of its
+  /// credential exists under either spelling.
+  ///
+  /// Throws [SmartAccountCredentialAlreadyExists] when one exists and
+  /// [SmartAccountStorageWriteFailed] when persistence fails.
+  @override
+  @internal
+  Future<void> saveNewRecord(OZStoredCredential record) async {
+    final canonicalId = ozCanonicalCredentialId(record.credentialId);
+    if ((await _findRecord(canonicalId)).record != null) {
+      throw SmartAccountCredentialException.alreadyExists(canonicalId);
+    }
+    await _saveRecord(
+      record.copyWith(credentialId: canonicalId),
+      removePadded: false,
+    );
+  }
+
+  /// Replaces the record of [record]'s credential with every field of
+  /// [record], under the unpadded credential ID, and removes an entry under
+  /// the padded spelling.
+  ///
+  /// Throws [SmartAccountStorageWriteFailed] when persistence fails.
+  @override
+  @internal
+  Future<void> saveRecord(OZStoredCredential record) async {
+    final canonicalId = ozCanonicalCredentialId(record.credentialId);
+    final found = await _findRecord(canonicalId);
+    await _saveRecord(
+      record.copyWith(credentialId: canonicalId),
+      removePadded: found.hasPaddedEntry,
+    );
   }
 
   /// Saves a credential to storage with looser semantics than
@@ -136,7 +165,7 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
 
     final found = await _findRecord(canonicalId);
     final existing = found.record;
-    if (existing != null && _isApproved(existing)) {
+    if (existing != null && ozIsApproved(existing)) {
       throw SmartAccountCredentialException.alreadyExists(canonicalId);
     }
 
@@ -149,28 +178,6 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
     );
     await _saveRecord(credential, removePadded: found.hasPaddedEntry);
     return credential;
-  }
-
-  /// Records the deployment outcome and retains an older hash when none is supplied.
-  ///
-  /// Throws [SmartAccountCredentialNotFound] when the credential does not exist
-  /// and [SmartAccountStorageWriteFailed] when the update fails.
-  @override
-  @internal
-  Future<void> recordDeploymentOutcome({
-    required String credentialId,
-    required String error,
-    required OZCredentialDeploymentStatus status,
-    String? transactionHash,
-  }) async {
-    await _updateRecord(
-      ozCanonicalCredentialId(credentialId),
-      OZStoredCredentialUpdate(
-        deploymentStatus: status,
-        deploymentError: error,
-        deploymentTransactionHash: transactionHash,
-      ),
-    );
   }
 
   /// Synchronises a credential with on-chain state.
@@ -433,7 +440,6 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
   ///
   /// Throws [SmartAccountCredentialNotFound] when the credential does not exist and
   /// [SmartAccountStorageWriteFailed] when the write fails.
-  @override
   @internal
   Future<void> setPrimary(String credentialId) async {
     final canonicalId = ozCanonicalCredentialId(credentialId);
@@ -499,8 +505,8 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
       if (canonical == null) {
         record = padded;
       } else if (padded != null &&
-          _isApproved(padded) &&
-          !_isApproved(canonical)) {
+          ozIsApproved(padded) &&
+          !ozIsApproved(canonical)) {
         record = padded;
       } else {
         record = canonical;
@@ -572,11 +578,6 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
       throw SmartAccountStorageException.writeFailed(canonicalId, cause: e);
     }
   }
-
-  /// Whether this device verified the wallet of [record].
-  static bool _isApproved(OZStoredCredential record) =>
-      record.deploymentStatus == OZCredentialDeploymentStatus.deployed &&
-      record.birthWasmHash != null;
 }
 
 /// Result of synchronising every credential against on-chain state.

@@ -517,7 +517,7 @@ void main() {
       OZStoredSession sessionFor(String contractId) {
         final now = DateTime.now().millisecondsSinceEpoch;
         return OZStoredSession(
-          credentialId: 'cred-1',
+          credentialId: 'Y3JlZDE',
           contractId: contractId,
           connectedAt: now,
           expiresAt: now + 60_000,
@@ -566,10 +566,9 @@ void main() {
       );
 
       test(
-        'refused session restore of A removes stored session of A',
+        'session restore of A without an approval removes stored session of A before any read',
         () async {
-          final soroban = MockSorobanServer()
-            ..getContractDataResponses.add(unacceptedEntryFor(_contractA));
+          final soroban = MockSorobanServer();
           final storage = OZInMemoryStorageAdapter();
           await storage.saveSession(sessionFor(_contractA));
           final kit = buildRealKit(soroban, storage);
@@ -579,6 +578,7 @@ void main() {
           expect(restored, isNull);
           expect(kit.isConnected, isFalse);
           expect(await storage.getSession(), isNull);
+          expect(soroban.ledgerEntriesCalls, isEmpty);
           await kit.close();
         },
       );

@@ -7,6 +7,7 @@ import 'package:meta/meta.dart';
 import '../../account.dart';
 import '../../key_pair.dart';
 import '../../soroban/sac_client.dart';
+import '../../soroban/soroban_server.dart';
 import '../../xdr/xdr.dart';
 import '../core/smart_account_errors.dart';
 import 'oz_internal_pipeline_interfaces.dart';
@@ -179,3 +180,54 @@ SmartAccountTransactionSubmissionFailed ozFeePayingAccountMissing(
 @internal
 Account ozSimulationSource() =>
     Account(SACClient.READ_ONLY_SOURCE_ACCOUNT_ID, BigInt.zero);
+
+/// What the SDK knows about a transaction it tried to submit.
+@internal
+sealed class OZSubmissionOutcome {
+  const OZSubmissionOutcome();
+}
+
+/// The transaction never left the device, or the network or the relayer
+/// refused it; [error] reports why.
+@internal
+final class OZSubmissionNotSent extends OZSubmissionOutcome {
+  /// Creates the outcome with the error to report.
+  const OZSubmissionNotSent(this.error);
+
+  /// The error that ends the submission.
+  final SmartAccountException error;
+}
+
+/// The transaction may have been submitted, but its result is unknown: the
+/// request failed in transport or timed out, or polling ended without a
+/// result.
+@internal
+final class OZSubmissionUncertain extends OZSubmissionOutcome {
+  /// Creates the outcome with the [hash] when known and the [error] to
+  /// report.
+  const OZSubmissionUncertain(this.hash, this.error);
+
+  /// The transaction hash, when the SDK knows it.
+  final String? hash;
+
+  /// The error that ends the submission.
+  final SmartAccountException error;
+}
+
+/// The network applied the transaction.
+@internal
+final class OZSubmissionKnown extends OZSubmissionOutcome {
+  /// Creates the outcome of the applied transaction [hash] and its RPC
+  /// [response].
+  const OZSubmissionKnown(this.hash, this.response);
+
+  /// The transaction hash.
+  final String hash;
+
+  /// The RPC answer for the applied transaction.
+  final GetTransactionResponse response;
+
+  /// Whether the transaction succeeded.
+  bool get successful =>
+      response.status == GetTransactionResponse.STATUS_SUCCESS;
+}

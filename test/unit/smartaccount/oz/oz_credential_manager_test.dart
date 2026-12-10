@@ -99,27 +99,35 @@ void main() {
         publicKey: _testPublicKey(),
         contractId: _contractB,
       );
-      await ctx.manager.recordDeploymentOutcome(
-        status: OZCredentialDeploymentStatus.failed,
-        credentialId: 'cred-failed0',
-        error: 'Insufficient balance',
+      await ctx.manager.updateCredential(
+        'cred-failed0',
+        OZStoredCredentialUpdate(
+          deploymentStatus: OZCredentialDeploymentStatus.failed,
+          deploymentError: 'Insufficient balance',
+        ),
       );
-      await ctx.manager.recordDeploymentOutcome(
-        credentialId: 'cred-pending',
-        error: 'Confirmation unavailable',
-        status: OZCredentialDeploymentStatus.pending,
-        transactionHash: 'pending-hash',
+      await ctx.manager.updateCredential(
+        'cred-pending',
+        OZStoredCredentialUpdate(
+          deploymentStatus: OZCredentialDeploymentStatus.pending,
+          deploymentError: 'Confirmation unavailable',
+          deploymentTransactionHash: 'pending-hash',
+        ),
       );
-      await ctx.manager.recordDeploymentOutcome(
-        credentialId: 'cred-failed0',
-        error: 'Failed on-chain',
-        status: OZCredentialDeploymentStatus.failed,
-        transactionHash: 'failed-hash',
+      await ctx.manager.updateCredential(
+        'cred-failed0',
+        OZStoredCredentialUpdate(
+          deploymentStatus: OZCredentialDeploymentStatus.failed,
+          deploymentError: 'Failed on-chain',
+          deploymentTransactionHash: 'failed-hash',
+        ),
       );
-      await ctx.manager.recordDeploymentOutcome(
-        status: OZCredentialDeploymentStatus.failed,
-        credentialId: 'cred-failed0',
-        error: 'Retry rejected',
+      await ctx.manager.updateCredential(
+        'cred-failed0',
+        OZStoredCredentialUpdate(
+          deploymentStatus: OZCredentialDeploymentStatus.failed,
+          deploymentError: 'Retry rejected',
+        ),
       );
 
       final pending = await ctx.manager.getPendingCredentials();
@@ -273,6 +281,49 @@ void main() {
   });
 
   group('OZCredentialManager credential ID spelling', () {
+    test(
+      'saveNewRecord refuses a credential stored under either spelling',
+      () async {
+        final ctx = _newKitWithManager();
+        await ctx.kit.getStorage().save(
+          OZStoredCredential(credentialId: '-_8=', publicKey: _testPublicKey()),
+        );
+        await expectLater(
+          ctx.manager.saveNewRecord(
+            OZStoredCredential(
+              credentialId: '-_8',
+              publicKey: _testPublicKey(),
+            ),
+          ),
+          throwsA(isA<SmartAccountCredentialAlreadyExists>()),
+        );
+      },
+    );
+
+    test('saveRecord replaces every field and moves a padded entry', () async {
+      final ctx = _newKitWithManager();
+      final storage = ctx.kit.getStorage();
+      await storage.save(
+        OZStoredCredential(
+          credentialId: '-_8=',
+          publicKey: _testPublicKey(),
+          deploymentError: 'earlier',
+        ),
+      );
+      final approved = OZStoredCredential(
+        credentialId: '-_8=',
+        publicKey: _testPublicKey(),
+        contractId: _contractA,
+        deploymentStatus: OZCredentialDeploymentStatus.deployed,
+        birthWasmHash: 'ab' * 32,
+      );
+
+      await ctx.manager.saveRecord(approved);
+
+      expect(await storage.get('-_8='), isNull);
+      expect(await storage.get('-_8'), approved.copyWith(credentialId: '-_8'));
+    });
+
     test('writers store the unpadded Base64URL spelling', () async {
       final ctx = _newKitWithManager();
       // Standard alphabet with padding for the bytes 0xfb 0xff.
@@ -901,16 +952,18 @@ void main() {
     );
   });
 
-  group('OZCredentialManager.recordDeploymentOutcome fault injection', () {
+  group('OZCredentialManager.updateCredential fault injection', () {
     test(
       'credential not found throws SmartAccountCredentialNotFound',
       () async {
         final ctx = _newKitWithManager();
         await expectLater(
-          ctx.manager.recordDeploymentOutcome(
-            status: OZCredentialDeploymentStatus.failed,
-            credentialId: 'missing-cred',
-            error: 'some error',
+          ctx.manager.updateCredential(
+            'missing-cred',
+            OZStoredCredentialUpdate(
+              deploymentStatus: OZCredentialDeploymentStatus.failed,
+              deploymentError: 'some error',
+            ),
           ),
           throwsA(isA<SmartAccountCredentialNotFound>()),
         );
@@ -933,10 +986,12 @@ void main() {
         final manager = OZCredentialManager(kit);
 
         await expectLater(
-          manager.recordDeploymentOutcome(
-            status: OZCredentialDeploymentStatus.failed,
-            credentialId: 'fault-cred00',
-            error: 'deploy failed',
+          manager.updateCredential(
+            'fault-cred00',
+            OZStoredCredentialUpdate(
+              deploymentStatus: OZCredentialDeploymentStatus.failed,
+              deploymentError: 'deploy failed',
+            ),
           ),
           throwsA(isA<SmartAccountStorageWriteFailed>()),
         );
@@ -959,10 +1014,12 @@ void main() {
         final manager = OZCredentialManager(kit);
 
         await expectLater(
-          manager.recordDeploymentOutcome(
-            status: OZCredentialDeploymentStatus.failed,
-            credentialId: 'fault-generic000',
-            error: 'deploy failed',
+          manager.updateCredential(
+            'fault-generic000',
+            OZStoredCredentialUpdate(
+              deploymentStatus: OZCredentialDeploymentStatus.failed,
+              deploymentError: 'deploy failed',
+            ),
           ),
           throwsA(isA<SmartAccountStorageWriteFailed>()),
         );

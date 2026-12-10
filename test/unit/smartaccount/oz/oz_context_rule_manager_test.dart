@@ -718,6 +718,7 @@ void main() {
           XdrSCVal.forSymbol('policy_ids'),
           XdrSCVal.forVec(const <XdrSCVal>[]),
         ),
+        XdrSCMapEntry(XdrSCVal.forSymbol('valid_until'), XdrSCVal.forVoid()),
       ]);
     }
 
@@ -798,6 +799,7 @@ void main() {
           XdrSCVal.forSymbol('policy_ids'),
           XdrSCVal.forVec(const <XdrSCVal>[]),
         ),
+        XdrSCMapEntry(XdrSCVal.forSymbol('valid_until'), XdrSCVal.forVoid()),
       ]);
     }
 
@@ -937,6 +939,7 @@ void main() {
           XdrSCVal.forSymbol('policy_ids'),
           XdrSCVal.forVec(const <XdrSCVal>[]),
         ),
+        XdrSCMapEntry(XdrSCVal.forSymbol('valid_until'), XdrSCVal.forVoid()),
       ]);
     }
 

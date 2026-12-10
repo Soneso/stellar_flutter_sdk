@@ -8,6 +8,7 @@ import 'package:meta/meta.dart';
 
 import '../../key_pair.dart';
 import '../../soroban/soroban_server.dart';
+import '../../stellar_sdk.dart';
 import '../../xdr/xdr.dart';
 import 'oz_builders.dart';
 import 'oz_indexer_client.dart';
@@ -143,6 +144,11 @@ abstract class OZSmartAccountKitInterface {
   /// Relayer client, when configured. `null` when the kit has no relayer.
   OZRelayerClient? get relayerClient;
 
+  /// Horizon client from which the kit reads a wallet's creation transaction
+  /// when the RPC no longer holds it; `null` when no Horizon server is
+  /// configured for the network.
+  StellarSDK? get horizon;
+
   /// Credential manager exposed for transaction-pipeline use.
   OZCredentialManagerInterface get credentialManager;
 
@@ -234,16 +240,13 @@ abstract class OZWalletCredentialManagerInterface
     bool? backedUp,
   });
 
-  /// Records a deployment outcome without clearing an older hash when absent.
-  Future<void> recordDeploymentOutcome({
-    required String credentialId,
-    required String error,
-    required OZCredentialDeploymentStatus status,
-    String? transactionHash,
-  });
+  /// Saves [record] when no record of its credential exists; throws
+  /// `SmartAccountCredentialException.alreadyExists` otherwise.
+  Future<void> saveNewRecord(OZStoredCredential record);
 
-  /// Marks the credential as the primary credential for its contract.
-  Future<void> setPrimary(String credentialId);
+  /// Replaces the record of [record]'s credential with every field of
+  /// [record].
+  Future<void> saveRecord(OZStoredCredential record);
 
   /// Deletes a credential from local storage. Throws
   /// `SmartAccountCredentialException.notFound` when the credential id does not exist.
