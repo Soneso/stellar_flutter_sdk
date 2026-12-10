@@ -17,7 +17,7 @@ import '../transaction_response.dart';
 ///
 /// Fields:
 /// - [amount] The amount of destination asset received (exact, as specified in the operation)
-/// - [sourceAmount] The actual amount of source asset sent (determined by the path)
+/// - [sourceAmount] The actual amount of source asset sent, or "0.0000000" if the transaction fails
 /// - [sourceMax] The maximum amount of source asset the sender was willing to send
 /// - [from] Source account ID that sent the payment
 /// - [to] Destination account ID that received the payment
@@ -55,11 +55,11 @@ class PathPaymentStrictReceiveOperationResponse extends OperationResponse {
   /// The amount of destination asset received (exact, as specified in the operation)
   String amount;
 
-  /// The actual amount of source asset sent (determined by the path)
-  String? sourceAmount;
+  /// The actual amount of source asset sent, or "0.0000000" if the transaction fails
+  String sourceAmount;
 
   /// The maximum amount of source asset the sender was willing to send
-  String? sourceMax;
+  String sourceMax;
 
   /// Source account ID that sent the payment
   String from;
@@ -107,7 +107,7 @@ class PathPaymentStrictReceiveOperationResponse extends OperationResponse {
   ///
   /// Parameters:
   /// - [amount] The amount of destination asset received
-  /// - [sourceAmount] The actual amount of source asset sent
+  /// - [sourceAmount] The actual amount of source asset sent, or "0.0000000" if the transaction fails
   /// - [sourceMax] The maximum amount of source asset willing to send
   /// - [from] Source account ID
   /// - [fromMuxed] Muxed from account (if applicable)

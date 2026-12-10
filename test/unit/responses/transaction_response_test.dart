@@ -1,6 +1,26 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
+void _expectRequiredField(
+  Map<String, dynamic> json,
+  String key,
+  Object? Function(Map<String, dynamic>) fromJson,
+) {
+  for (final includeNull in [false, true]) {
+    final invalid = Map<String, dynamic>.from(json);
+    if (includeNull) {
+      invalid[key] = null;
+    } else {
+      invalid.remove(key);
+    }
+    expect(
+      () => fromJson(invalid),
+      throwsA(isA<TypeError>()),
+      reason: '$key must reject ${includeNull ? "null" : "a missing value"}',
+    );
+  }
+}
+
 void main() {
   group('TransactionResponse', () {
     group('fromJson', () {
@@ -41,6 +61,8 @@ void main() {
         };
 
         final tx = TransactionResponse.fromJson(json);
+        final Memo memo = tx.memo;
+        expect(memo, isA<MemoNone>());
 
         expect(tx.id, equals('abc123'));
         expect(tx.hash, equals('abc123'));
@@ -73,16 +95,16 @@ void main() {
       });
 
       test('parses transaction with muxed accounts', () {
-        final json = {
+        final json = <String, dynamic>{
           'id': 'xyz789',
           'hash': 'xyz789',
           'ledger': 12346,
           'created_at': '2024-01-15T10:31:00Z',
           'source_account':
               'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7',
-          'source_account_muxed':
+          'account_muxed':
               'MAAAAAAAAAAAAJURAAB2X52XFQP6FBXLGT6LWOOWMEXWHEWBDVRZ7V5WH34Y22MPFBHUHY',
-          'source_account_muxed_id': '420',
+          'account_muxed_id': '420',
           'fee_account':
               'GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7',
           'fee_account_muxed':
@@ -100,6 +122,12 @@ void main() {
           'memo_type': 'none',
           'signatures': [],
           '_links': {
+            'account': {'href': '/transactions/account'},
+            'effects': {'href': '/transactions/effects'},
+            'ledger': {'href': '/transactions/ledger'},
+            'operations': {'href': '/transactions/operations'},
+            'precedes': {'href': '/transactions/precedes'},
+            'succeeds': {'href': '/transactions/succeeds'},
             'self': {'href': '/transactions/xyz789'},
           },
         };
@@ -120,6 +148,64 @@ void main() {
           ),
         );
         expect(tx.feeAccountMuxedId, equals('420'));
+        void expectSource(String? address, String? id) {
+          final parsed = TransactionResponse.fromJson(json);
+          expect(parsed.sourceAccountMuxed, address);
+          expect(parsed.sourceAccountMuxedId, id);
+          final submitted = SubmitTransactionResponse.fromJson(json);
+          expect(submitted.type, isNull);
+          expect(submitted.title, isNull);
+          expect(submitted.status, isNull);
+          expect(submitted.detail, isNull);
+          expect(submitted.successfulTransaction!.sourceAccountMuxed, address);
+          expect(submitted.successfulTransaction!.sourceAccountMuxedId, id);
+          final operation = OperationResponse.fromJson({
+            'id': '1',
+            'paging_token': '1',
+            'type_i': 1,
+            'type': 'payment',
+            'source_account': json['source_account'],
+            'transaction_successful': true,
+            'created_at': json['created_at'],
+            'transaction_hash': json['hash'],
+            'transaction': json,
+            'asset_type': 'native',
+            'amount': '1.0000000',
+            'from': json['source_account'],
+            'to': json['source_account'],
+            '_links': {
+              for (final name in [
+                'self',
+                'effects',
+                'precedes',
+                'succeeds',
+                'transaction',
+              ])
+                name: {'href': '/$name'},
+            },
+          });
+          expect(operation.transaction!.sourceAccountMuxed, address);
+          expect(operation.transaction!.sourceAccountMuxedId, id);
+        }
+
+        final horizonAddress = json['account_muxed'] as String;
+        expectSource(horizonAddress, '420');
+        json['source_account_muxed'] = 'legacy-muxed-source';
+        json['source_account_muxed_id'] = '99';
+        expectSource(horizonAddress, '420');
+        json['account_muxed'] = null;
+        json['account_muxed_id'] = null;
+        expectSource(null, null);
+        json.remove('account_muxed');
+        json.remove('account_muxed_id');
+        // Caller-provided source_account_muxed keys are used when Horizon keys are absent.
+        expectSource('legacy-muxed-source', '99');
+        json.remove('source_account_muxed');
+        json.remove('source_account_muxed_id');
+        expectSource(null, null);
+        // Horizon omits a zero muxed ID but still sends the muxed address.
+        json['account_muxed'] = horizonAddress;
+        expectSource(horizonAddress, null);
       });
 
       test('parses transaction with text memo', () {
@@ -145,6 +231,12 @@ void main() {
           'memo': 'test memo',
           'signatures': [],
           '_links': {
+            'account': {'href': '/transactions/account'},
+            'effects': {'href': '/transactions/effects'},
+            'ledger': {'href': '/transactions/ledger'},
+            'operations': {'href': '/transactions/operations'},
+            'precedes': {'href': '/transactions/precedes'},
+            'succeeds': {'href': '/transactions/succeeds'},
             'self': {'href': '/transactions/memo123'},
           },
         };
@@ -178,6 +270,12 @@ void main() {
           'memo': '12345',
           'signatures': [],
           '_links': {
+            'account': {'href': '/transactions/account'},
+            'effects': {'href': '/transactions/effects'},
+            'ledger': {'href': '/transactions/ledger'},
+            'operations': {'href': '/transactions/operations'},
+            'precedes': {'href': '/transactions/precedes'},
+            'succeeds': {'href': '/transactions/succeeds'},
             'self': {'href': '/transactions/memoid'},
           },
         };
@@ -224,6 +322,12 @@ void main() {
           'memo_bytes': 'YWJjZGVmMTIzNDU2Nzg5MGFiY2RlZjEyMzQ1Njc4OTA=',
           'signatures': [],
           '_links': {
+            'account': {'href': '/transactions/account'},
+            'effects': {'href': '/transactions/effects'},
+            'ledger': {'href': '/transactions/ledger'},
+            'operations': {'href': '/transactions/operations'},
+            'precedes': {'href': '/transactions/precedes'},
+            'succeeds': {'href': '/transactions/succeeds'},
             'self': {'href': '/transactions/memohash'},
           },
         };
@@ -269,6 +373,12 @@ void main() {
             ],
           },
           '_links': {
+            'account': {'href': '/transactions/account'},
+            'effects': {'href': '/transactions/effects'},
+            'ledger': {'href': '/transactions/ledger'},
+            'operations': {'href': '/transactions/operations'},
+            'precedes': {'href': '/transactions/precedes'},
+            'succeeds': {'href': '/transactions/succeeds'},
             'self': {'href': '/transactions/precond123'},
           },
         };
@@ -319,6 +429,12 @@ void main() {
             'max_fee': 1000,
           },
           '_links': {
+            'account': {'href': '/transactions/account'},
+            'effects': {'href': '/transactions/effects'},
+            'ledger': {'href': '/transactions/ledger'},
+            'operations': {'href': '/transactions/operations'},
+            'precedes': {'href': '/transactions/precedes'},
+            'succeeds': {'href': '/transactions/succeeds'},
             'self': {'href': '/transactions/feebump123'},
           },
         };
@@ -358,6 +474,12 @@ void main() {
           'memo_type': 'none',
           'signatures': [],
           '_links': {
+            'account': {'href': '/transactions/account'},
+            'effects': {'href': '/transactions/effects'},
+            'ledger': {'href': '/transactions/ledger'},
+            'operations': {'href': '/transactions/operations'},
+            'precedes': {'href': '/transactions/precedes'},
+            'succeeds': {'href': '/transactions/succeeds'},
             'self': {'href': '/transactions/minimal123'},
           },
         };
@@ -391,39 +513,49 @@ void main() {
 
         final links = TransactionResponseLinks.fromJson(json);
 
-        expect(links.self!.href, equals('/transactions/abc123'));
-        expect(links.account!.href, equals('/accounts/GABC'));
-        expect(links.ledger!.href, equals('/ledgers/12345'));
+        expect(links.self.href, equals('/transactions/abc123'));
+        expect(links.account.href, equals('/accounts/GABC'));
+        expect(links.ledger.href, equals('/ledgers/12345'));
         expect(
-          links.operations!.href,
+          links.operations.href,
           equals('/transactions/abc123/operations'),
         );
-        expect(links.effects!.href, equals('/transactions/abc123/effects'));
+        expect(links.effects.href, equals('/transactions/abc123/effects'));
         expect(
-          links.precedes!.href,
+          links.precedes.href,
           equals('/transactions?order=asc&cursor=12345-1'),
         );
         expect(
-          links.succeeds!.href,
+          links.succeeds.href,
           equals('/transactions?order=desc&cursor=12345-1'),
         );
       });
 
-      test('handles null links', () {
-        final json = {
-          'self': {'href': '/transactions/abc123'},
-        };
-
-        final links = TransactionResponseLinks.fromJson(json);
-
-        expect(links.self, isNotNull);
-        expect(links.account, isNull);
-        expect(links.ledger, isNull);
-        expect(links.operations, isNull);
-        expect(links.effects, isNull);
-        expect(links.precedes, isNull);
-        expect(links.succeeds, isNull);
-      });
+      for (final name in [
+        'account',
+        'effects',
+        'ledger',
+        'operations',
+        'precedes',
+        'self',
+        'succeeds',
+      ]) {
+        test('rejects missing and null $name', () {
+          final json = <String, dynamic>{
+            for (final link in [
+              'account',
+              'effects',
+              'ledger',
+              'operations',
+              'precedes',
+              'self',
+              'succeeds',
+            ])
+              link: {'href': '/$link'},
+          };
+          _expectRequiredField(json, name, TransactionResponseLinks.fromJson);
+        });
+      }
     });
 
     group('FeeBumpTransactionResponse', () {
@@ -521,13 +653,16 @@ void main() {
         expect(timeBounds.maxTime, equals('1705318800'));
       });
 
-      test('handles null values', () {
-        final json = {'min_time': null, 'max_time': null};
-
+      test('parses zero minimum time without an upper bound', () {
+        final json = {'min_time': '0'};
         final timeBounds = PreconditionsTimeBoundsResponse.fromJson(json);
-
-        expect(timeBounds.minTime, isNull);
+        expect(timeBounds.minTime, '0');
         expect(timeBounds.maxTime, isNull);
+        _expectRequiredField(
+          json,
+          'min_time',
+          PreconditionsTimeBoundsResponse.fromJson,
+        );
       });
     });
 

@@ -212,9 +212,6 @@ void main() {
 
       test('returns a page of strict receive paths', () async {
         final page = {
-          '_links': {
-            'self': {'href': 'x'},
-          },
           '_embedded': {
             'records': [
               {
@@ -242,6 +239,7 @@ void main() {
             .destinationAmount('100.0')
             .execute();
 
+        expect(result.links, isNull);
         expect(result.records.length, equals(1));
         expect(result.records.first, isA<PathResponse>());
         expect(result.records.first.destinationAmount, equals('100.0000000'));
@@ -461,9 +459,6 @@ void main() {
 
       test('returns a page of strict send paths', () async {
         final page = {
-          '_links': {
-            'self': {'href': 'x'},
-          },
           '_embedded': {
             'records': [
               {
@@ -491,6 +486,7 @@ void main() {
             .sourceAmount('100.0')
             .execute();
 
+        expect(result.links, isNull);
         expect(result.records.length, equals(1));
         expect(result.records.first, isA<PathResponse>());
         expect(result.records.first.sourceAmount, equals('100.0000000'));

@@ -281,7 +281,15 @@ void main() {
     final sourceAccount =
         'GCDNJUBQSX7AJWLJACMJ7I4BC3Z47BQUTMHEICZLE6MU4KQBRYG5JY6B';
     final transactionRecord = {
-      '_links': {},
+      '_links': {
+        'account': {'href': '/transactions/account'},
+        'effects': {'href': '/transactions/effects'},
+        'ledger': {'href': '/transactions/ledger'},
+        'operations': {'href': '/transactions/operations'},
+        'precedes': {'href': '/transactions/precedes'},
+        'self': {'href': '/transactions/self'},
+        'succeeds': {'href': '/transactions/succeeds'},
+      },
       'id': 'abc123def456',
       'paging_token': '12345-123',
       'successful': true,

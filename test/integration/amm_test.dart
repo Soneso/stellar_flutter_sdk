@@ -204,6 +204,17 @@ void main() {
         print("NATPID StrKey: " + strKey);
       }
 
+      expect(pools.first.lastModifiedLedger, response.ledger);
+      expect(pools.first.lastModifiedTime, isNotNull);
+      sourceAccount = await sdk.accounts.account(sourceAccountId);
+      final shares = sourceAccount.balances.singleWhere(
+        (balance) => balance.liquidityPoolId == nativeLiquidityPoolId,
+      );
+      expect(shares.assetType, 'liquidity_pool_shares');
+      expect(shares.asset, isNull);
+      expect(shares.assetCode, isNull);
+      expect(shares.assetIssuer, isNull);
+
       // test operation & effects responses can be parsed
       var operationsPage = await sdk.operations
           .forAccount(sourceAccountId)
@@ -211,7 +222,7 @@ void main() {
       assert(operationsPage.records.isNotEmpty);
       var effectsPage = await sdk.effects.forAccount(sourceAccountId).execute();
       assert(effectsPage.records.isNotEmpty);
-    });
+    }, timeout: Timeout(Duration(minutes: 5)));
 
     test('deposit non native', () async {
       print("NNPID: " + nonNativeLiquidityPoolId);
@@ -459,6 +470,57 @@ void main() {
         assert(response.success);
       }
     });
+
+    test('Horizon native pool metadata and trade assets', () async {
+      final sourceAccountId = testAccountKeyPair.accountId;
+      final sourceAccount = await sdk.accounts.account(sourceAccountId);
+      final transaction = TransactionBuilder(sourceAccount)
+          .addOperation(
+            LiquidityPoolDepositOperationBuilder(
+              liquidityPoolId: nativeLiquidityPoolId,
+              maxAmountA: '250',
+              maxAmountB: '250',
+              minPrice: '1',
+              maxPrice: '1',
+            ).build(),
+          )
+          .addOperation(
+            PathPaymentStrictSendOperationBuilder(
+              assetNative,
+              '1',
+              sourceAccountId,
+              assetB,
+              '0.1',
+            ).build(),
+          )
+          .addOperation(
+            PathPaymentStrictSendOperationBuilder(
+              assetB,
+              '1',
+              sourceAccountId,
+              assetNative,
+              '0.1',
+            ).build(),
+          )
+          .build();
+      transaction.sign(testAccountKeyPair, network);
+      final traded = await sdk.submitTransaction(transaction);
+      expect(traded.success, isTrue);
+      final pool = await sdk.liquidityPools.forPoolId(nativeLiquidityPoolId);
+      expect(pool.lastModifiedLedger, traded.ledger);
+      expect(pool.lastModifiedTime, isNotNull);
+      final trades = await sdk.trades
+          .liquidityPoolId(nativeLiquidityPoolId)
+          .execute();
+      expect(trades.records, hasLength(2));
+      for (final trade in trades.records) {
+        expect([
+          trade.baseAsset,
+          trade.counterAsset,
+        ], contains(isA<AssetTypeNative>()));
+        expect([trade.baseAsset, trade.counterAsset], contains(assetB));
+      }
+    }, timeout: Timeout(Duration(minutes: 5)));
 
     test('test liquidity pool queries', () async {
       Page<EffectResponse> effectsPage = await sdk.effects

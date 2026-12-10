@@ -55,10 +55,10 @@ class ClawbackOperationResponse extends OperationResponse {
   String assetType;
 
   /// Code of the asset being clawed back
-  String? assetCode;
+  String assetCode;
 
   /// Issuer account ID of the asset
-  String? assetIssuer;
+  String assetIssuer;
 
   /// Creates a ClawbackOperationResponse from Horizon API operation data.
   ///

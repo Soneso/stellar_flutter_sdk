@@ -4,75 +4,91 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 void main() {
   group('LedgerResponse', () {
     group('fromJson', () {
-      test('parses complete ledger response with all fields', () {
-        final json = {
-          'sequence': 12345,
-          'hash':
-              'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890',
-          'id': 'ledger-12345-id',
-          'paging_token': '12345',
-          'prev_hash':
-              '1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef',
-          'successful_transaction_count': 42,
-          'failed_transaction_count': 3,
-          'operation_count': 150,
-          'tx_set_operation_count': 153,
-          'closed_at': '2024-01-15T10:30:00Z',
-          'total_coins': '105443902087.3472865',
-          'fee_pool': '1873823575.5016190',
-          'base_fee_in_stroops': 100,
-          'base_reserve_in_stroops': 5000000,
-          'max_tx_set_size': 1000,
-          'protocol_version': 20,
-          'header_xdr': 'AAAAFAAAAABjZW5kZXIgaGFzaCBoZXJlAAAAAAAAAAAAAAAAAAAA',
-          '_links': {
-            'effects': {'href': '/ledgers/12345/effects'},
-            'operations': {'href': '/ledgers/12345/operations'},
-            'self': {'href': '/ledgers/12345'},
-            'transactions': {'href': '/ledgers/12345/transactions'},
-            'payments': {'href': '/ledgers/12345/payments'},
-          },
-          'rateLimitLimit': 200,
-          'rateLimitRemaining': 150,
-          'rateLimitReset': 1705315200,
-        };
+      for (final failedCount in [3, null]) {
+        for (final operationCount in [153, null]) {
+          test(
+            'parses failed transaction count $failedCount and operation count $operationCount',
+            () {
+              final json = {
+                'sequence': 12345,
+                'hash':
+                    'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890',
+                'id': 'ledger-12345-id',
+                'paging_token': '12345',
+                'prev_hash':
+                    '1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef',
+                'successful_transaction_count': 42,
+                'failed_transaction_count': failedCount,
+                'operation_count': 150,
+                'tx_set_operation_count': operationCount,
+                'closed_at': '2024-01-15T10:30:00Z',
+                'total_coins': '105443902087.3472865',
+                'fee_pool': '1873823575.5016190',
+                'base_fee_in_stroops': 100,
+                'base_reserve_in_stroops': 5000000,
+                'max_tx_set_size': 1000,
+                'protocol_version': 20,
+                'header_xdr':
+                    'AAAAFAAAAABjZW5kZXIgaGFzaCBoZXJlAAAAAAAAAAAAAAAAAAAA',
+                '_links': {
+                  'effects': {'href': '/ledgers/12345/effects'},
+                  'operations': {'href': '/ledgers/12345/operations'},
+                  'self': {'href': '/ledgers/12345'},
+                  'transactions': {'href': '/ledgers/12345/transactions'},
+                  'payments': {'href': '/ledgers/12345/payments'},
+                },
+                'rateLimitLimit': 200,
+                'rateLimitRemaining': 150,
+                'rateLimitReset': 1705315200,
+              };
 
-        final ledger = LedgerResponse.fromJson(json);
+              final ledger = LedgerResponse.fromJson(json);
 
-        expect(ledger.sequence, equals(12345));
-        expect(
-          ledger.hash,
-          equals(
-            'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890',
-          ),
-        );
-        expect(ledger.id, equals('ledger-12345-id'));
-        expect(ledger.pagingToken, equals('12345'));
-        expect(
-          ledger.prevHash,
-          equals(
-            '1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef',
-          ),
-        );
-        expect(ledger.successfulTransactionCount, equals(42));
-        expect(ledger.failedTransactionCount, equals(3));
-        expect(ledger.operationCount, equals(150));
-        expect(ledger.txSetOperationCount, equals(153));
-        expect(ledger.closedAt, equals('2024-01-15T10:30:00Z'));
-        expect(ledger.totalCoins, equals('105443902087.3472865'));
-        expect(ledger.feePool, equals('1873823575.5016190'));
-        expect(ledger.baseFeeInStroops, equals(100));
-        expect(ledger.baseReserveInStroops, equals(5000000));
-        expect(ledger.maxTxSetSize, equals(1000));
-        expect(ledger.protocolVersion, equals(20));
-        expect(
-          ledger.headerXdr,
-          equals('AAAAFAAAAABjZW5kZXIgaGFzaCBoZXJlAAAAAAAAAAAAAAAAAAAA'),
-        );
-        expect(ledger.rateLimitLimit, equals(200));
-        expect(ledger.rateLimitRemaining, equals(150));
-        expect(ledger.rateLimitReset, equals(1705315200));
-      });
+              expect(ledger.sequence, equals(12345));
+              expect(
+                ledger.hash,
+                equals(
+                  'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890',
+                ),
+              );
+              expect(ledger.id, equals('ledger-12345-id'));
+              expect(ledger.pagingToken, equals('12345'));
+              expect(
+                ledger.prevHash,
+                equals(
+                  '1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef',
+                ),
+              );
+              expect(ledger.successfulTransactionCount, equals(42));
+              expect(ledger.failedTransactionCount, equals(failedCount));
+              expect(ledger.operationCount, equals(150));
+              expect(ledger.txSetOperationCount, equals(operationCount));
+              expect(ledger.closedAt, equals('2024-01-15T10:30:00Z'));
+              expect(ledger.totalCoins, equals('105443902087.3472865'));
+              expect(ledger.feePool, equals('1873823575.5016190'));
+              expect(ledger.baseFeeInStroops, equals(100));
+              expect(ledger.baseReserveInStroops, equals(5000000));
+              expect(ledger.maxTxSetSize, equals(1000));
+              expect(ledger.protocolVersion, equals(20));
+              expect(
+                ledger.headerXdr,
+                equals('AAAAFAAAAABjZW5kZXIgaGFzaCBoZXJlAAAAAAAAAAAAAAAAAAAA'),
+              );
+              expect(ledger.rateLimitLimit, equals(200));
+              expect(ledger.rateLimitRemaining, equals(150));
+              expect(ledger.rateLimitReset, equals(1705315200));
+              expect(ledger.links.self.href, '/ledgers/12345');
+              expect(
+                ledger.links.transactions.href,
+                '/ledgers/12345/transactions',
+              );
+              expect(ledger.links.operations.href, '/ledgers/12345/operations');
+              expect(ledger.links.payments.href, '/ledgers/12345/payments');
+              expect(ledger.links.effects.href, '/ledgers/12345/effects');
+            },
+          );
+        }
+      }
 
       test('parses ledger response with null prev_hash', () {
         final json = {
