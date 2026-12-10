@@ -7,26 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.14.0] - 2026-12-10
+
 ### Added
-- `AccountDataResponse.sponsor` holds the sponsoring account of a sponsored data entry and is included in `toJson()` when present.
-- `ClaimableBalanceResponse.pagingToken` and `ClaimableBalanceResponseLinks.transactions` and `operations` expose the per-record cursor and related links.
-- `ClaimantPredicateResponse.beforeAbsoluteTimeEpoch` holds the Unix deadline of an absolute-time predicate, including nested predicates in balances, create operations, and claimant effects.
-- `LiquidityPoolResponse.lastModifiedLedger` and `lastModifiedTime` expose the modification ledger and time; the time is null when Horizon's history does not hold that ledger.
-- `SubmitTransactionResponse` exposes the optional problem fields `type`, `title`, `status`, and `detail`; `SubmitTransactionResponseExtras` exposes `diagnosticEvents`, `invalidField`, and `reason`; `ExtrasResultCodes` exposes `innerTransactionResultCode` for fee-bump failures that carry an inner result.
-- `SubmitAsyncTransactionResponse.errorResultXdr` exposes the rejection result when Horizon supplies it for `ERROR` status.
-- A security policy (`SECURITY.md`): vulnerabilities are reported through GitHub's private vulnerability reporting, and only the latest stable release receives security fixes.
+- `SubmitTransactionResponse.type`, `title`, `status`, and `detail`, and `SubmitTransactionResponseExtras.invalidField`, `reason`, and `diagnosticEvents` tell why Horizon rejected a submission. `ExtrasResultCodes.innerTransactionResultCode` gives the inner result code of a failed fee bump.
+- `SubmitAsyncTransactionResponse.errorResultXdr` holds the result XDR of an `ERROR` submission when Horizon sends it.
+- `AccountDataResponse.sponsor` names the sponsor of a sponsored data entry.
+- `ClaimableBalanceResponse.pagingToken` holds the balance's cursor; `ClaimableBalanceResponseLinks.transactions` and `operations` link to its transactions and operations.
+- `ClaimantPredicateResponse.beforeAbsoluteTimeEpoch` holds an absolute-time deadline in Unix seconds.
+- `LiquidityPoolResponse.lastModifiedLedger` and `lastModifiedTime` tell when a pool last changed; the time is null when Horizon's history lacks that ledger.
+- A security policy (`SECURITY.md`) tells developers how to report a vulnerability: through GitHub's private vulnerability reporting.
 
 ### Changed
-- Some Horizon response members are non-nullable because Horizon always sends their values: accounts: `Signer.accountId`; claimable balances: `ClaimableBalanceResponse.sponsor` and `ClaimableBalanceResponseLinks.self`; effects: `AccountHomeDomainUpdatedEffectResponse.homeDomain`, `TrustlineAuthorizationResponse.assetCode`, and `TrustLineFlagsUpdatedEffectResponse.assetCode` and `assetIssuer`; operations: `AllowTrustOperationResponse.authorize` and `authorizeToMaintainLiabilities`, `ClawbackOperationResponse.assetCode` and `assetIssuer`, `ManageDataOperationResponse.value`, `PathPaymentStrictReceiveOperationResponse.sourceAmount` and `sourceMax`, `PathPaymentStrictSendOperationResponse.assetType`, and `SetTrustlineFlagsOperationResponse.assetCode` and `assetIssuer`; pages: `PageLinks.next` and `prev`; submission results: `ExtrasResultCodes.transactionResultCode`; transactions: `PreconditionsTimeBoundsResponse.minTime`, `TransactionResponse.memo`, and all seven `TransactionResponseLinks` members (`account`, `effects`, `ledger`, `operations`, `precedes`, `self`, `succeeds`). They were nullable in 3.13.0. Code that reads them needs no new handling; an existing null check or null-aware operator on them becomes unnecessary and the analyzer may report it. The constructors of the classes that declare these fields, and of their subclasses, take non-null values for them; `ClaimableBalanceResponse` also requires the final positional `pagingToken`, `ClaimableBalanceResponseLinks` the final positional `transactions` and `operations`, and `LiquidityPoolResponse` the named `lastModifiedLedger`.
-- Breaking: code that reads `SubmitTransactionResponseExtras.envelopeXdr` or `resultXdr` gets a nullable value, because Horizon omits them for some rejected submissions. `transaction_malformed` and invalid UTF-8 `bad_request` responses decode with the fields Horizon sends.
-- Breaking: code that reads `Balance.asset` gets `Asset?`, null for a liquidity pool share balance.
-- Breaking: code that reads `OfferResponse.lastModifiedTime` gets a nullable value, null when Horizon's history does not hold the modification ledger.
-- Breaking: code that reads `LedgerResponse.failedTransactionCount` or `txSetOperationCount` gets a nullable value, null when Horizon has not stored these counts.
-- The analysis options and the example's iOS configuration carry the lines Flutter writes on `flutter pub get`, so dependency setup leaves the checkout unchanged.
+- Breaking: `SubmitTransactionResponse.extras.envelopeXdr` and `resultXdr` are nullable, because Horizon omits them for some rejected submissions, such as a malformed envelope. In 3.13.0 the submit call threw a `TypeError` for such a response; check both for null.
+- Breaking: `Balance.asset` in `AccountResponse.balances` is `Asset?`, null for a liquidity pool share balance; 3.13.0 threw a `TypeError` when it was read for one. Check for null, and tell a pool share balance apart by its `assetType`, never by a null `asset`.
+- Breaking: `OfferResponse.lastModifiedTime` is `String?`, null when Horizon's history lacks the ledger of the offer's last change. In 3.13.0 loading such an offer threw a `TypeError`; check for null.
+- Breaking: `LedgerResponse.failedTransactionCount` and `txSetOperationCount` are `int?`, null when Horizon has not stored these counts. In 3.13.0 loading such a ledger threw a `TypeError`; check for null.
+- Members that Horizon always sends, nullable in 3.13.0, are non-nullable in `TransactionResponse`, `TransactionResponseLinks`, `PreconditionsTimeBoundsResponse`, `PageLinks`, `ExtrasResultCodes`, `Signer`, and the claimable balance classes. The same holds for the home domain, trustline authorization, and trustline flags effects and the allow trust, clawback, manage data, path payment, and set trustline flags operations. Reading code needs no change; the analyzer may report null checks that are no longer needed. Code that constructs these classes, or decodes hand-written JSON into them, supplies these values, plus the new required `pagingToken`, `transactions`, and `operations` of the claimable balance classes and `lastModifiedLedger` of `LiquidityPoolResponse`.
+- Agent skill 1.13.0 shows the Horizon response members with their nullability in 3.14.0. The skill's API reference lists the public API of 3.14.0.
 
 ### Fixed
-- `TradeResponse.baseAsset` and `counterAsset` return native XLM when Horizon omits the asset code and issuer.
-- `TransactionResponse.sourceAccountMuxed` and `sourceAccountMuxedId` hold the muxed source account Horizon sends in `account_muxed` and `account_muxed_id`, also for transactions embedded through `join=transactions` and for successful submissions. The `source_account_muxed` and `source_account_muxed_id` keys serve as fallbacks when Horizon's key is absent.
+- `TradeResponse.baseAsset` and `counterAsset` return the native asset for the XLM side of a trade; in 3.13.0 they threw a `TypeError` for it.
+- `TransactionResponse.sourceAccountMuxed` and `sourceAccountMuxedId` hold the muxed source account of a transaction sent from an `M...` address. In 3.13.0 they were null for every Horizon response, because the SDK read keys Horizon does not send.
 
 ## [3.13.0] - 2026-11-27
 

@@ -1,7 +1,7 @@
 # SEP-0012 (KYC API) Compatibility Matrix
 
-**Generated:** 2026-11-27 13:15:29  
-**SDK Version:** 3.13.0  
+**Generated:** 2026-12-10 19:22:17  
+**SDK Version:** 3.14.0  
 **SEP Version:** 1.15.0  
 **SEP Status:** Active  
 **SEP URL:** https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0012.md

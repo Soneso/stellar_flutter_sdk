@@ -2,10 +2,10 @@
 name: stellar-flutter-sdk
 description: Builds Stellar blockchain applications in Flutter/Dart using stellar_flutter_sdk. Use when generating Dart code for transaction building, signing, Horizon API queries, Soroban RPC, smart contract deployment and invocation, smart accounts (OpenZeppelin) with passkey / WebAuthn authentication, XDR encoding/decoding, XDR-JSON, and SEP protocol integration, with async/await and Stream patterns across Android, iOS, and Web. Reach for it when the developer mentions Stellar, blockchain, passkey, smart wallet, or biometric signing in a Flutter app.
 license: MIT
-compatibility: Requires Dart SDK >=3.8.0 <4.0.0 and stellar_flutter_sdk ^3.13.0
+compatibility: Requires Dart SDK >=3.8.0 <4.0.0 and stellar_flutter_sdk ^3.14.0
 metadata:
-  version: "1.12.0"
-  sdk_version: "3.13.0"
+  version: "1.13.0"
+  sdk_version: "3.14.0"
 ---
 
 # Stellar SDK for Flutter
@@ -18,7 +18,7 @@ The Stellar Flutter SDK (`stellar_flutter_sdk`) is a full-featured Dart library 
 
 ```yaml
 dependencies:
-  stellar_flutter_sdk: ^3.13.0
+  stellar_flutter_sdk: ^3.14.0
 ```
 
 > iOS: set the app's deployment target to 15.0 or higher. Passkey smart-account features need iOS 16 at runtime.
@@ -78,7 +78,7 @@ for (Signer signer in account.signers) {
 ### Assets
 
 ```dart
-// From your app: asset (Asset, for example balance.asset, operation.asset or offer.selling)
+// From your app: asset (Asset, for example balance.asset when not null, operation.asset or offer.selling)
 Asset xlm = Asset.NATIVE; // Returns AssetTypeNative instance
 
 // 1-4 char code -> AssetTypeCreditAlphaNum4; 5-12 char -> AssetTypeCreditAlphaNum12
@@ -94,7 +94,7 @@ if (asset is AssetTypeCreditAlphaNum) {
   String issuer = (asset as AssetTypeCreditAlphaNum).issuerId;
 }
 
-// BETTER for printing/logging: use canonical form (works for ALL asset types)
+// BETTER for printing/logging: use canonical form (native and credit assets; throws for a pool share asset)
 String display = Asset.canonicalForm(asset); // "native" for XLM, "USDC:GISSUER..." for custom
 print('Asset: $display');
 ```

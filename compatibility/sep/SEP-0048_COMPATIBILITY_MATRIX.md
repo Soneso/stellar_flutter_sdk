@@ -1,7 +1,7 @@
 # SEP-0048 (Contract Interface Specification) Compatibility Matrix
 
-**Generated:** 2026-11-27 13:15:33  
-**SDK Version:** 3.13.0  
+**Generated:** 2026-12-10 19:22:23  
+**SDK Version:** 3.14.0  
 **SEP Version:** 1.1.0  
 **SEP Status:** Active  
 **SEP URL:** https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0048.md
