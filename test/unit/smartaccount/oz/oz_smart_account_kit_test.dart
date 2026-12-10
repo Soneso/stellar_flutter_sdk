@@ -426,6 +426,30 @@ void main() {
       expect(storage.clearSessionCalls, equals(1));
     });
 
+    test('clearAll ends the connection and emits WalletDisconnected once '
+        'the state reads disconnected', () async {
+      final storage = _RecordingStorage();
+      final kit = OZSmartAccountKit.create(
+        config: _validConfig(storage: storage),
+      );
+      await kit.setConnectedState(
+        credentialId: _credentialIdB64,
+        contractId: _validContractId,
+      );
+      final connectedAtEvent = <bool>[];
+      kit.events.on<OZSmartAccountEventWalletDisconnected>(
+        (_) => connectedAtEvent.add(kit.isConnected),
+      );
+
+      await kit.credentialManager.clearAll();
+      await kit.credentialManager.clearAll();
+
+      expect(kit.contractId, isNull);
+      expect(kit.credentialId, isNull);
+      expect(connectedAtEvent, [false]);
+      expect(storage.clearSessionCalls, 2);
+    });
+
     test('disconnect_whenNotConnected_doesNotEmitEvent', () async {
       final kit = OZSmartAccountKit.create(config: _validConfig());
 

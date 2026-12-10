@@ -274,10 +274,14 @@ _harness({
     deployerSigner: deployerSigner,
   );
   final credentials = StubCredentialManager();
+  // This device's approval of the connected wallet, which adding a passkey
+  // requires.
   final stored = OZStoredCredential(
     credentialId: _credentialIdB64,
     publicKey: _bytes(65, 4),
     contractId: _contractA,
+    deploymentStatus: OZCredentialDeploymentStatus.deployed,
+    birthWasmHash: fakeKitWasmHash,
   );
   credentials.inject(stored);
   final storage = OZInMemoryStorageAdapter();
@@ -1894,7 +1898,12 @@ void main() {
           isA<SmartAccountInvalidInput>().having(
             (e) => e.message,
             'message',
-            contains('connected headlessly'),
+            contains(
+              name == 'addNewPasskeySigner'
+                  ? 'needs a wallet connected with a passkey. On a connection '
+                        'without passkey, addPasskey'
+                  : 'connected headlessly',
+            ),
           ),
         );
         expect(h.provider.registerCalls, isEmpty);
@@ -2017,10 +2026,15 @@ void main() {
           h.provider.registerResponses.add(
             WebAuthnRegistrationResult(
               credentialId: _bytes(16, 9),
-              publicKey: _bytes(65, 4),
+              publicKey: p256GeneratorPublicKey(),
               attestationObject: _bytes(37, 3),
             ),
           );
+          // The rule the passkey is added to exists.
+          (h.kit.contextRuleManager as StubContextRuleManager)
+              .contextRulesById = {
+            0: XdrSCVal.forVoid(),
+          };
 
           final error = await captureError(
             () => register

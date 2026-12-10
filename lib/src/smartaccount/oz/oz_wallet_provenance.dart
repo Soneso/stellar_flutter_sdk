@@ -5,6 +5,7 @@
 import 'dart:typed_data';
 
 import 'package:collection/collection.dart';
+import 'package:dio/dio.dart' as dio;
 import 'package:meta/meta.dart';
 
 import '../../invoke_host_function_operation.dart';
@@ -17,15 +18,19 @@ import '../../soroban/soroban_server.dart';
 import '../../transaction.dart';
 import '../../util.dart';
 import '../../xdr/xdr.dart';
+import '../core/allow_credential.dart';
 import '../core/smart_account_constants.dart';
 import '../core/smart_account_errors.dart';
 import '../core/smart_account_utils.dart';
+import '../core/web_authn_provider.dart';
 import 'oz_base64url.dart';
 import 'oz_builders.dart';
+import 'oz_cancellation.dart';
 import 'oz_constants.dart';
 import 'oz_contract_error_codes.dart';
 import 'oz_indexer_client.dart';
 import 'oz_internal_pipeline_interfaces.dart';
+import 'oz_secure_nonce.dart';
 import 'oz_smart_account_config.dart';
 import 'oz_smart_account_signatures.dart';
 import 'oz_smart_account_types.dart';
@@ -62,6 +67,16 @@ bool ozIsAdditionMarker(OZStoredCredential record) =>
     record.contextRuleId != null &&
     record.birthWasmHash != null &&
     record.deploymentStatus != OZCredentialDeploymentStatus.deployed;
+
+/// Returns [record], the record of a passkey added to its wallet, approved
+/// for that wallet.
+@internal
+OZStoredCredential ozApprovedAddition(OZStoredCredential record) =>
+    record.copyWith(
+      deploymentStatus: OZCredentialDeploymentStatus.deployed,
+      deploymentError: null,
+      setDeploymentError: true,
+    );
 
 /// Returns the kind of [record], given the addresses derived from its
 /// credential for every accepted deployer.
@@ -173,6 +188,26 @@ List<XdrOperation> ozEnvelopeOperations(XdrTransactionEnvelope envelope) =>
       _ => const <XdrOperation>[],
     };
 
+/// Builds the signature of an assertion, its DER signature normalised to
+/// the compact low-S form.
+///
+/// Throws [SmartAccountInvalidInput] for a DER signature that does not parse
+/// strictly.
+@internal
+OZWebAuthnSignature ozWebAuthnSignature(WebAuthnAuthenticationResult result) =>
+    OZWebAuthnSignature(
+      authenticatorData: result.authenticatorData,
+      clientData: result.clientDataJSON,
+      signature: SmartAccountUtils.normalizeSignature(result.signature),
+    );
+
+/// A WebAuthn assertion and the challenge it signs.
+@internal
+typedef OZAssertion = ({
+  Uint8List challenge,
+  WebAuthnAuthenticationResult result,
+});
+
 /// A wallet birth verified from its creation transaction.
 @internal
 typedef OZVerifiedBirth = ({String birthWasmHash, Uint8List birthSignerKey});
@@ -197,9 +232,10 @@ typedef _TargetCreations = ({
 
 final RegExp _hashHex = RegExp(r'^[0-9a-f]{64}$');
 
-/// Reads and checks what a passkey connect needs from the network: contract
-/// instances, a wallet's birth, a live context rule, and a WebAuthn
-/// assertion through the configured verifier.
+/// Reads and checks what passkey connects, sync, adding and confirming a
+/// passkey need: contract instances, a wallet's birth, a live context rule,
+/// a transaction's outcome, and a fresh WebAuthn assertion verified through
+/// the configured verifier.
 @internal
 class OZWalletProvenance {
   /// Creates the routines for the kit [_kit].
@@ -732,6 +768,91 @@ class OZWalletProvenance {
     if (matches.length != 1) {
       refuse('does not hold the passkey exactly once.');
     }
+  }
+
+  /// Whether rule [ruleId] of wallet [contractId] is unexpired and holds
+  /// exactly one signer of the configured verifier with the key data of
+  /// [publicKey] and [credentialId]; a rule that does not exist or cannot be
+  /// decoded holds none.
+  ///
+  /// Simulation failures other than a missing rule throw
+  /// [SmartAccountTransactionSimulationFailed]; a failed request throws
+  /// unchanged.
+  Future<bool> holdsLiveRule({
+    required String contractId,
+    required int ruleId,
+    required Uint8List publicKey,
+    required Uint8List credentialId,
+  }) async {
+    try {
+      await requireLiveRule(
+        contractId: contractId,
+        ruleId: ruleId,
+        publicKey: publicKey,
+        credentialId: credentialId,
+      );
+      return true;
+    } on SmartAccountWalletOwnershipUnverified {
+      return false;
+    }
+  }
+
+  /// Whether transaction [hash] succeeded, read from RPC, then from Horizon;
+  /// `null` when neither holds it.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when the RPC answers
+  /// with an error; any other failed request throws unchanged.
+  Future<bool?> transactionSucceeded(String hash) async =>
+      (await _fetchTransaction(hash))?.successful;
+
+  /// Runs the WebAuthn ceremony over a fresh challenge, restricted to
+  /// [credentialId] when given; the assertion must then come from that
+  /// credential. [transports] are the stored transport hints of that
+  /// credential.
+  Future<OZAssertion> requestAssertion(
+    Uint8List? credentialId, {
+    List<String>? transports,
+    dio.CancelToken? cancelToken,
+  }) async {
+    final webauthnProvider = _config.webauthnProvider;
+    if (webauthnProvider == null) {
+      throw WebAuthnException.notSupported(
+        details:
+            'No WebAuthnProvider configured. Set webauthnProvider in config.',
+      );
+    }
+    final challenge = OZSecureNonce.bytes(32);
+    ozCheckCancellation(cancelToken);
+    final WebAuthnAuthenticationResult result;
+    try {
+      result = await webauthnProvider.authenticate(
+        challenge: challenge,
+        allowCredentials: credentialId == null
+            ? null
+            : [
+                WebAuthnAllowCredential(
+                  id: credentialId,
+                  transports: transports,
+                ),
+              ],
+      );
+    } catch (e) {
+      if (e is WebAuthnException) rethrow;
+      throw WebAuthnException.authenticationFailed(
+        'WebAuthn authentication failed: $e',
+        cause: e,
+      );
+    }
+    if (credentialId != null &&
+        !Util.constantTimeEquals(result.credentialId, credentialId)) {
+      throw SmartAccountValidationException.invalidInput(
+        'credentialId',
+        'The WebAuthn provider returned an assertion of another credential '
+            'than ${ozBase64UrlEncode(credentialId)}',
+      );
+    }
+    ozCheckCancellation(cancelToken);
+    return (challenge: challenge, result: result);
   }
 
   /// Verifies a WebAuthn assertion over [challenge] by simulating `verify`

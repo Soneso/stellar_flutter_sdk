@@ -2,6 +2,8 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
+import 'dart:async';
+
 import 'package:meta/meta.dart';
 
 import '../../account.dart';
@@ -25,6 +27,8 @@ import 'oz_validation.dart';
 /// list uses the connected-passkey single-signer path
 /// ([OZTransactionOperations.submitWithIntent]); a non-empty list routes to
 /// [OZMultiSignerManagerInterface.submitWithMultipleSignersWithIntent].
+/// [onSubmitted] receives the transaction hash once known, before polling;
+/// [onOutcome] receives what the submission learned about the transaction.
 @internal
 Future<OZTransactionResult> ozRouteSubmission(
   OZSmartAccountWalletKitInterface kit,
@@ -33,6 +37,8 @@ Future<OZTransactionResult> ozRouteSubmission(
   OZSubmissionMethod? forceMethod,
   OZResolveContextRuleIds? resolveContextRuleIds, {
   required OZMutationIntent mutationIntent,
+  FutureOr<void> Function(String hash)? onSubmitted,
+  void Function(OZSubmissionOutcome outcome)? onOutcome,
 }) {
   if (selectedSigners.isEmpty) {
     return kit.transactionOperations.submitWithIntent(
@@ -41,6 +47,8 @@ Future<OZTransactionResult> ozRouteSubmission(
       forceMethod: forceMethod,
       resolveContextRuleIds: resolveContextRuleIds,
       mutationIntent: mutationIntent,
+      onSubmitted: onSubmitted,
+      onOutcome: onOutcome,
     );
   }
   final manager = kit.multiSignerManager as OZMultiSignerManagerInterface;
@@ -50,6 +58,8 @@ Future<OZTransactionResult> ozRouteSubmission(
     forceMethod: forceMethod,
     resolveContextRuleIds: resolveContextRuleIds,
     mutationIntent: mutationIntent,
+    onSubmitted: onSubmitted,
+    onOutcome: onOutcome,
   );
 }
 

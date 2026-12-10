@@ -510,6 +510,9 @@ class _ForwardingContextRuleManager implements OZContextRuleManagerInterface {
   Future<List<XdrSCVal>> getAllContextRules() => target.getAllContextRules();
 
   @override
+  Future<int> getContextRulesCount() => target.getContextRulesCount();
+
+  @override
   Future<XdrSCVal> getContextRule(int id) => target.getContextRule(id);
 
   @override

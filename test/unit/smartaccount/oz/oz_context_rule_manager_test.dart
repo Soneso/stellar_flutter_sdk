@@ -674,25 +674,44 @@ void main() {
       expect(rules, hasLength(1));
     });
 
-    test('simulationFailed_gaps_areSkipped', () async {
+    test('removed rules are skipped', () async {
       final h = _buildHarness();
-      var callIndex = 0;
+      final rule = contextRuleScVal(id: 2, signers: const []);
       h.txOps.simulateAndExtractResultOverride = (hostFn) {
-        callIndex++;
-        if (callIndex == 1) {
-          // First call: count query returns 1.
+        final args = hostFn.invokeContract!;
+        if (args.functionName == 'get_context_rules_count') {
           return XdrSCVal.forU32(1);
         }
-        // Second call (getContextRule): throw SmartAccountTransactionSimulationFailed.
-        throw SmartAccountTransactionException.simulationFailed(
-          'no rule at this id',
+        if (args.args.single.u32!.uint32 == 2) return rule;
+        throw SmartAccountTransactionException.simulationFailedFor(
+          'Simulation error',
+          simulationFailing('HostError: Error(Contract, #3000)'),
         );
       };
       final mgr = OZContextRuleManager(h.kit);
 
-      // With count=1 but every getContextRule call failing, result is empty.
-      final rules = await mgr.getAllContextRules(maxScanId: 3);
-      expect(rules, isEmpty);
+      final rules = await mgr.getAllContextRules(maxScanId: 5);
+      expect(rules, [rule]);
+    });
+
+    test('a failed rule read other than a missing rule throws', () async {
+      final h = _buildHarness();
+      final failure = SmartAccountTransactionException.simulationFailedFor(
+        'Simulation error',
+        simulationFailing('HostError: Error(Contract, #3001)'),
+      );
+      h.txOps.simulateAndExtractResultOverride = (hostFn) {
+        if (hostFn.invokeContract!.functionName == 'get_context_rules_count') {
+          return XdrSCVal.forU32(1);
+        }
+        throw failure;
+      };
+      final mgr = OZContextRuleManager(h.kit);
+
+      await expectLater(
+        mgr.getAllContextRules(maxScanId: 3),
+        throwsA(same(failure)),
+      );
     });
   });
 

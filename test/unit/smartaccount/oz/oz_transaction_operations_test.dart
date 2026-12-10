@@ -5,7 +5,10 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:dio/dio.dart' as dio;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_submission_routing.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_validation.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 import 'oz_auth_digest_fixtures.dart';
@@ -1646,6 +1649,332 @@ void main() {
         ),
         throwsA(isA<SmartAccountTransactionSubmissionFailed>()),
       );
+    });
+  });
+
+  group('submit pipeline: submission outcome', () {
+    final hash = 'ab' * 32;
+
+    /// Submits a call without auth entries on a connected kit whose
+    /// simulations pass, through [relayer] when given, and records what the
+    /// submission reports.
+    Future<
+      ({
+        OZTransactionResult? result,
+        Object? error,
+        List<String> submitted,
+        List<OZSubmissionOutcome> outcomes,
+        List<int> pollsAtSubmit,
+        List<int> sendsAtSubmit,
+        List<OZSmartAccountEventTransactionSubmitted> events,
+      })
+    >
+    submitTracked(
+      MockSorobanServer rpc, {
+      RecordingRelayerClient? relayer,
+      OZSubmissionMethod? forceMethod,
+      List<XdrSorobanAuthorizationEntry> simulatedAuth = const [],
+    }) async {
+      final deployer = KeyPair.random();
+      SimulateTransactionResponse simulation(
+        List<XdrSorobanAuthorizationEntry> auth,
+      ) => SimulateTransactionResponse(<String, dynamic>{})
+        ..results = [
+          SimulateTransactionResult('', [
+            for (final entry in auth) entry.toBase64EncodedXdrString(),
+          ]),
+        ]
+        ..minResourceFee = 100;
+      rpc
+        ..getAccountDefault = Account(deployer.accountId, BigInt.from(2))
+        ..latestLedgerDefault = _makeLedgerResponse(1000)
+        ..simulateResponses.addAll([simulation(simulatedAuth), simulation([])]);
+      final kit = FakePipelineKit(
+        sorobanServer: rpc,
+        deployer: deployer,
+        relayerClient: relayer,
+      )..setConnected(credentialId: _credentialId, contractId: _contractA);
+      final events = <OZSmartAccountEventTransactionSubmitted>[];
+      kit.events.on<OZSmartAccountEventTransactionSubmitted>(events.add);
+      final submitted = <String>[];
+      final outcomes = <OZSubmissionOutcome>[];
+      final pollsAtSubmit = <int>[];
+      final sendsAtSubmit = <int>[];
+      OZTransactionResult? result;
+      Object? error;
+      try {
+        result = await OZTransactionOperations(kit).submitWithIntent(
+          hostFunction: _makeSimpleHostFunction(_contractA),
+          auth: const <XdrSorobanAuthorizationEntry>[],
+          forceMethod: forceMethod,
+          mutationIntent: OZMutationIntent.admin,
+          onSubmitted: (submittedHash) async {
+            submitted.add(submittedHash);
+            sendsAtSubmit.add(rpc.sendCalls.length);
+            await Future<void>.delayed(Duration.zero);
+            pollsAtSubmit.add(rpc.pollCalls.length);
+          },
+          onOutcome: outcomes.add,
+        );
+      } catch (e) {
+        error = e;
+      }
+      return (
+        result: result,
+        error: error,
+        submitted: submitted,
+        outcomes: outcomes,
+        pollsAtSubmit: pollsAtSubmit,
+        sendsAtSubmit: sendsAtSubmit,
+        events: events,
+      );
+    }
+
+    SendTransactionResponse sent(String status, {String? sentHash}) =>
+        SendTransactionResponse(<String, dynamic>{})
+          ..status = status
+          ..hash = sentHash;
+
+    GetTransactionResponse polled(String status) =>
+        GetTransactionResponse(<String, dynamic>{})
+          ..status = status
+          ..ledger = 7;
+
+    test('an applied transaction is a known outcome, its hash reported '
+        'before the send and awaited before polling', () async {
+      for (final status in [
+        GetTransactionResponse.STATUS_SUCCESS,
+        GetTransactionResponse.STATUS_FAILED,
+      ]) {
+        final rpc = MockSorobanServer()..pollDefault = polled(status);
+        rpc.sendDefault = () => sent(
+          SendTransactionResponse.STATUS_PENDING,
+          sentHash: testnetHash(rpc.sendCalls.last),
+        );
+
+        final run = await submitTracked(rpc);
+
+        final known = run.outcomes.single as OZSubmissionKnown;
+        expect(known.hash, testnetHash(rpc.sendCalls.single));
+        expect(known.response.status, status);
+        expect(known.successful, run.result!.success);
+        expect(run.submitted, [known.hash]);
+        expect(run.sendsAtSubmit, [0]);
+        expect(run.pollsAtSubmit, [0]);
+      }
+    });
+
+    test(
+      'polling without a result is an uncertain outcome with the hash',
+      () async {
+        final rpc = MockSorobanServer()
+          ..sendDefault = sent(
+            SendTransactionResponse.STATUS_PENDING,
+            sentHash: hash,
+          )
+          ..pollDefault = polled(GetTransactionResponse.STATUS_NOT_FOUND);
+
+        final run = await submitTracked(rpc);
+
+        expect(run.result!.success, isFalse);
+        expect(
+          run.outcomes.single,
+          isA<OZSubmissionUncertain>()
+              .having((o) => o.hash, 'hash', hash)
+              .having(
+                (o) => o.error,
+                'error',
+                isA<SmartAccountTransactionTimeout>(),
+              ),
+        );
+      },
+    );
+
+    test('a failed send, a failed poll and a sent transaction without a hash '
+        'are uncertain outcomes with the known hash that throw the reported '
+        'error', () async {
+      final cases = <String, (MockSorobanServer, bool)>{
+        'failed send': (
+          MockSorobanServer()..sendDefault = Exception('connection reset'),
+          true,
+        ),
+        'no hash': (
+          MockSorobanServer()
+            ..sendDefault = sent(SendTransactionResponse.STATUS_PENDING),
+          true,
+        ),
+        'empty hash': (
+          MockSorobanServer()
+            ..sendDefault = sent(
+              SendTransactionResponse.STATUS_PENDING,
+              sentHash: '',
+            ),
+          true,
+        ),
+        'failed poll': (
+          MockSorobanServer()
+            ..sendDefault = sent(
+              SendTransactionResponse.STATUS_PENDING,
+              sentHash: hash,
+            )
+            ..pollDefault = Exception('connection reset'),
+          false,
+        ),
+      };
+      for (final entry in cases.entries) {
+        final rpc = entry.value.$1;
+        final run = await submitTracked(rpc);
+
+        final uncertain = run.outcomes.single as OZSubmissionUncertain;
+        expect(
+          uncertain.hash,
+          entry.value.$2 ? testnetHash(rpc.sendCalls.single) : hash,
+          reason: entry.key,
+        );
+        expect(run.error, same(uncertain.error), reason: entry.key);
+        expect(run.submitted.first, testnetHash(rpc.sendCalls.single));
+        if (entry.value.$2) expect(rpc.pollCalls, isEmpty, reason: entry.key);
+      }
+    });
+
+    test(
+      'a network refusal is an unsent outcome and a failed result',
+      () async {
+        for (final status in [
+          SendTransactionResponse.STATUS_ERROR,
+          SendTransactionResponse.STATUS_TRY_AGAIN_LATER,
+        ]) {
+          final rpc = MockSorobanServer()
+            ..sendDefault = sent(status, sentHash: hash);
+
+          final run = await submitTracked(rpc);
+
+          expect(run.result!.success, isFalse, reason: status);
+          expect(
+            run.outcomes.single,
+            isA<OZSubmissionNotSent>().having(
+              (o) => o.error.message,
+              'error',
+              contains(run.result!.error!),
+            ),
+            reason: status,
+          );
+        }
+      },
+    );
+
+    test(
+      'relayer: an accepted transaction is polled to a known outcome',
+      () async {
+        final relayer = buildRelayerHarness(
+          responseBody: jsonEncode({
+            'success': true,
+            'hash': hash,
+            'status': 'PENDING',
+          }),
+        );
+        final rpc = MockSorobanServer()
+          ..pollDefault = polled(GetTransactionResponse.STATUS_SUCCESS);
+
+        final run = await submitTracked(rpc, relayer: relayer.client);
+
+        expect(run.outcomes.single, isA<OZSubmissionKnown>());
+        expect(run.submitted, [hash]);
+        expect(run.pollsAtSubmit, [0]);
+      },
+    );
+
+    test('relayer: a refusal is an unsent outcome, a timeout or an answer '
+        'without a hash an uncertain one', () async {
+      final cases = <String, (RelayerHarness, Matcher)>{
+        'refusal': (
+          buildRelayerHarness(
+            statusCode: 400,
+            responseBody: '{"error":"invalid transaction"}',
+          ),
+          isA<OZSubmissionNotSent>(),
+        ),
+        'timeout': (
+          buildRelayerHarness(
+            throwError: dio.DioException(
+              requestOptions: dio.RequestOptions(),
+              type: dio.DioExceptionType.receiveTimeout,
+            ),
+          ),
+          isA<OZSubmissionUncertain>().having((o) => o.hash, 'hash', isNull),
+        ),
+        'no hash': (
+          buildRelayerHarness(
+            responseBody: '{"success":true,"status":"PENDING"}',
+          ),
+          isA<OZSubmissionUncertain>().having((o) => o.hash, 'hash', isNull),
+        ),
+        'empty hash': (
+          buildRelayerHarness(
+            responseBody: '{"success":true,"hash":"","status":"PENDING"}',
+          ),
+          isA<OZSubmissionUncertain>().having((o) => o.hash, 'hash', isNull),
+        ),
+      };
+      for (final entry in cases.entries) {
+        final rpc = MockSorobanServer();
+        final run = await submitTracked(rpc, relayer: entry.value.$1.client);
+
+        expect(run.result!.success, isFalse, reason: entry.key);
+        expect(run.outcomes.single, entry.value.$2, reason: entry.key);
+        expect(run.submitted, isEmpty, reason: entry.key);
+        expect(rpc.pollCalls, isEmpty, reason: entry.key);
+        expect(run.result!.hash, isNull, reason: entry.key);
+        expect(run.events, isEmpty, reason: entry.key);
+      }
+    });
+
+    test('relayer with a signed envelope: an uncertain call reports the '
+        'envelope hash', () async {
+      final relayer = buildRelayerHarness(
+        throwError: dio.DioException(
+          requestOptions: dio.RequestOptions(),
+          type: dio.DioExceptionType.receiveTimeout,
+        ),
+      );
+      final sourceEntry = XdrSorobanAuthorizationEntry(
+        XdrSorobanCredentials.forSourceAccount(),
+        XdrSorobanAuthorizedInvocation(
+          XdrSorobanAuthorizedFunction.forInvokeContractArgs(
+            _makeSimpleHostFunction(_contractA).invokeContract!,
+          ),
+          const <XdrSorobanAuthorizedInvocation>[],
+        ),
+      );
+
+      final run = await submitTracked(
+        MockSorobanServer(),
+        relayer: relayer.client,
+        simulatedAuth: [sourceEntry],
+      );
+
+      final envelopeHash = testnetHash(
+        decodeRelayerTransaction(relayer.adapter.capturedBodies.single),
+      );
+      expect(
+        run.outcomes.single,
+        isA<OZSubmissionUncertain>().having(
+          (o) => o.hash,
+          'hash',
+          envelopeHash,
+        ),
+      );
+      expect(run.submitted, [envelopeHash]);
+    });
+
+    test('an error before sending reports no outcome', () async {
+      final run = await submitTracked(
+        MockSorobanServer(),
+        forceMethod: OZSubmissionMethod.relayer,
+      );
+
+      expect(run.error, isA<SmartAccountTransactionSubmissionFailed>());
+      expect(run.outcomes, isEmpty);
     });
   });
 

@@ -49,6 +49,11 @@ class _NotConnectedRuleManager implements OZContextRuleManagerInterface {
   }
 
   @override
+  Future<int> getContextRulesCount() async {
+    throw SmartAccountWalletException.notConnected();
+  }
+
+  @override
   Future<XdrSCVal> getContextRule(int id) async {
     throw SmartAccountWalletException.notConnected();
   }
@@ -908,7 +913,7 @@ void main() {
       webauthn.registerResponses.add(
         WebAuthnRegistrationResult(
           credentialId: Uint8List.fromList(<int>[10, 11, 12, 13]),
-          publicKey: passkeyPub,
+          publicKey: p256GeneratorPublicKey(),
           attestationObject: Uint8List.fromList(<int>[0xAA, 0xBB]),
           transports: const <String>['internal'],
           deviceType: 'multiDevice',
@@ -939,6 +944,8 @@ void main() {
         credentialId: _credentialIdB64,
         publicKey: passkeyPub,
         contractId: _validContractId,
+        deploymentStatus: OZCredentialDeploymentStatus.deployed,
+        birthWasmHash: fakeKitWasmHash,
       );
       final credManager = StubCredentialManager()..inject(storedCred);
       final storage = OZInMemoryStorageAdapter();
@@ -1065,12 +1072,17 @@ void main() {
             publicKey: edKey,
             selectedSigners: selected,
           ),
-          'addNewPasskeySigner': (kit, _, selected) async =>
-              (await OZSignerManager(kit).addNewPasskeySigner(
-                contextRuleId: 0,
-                userName: 'alice',
-                selectedSigners: selected,
-              )).transactionResult,
+          'addNewPasskeySigner': (kit, _, selected) async {
+            // The rule read after the addition does not find the passkey.
+            (kit.sorobanServer as MockSorobanServer).simulateResponses.add(
+              simulationFailing('HostError: Error(Contract, #3000)'),
+            );
+            return (await OZSignerManager(kit).addNewPasskeySigner(
+              contextRuleId: 0,
+              userName: 'alice',
+              selectedSigners: selected,
+            )).transactionResult;
+          },
           'removeSigner': (kit, _, selected) =>
               OZSignerManager(kit).removeSigner(
                 contextRuleId: 0,

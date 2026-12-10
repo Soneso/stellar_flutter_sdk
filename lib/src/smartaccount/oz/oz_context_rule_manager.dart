@@ -14,6 +14,7 @@ import '../core/smart_account_errors.dart';
 import 'oz_address_strkey.dart';
 import 'oz_builders.dart';
 import 'oz_constants.dart';
+import 'oz_contract_error_codes.dart';
 import 'oz_internal_pipeline_interfaces.dart';
 import 'oz_policy_manager.dart';
 import 'oz_selected_signer.dart';
@@ -229,6 +230,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
 
   /// Returns the number of context rules stored on the connected
   /// smart account, expired rules included.
+  @override
   Future<int> getContextRulesCount() async {
     final connected = await _kit.requireConnected();
 
@@ -259,8 +261,8 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   /// Iterates monotonic on-chain IDs, returning the raw `ScVal`
   /// representation of each stored context rule below the scan ceiling,
   /// expired rules included. Stops as soon as the resolved count equals
-  /// the on-chain rule count. Removed-rule gaps are skipped via
-  /// `try/catch` on simulation failure.
+  /// the on-chain rule count. A removed rule, which the contract reports
+  /// as a missing context rule, is skipped.
   ///
   /// Parameters:
   ///
@@ -268,6 +270,9 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   ///   monotonic and may have gaps from removed rules. The scan walks ids
   ///   until it reaches the ceiling or has collected the stored-rule count.
   ///   Defaults to `config.maxContextRuleScanId`.
+  ///
+  /// Every other simulation failure throws
+  /// [SmartAccountTransactionSimulationFailed].
   @override
   Future<List<XdrSCVal>> getAllContextRules({int? maxScanId}) async {
     final scanLimit = maxScanId ?? _kit.config.maxContextRuleScanId;
@@ -280,10 +285,11 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
       try {
         final ruleScVal = await getContextRule(id);
         result.add(ruleScVal);
-      } on SmartAccountTransactionSimulationFailed {
-        // why: removed-rule gaps surface as simulation failures. Other
-        // transaction failures must continue to propagate, hence the
-        // narrow catch.
+      } on SmartAccountTransactionSimulationFailed catch (e) {
+        if (e.reportedContractError?.code !=
+            OZContractErrorCodes.contextRuleNotFound) {
+          rethrow;
+        }
       }
     }
     return result;

@@ -2,14 +2,12 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
+import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:dio/dio.dart' as dio;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
-import '../../soroban/contract_address_guard_fixtures.dart';
-import 'mock_dio_adapter.dart';
 import 'oz_pipeline_fixtures.dart';
 
 Uint8List _testPublicKey() => p256GeneratorPublicKey();
@@ -19,13 +17,88 @@ const String _contractA =
 const String _contractB =
     'CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR';
 
-LedgerEntry _fakeLedgerEntry() {
-  return LedgerEntry.fromJson(<String, dynamic>{
-    'key': 'AAAAAA==',
-    'xdr': 'AAAAAA==',
-    'lastModifiedLedgerSeq': 1000,
-    'liveUntilLedgerSeq': 2000,
-  });
+/// The ledger key of the instance of [contractId], as a read requests it.
+String _instanceKey(String contractId) =>
+    (XdrLedgerKey(XdrLedgerEntryType.CONTRACT_DATA)
+          ..contractData = XdrLedgerKeyContractData(
+            Address.forContractId(contractId).toXdr(),
+            XdrSCVal.forLedgerKeyContractInstance(),
+            XdrContractDataDurability.PERSISTENT,
+          ))
+        .toBase64EncodedXdrString();
+
+/// A wallet created as the kit creates it, and a credential manager on a
+/// kit whose configured deployer created it, with an indexer that names the
+/// creation unless [indexer] is false.
+class _SyncWallet {
+  _SyncWallet({bool indexer = true}) : _indexer = indexer;
+
+  final bool _indexer;
+  final wallet = ConnectableWallet();
+  final rpc = MockSorobanServer();
+
+  /// The indexer answer, the wallet's creation unless set before the kit is
+  /// first used.
+  String? indexerBody;
+
+  late final FakePipelineKit kit = FakePipelineKit(
+    sorobanServer: rpc,
+    deployer: wallet.deployer,
+    indexerClient: _indexer
+        ? buildIndexerHarness(
+            responseBody: indexerBody ?? wallet.indexerBody,
+          ).client
+        : null,
+    contextRuleManager: OZContextRuleManager(FakePipelineKit()),
+  );
+  late final OZCredentialManager manager = OZCredentialManager(kit);
+
+  String get id => wallet.credentialIdB64;
+  String get contractId => wallet.contractId;
+
+  /// The unapproved record of the wallet's birth signer.
+  OZStoredCredential pending({String? contractId}) => OZStoredCredential(
+    credentialId: id,
+    publicKey: wallet.publicKey,
+    contractId: contractId ?? this.contractId,
+  );
+
+  /// The record of a passkey added to rule 1 of the wallet, by default an
+  /// addition marker.
+  OZStoredCredential addition({
+    String credentialId = 'BAQ',
+    OZCredentialDeploymentStatus status = OZCredentialDeploymentStatus.pending,
+    String? error,
+    String? hash,
+  }) => OZStoredCredential(
+    credentialId: credentialId,
+    publicKey: p256GeneratorPublicKey(),
+    contractId: contractId,
+    deploymentStatus: status,
+    deploymentError: error,
+    deploymentTransactionHash: hash,
+    contextRuleId: 1,
+    birthWasmHash: fakeKitWasmHash,
+  );
+
+  /// Queues rule 1 holding the passkey of [addition].
+  void queueAdditionRule() => rpc.simulateResponses.add(
+    simulationReturning(
+      contextRuleScVal(
+        id: 1,
+        signers: webAuthnSignersScVal(
+          p256GeneratorPublicKey(),
+          base64Url.decode(base64Url.normalize('BAQ')),
+        ).vec!,
+      ),
+    ),
+  );
+
+  Future<void> store(OZStoredCredential record) =>
+      kit.getStorage().save(record);
+
+  Future<OZStoredCredential?> stored([String? credentialId]) =>
+      kit.getStorage().get(credentialId ?? id);
 }
 
 ({FakePipelineKit kit, OZCredentialManager manager}) _newKitWithManager({
@@ -422,7 +495,10 @@ void main() {
     });
 
     test('delete removes the record under both spellings', () async {
-      final ctx = _newKitWithManager();
+      final ctx = _newKitWithManager(
+        sorobanServer: MockSorobanServer()
+          ..ledgerEntriesDefault = noLedgerEntries(),
+      );
       final storage = ctx.kit.getStorage();
       for (final id in ['AQI', 'AQI=']) {
         await storage.save(
@@ -741,102 +817,577 @@ void main() {
     );
   });
 
-  group('OZCredentialManager.sync swallowed-exception event emission', () {
+  group('OZCredentialManager.sync by record kind', () {
+    test('a record without a wallet is checked at the configured derived '
+        'address', () async {
+      final w = _SyncWallet();
+      await w.store(w.pending(contractId: ''));
+      w.wallet.queueInstance(w.rpc);
+      w.wallet.queueCreation(w.rpc);
+
+      expect(await w.manager.sync(w.id), isTrue);
+      expect(w.rpc.ledgerEntriesCalls.single, [_instanceKey(w.contractId)]);
+    });
+
+    test('a birth signer record without its wallet on chain gives false and '
+        'stays unchanged', () async {
+      final w = _SyncWallet();
+      final record = w.pending();
+      await w.store(record);
+      w.rpc.ledgerEntriesResponses.add(noLedgerEntries());
+
+      expect(await w.manager.sync(w.id), isFalse);
+      expect(await w.stored(), record);
+      expect(w.rpc.getTransactionCalls, isEmpty);
+    });
+
     test(
-      'sync reports a stored muxed contract id as a FormatException',
+      'an approved birth signer record reads rule 0 and no history',
       () async {
-        final adapter = MockDioAdapter.json('{}');
-        final ctx = _newKitWithManager(
-          sorobanServer: SorobanServer(
-            'https://rpc.test',
-            httpClient: dio.Dio()..httpClientAdapter = adapter,
+        final w = _SyncWallet();
+        await w.store(w.wallet.approvedRecord());
+        w.wallet.queueInstance(w.rpc);
+        w.wallet.queueRule(w.rpc);
+
+        expect(await w.manager.sync(w.id), isTrue);
+        expect(w.rpc.getTransactionCalls, isEmpty);
+        expect(
+          simulatedInvocation(
+            w.rpc.simulateCalls.single,
+          ).args.single.u32!.uint32,
+          0,
+        );
+      },
+    );
+
+    test('an approved birth signer record whose rule does not hold the '
+        'passkey gives false and stays unchanged', () async {
+      final cases = <String, void Function(_SyncWallet)>{
+        'missing rule': (w) => w.rpc.simulateResponses.add(
+          simulationFailing('HostError: Error(Contract, #3000)'),
+        ),
+        'expired rule': (w) => w.wallet.queueRule(w.rpc, validUntil: 999),
+        'no exact signer': (w) => w.rpc.simulateResponses.add(
+          simulationReturning(contextRuleScVal(signers: const [])),
+        ),
+      };
+      for (final entry in cases.entries) {
+        final w = _SyncWallet();
+        final record = w.wallet.approvedRecord();
+        await w.store(record);
+        w.wallet.queueInstance(w.rpc);
+        entry.value(w);
+
+        expect(await w.manager.sync(w.id), isFalse, reason: entry.key);
+        expect(await w.stored(), record, reason: entry.key);
+      }
+    });
+
+    test('an unapproved birth signer record whose birth verifies gives true '
+        'without an approval', () async {
+      final w = _SyncWallet();
+      final record = w.pending();
+      await w.store(record);
+      w.wallet.queueInstance(w.rpc);
+      w.wallet.queueCreation(w.rpc);
+
+      expect(await w.manager.sync(w.id), isTrue);
+      expect(await w.stored(), record);
+    });
+
+    test('a failed or occupied birth signer record whose birth verifies '
+        'returns to pending without its error', () async {
+      for (final status in [
+        OZCredentialDeploymentStatus.failed,
+        OZCredentialDeploymentStatus.occupied,
+      ]) {
+        final w = _SyncWallet();
+        final record = w.pending().copyWith(
+          deploymentStatus: status,
+          deploymentError: 'earlier error',
+        );
+        await w.store(record);
+        w.wallet.queueInstance(w.rpc);
+        w.wallet.queueCreation(w.rpc);
+
+        expect(await w.manager.sync(w.id), isTrue, reason: '$status');
+        expect(
+          await w.stored(),
+          record.copyWith(
+            deploymentStatus: OZCredentialDeploymentStatus.pending,
+            setDeploymentError: true,
           ),
+          reason: '$status',
         );
-        await ctx.manager.createPendingCredential(
-          credentialId: 'sync-cred-muxed0',
-          publicKey: _testPublicKey(),
-          contractId: sep23MuxedContract,
-        );
-        final received = <OZSmartAccountEventCredentialSyncFailed>[];
-        ctx.kit.events.on<OZSmartAccountEventCredentialSyncFailed>(
-          received.add,
-        );
+      }
+    });
 
-        expect(await ctx.manager.sync('sync-cred-muxed0'), isFalse);
-        expect(received.single.error, isA<FormatException>());
-        expect(adapter.capturedUrl, isNull);
-      },
-    );
+    test('a creation that contradicts the record marks it occupied', () async {
+      final otherKey = Uint8List.fromList(p256GeneratorPublicKey())..[64] ^= 1;
+      final cases = <String, (Transaction Function(_SyncWallet), String)>{
+        'birth profile': (
+          (w) => walletCreation(
+            deployer: w.wallet.deployer,
+            credentialId: w.wallet.credentialId,
+            constructorArgs: [
+              webAuthnSignersScVal(w.wallet.publicKey, w.wallet.credentialId),
+              XdrSCVal.forMap([
+                XdrSCMapEntry(
+                  XdrSCVal.forAddress(
+                    Address.forContractId(_contractB).toXdr(),
+                  ),
+                  XdrSCVal.forVoid(),
+                ),
+              ]),
+            ],
+          ),
+          'do not fit the birth profile',
+        ),
+        'birth build': (
+          (w) => walletCreation(
+            deployer: w.wallet.deployer,
+            credentialId: w.wallet.credentialId,
+            wasmHash: v080AccountWasmHash,
+          ),
+          'not in acceptedBirthWasmHashes',
+        ),
+        'birth signer key': (
+          (w) => w.wallet.creation,
+          'is not the birth signer',
+        ),
+      };
+      for (final entry in cases.entries) {
+        final w = _SyncWallet();
+        final creation = entry.value.$1(w);
+        final record = w.pending().copyWith(
+          publicKey: entry.key == 'birth signer key' ? otherKey : null,
+          deploymentTransactionHash: testnetHash(creation),
+        );
+        await w.store(record);
+        w.wallet.queueInstance(w.rpc);
+        w.rpc.getTransactionResponses.add(transactionFound(creation));
 
-    test(
-      'sync emits OZSmartAccountEventCredentialSyncFailed for a JSON-RPC error',
-      () async {
-        final server = SorobanServer(
-          'https://rpc.test',
-          httpClient: dio.Dio()
-            ..httpClientAdapter = MockDioAdapter.json(
-              '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"lookup unavailable"}}',
+        expect(await w.manager.sync(w.id), isFalse, reason: entry.key);
+        final stored = (await w.stored())!;
+        expect(
+          stored.deploymentStatus,
+          OZCredentialDeploymentStatus.occupied,
+          reason: entry.key,
+        );
+        expect(
+          stored.deploymentError,
+          contains(entry.value.$2),
+          reason: entry.key,
+        );
+      }
+    });
+
+    test('a birth that cannot be verified throws, emits the sync failure and '
+        'leaves the record unchanged', () async {
+      final cases = <String, (void Function(_SyncWallet), Matcher)>{
+        'claim of another transaction': (
+          (w) => w.rpc.getTransactionResponses.add(
+            transactionFound(
+              walletCreation(
+                deployer: w.wallet.deployer,
+                credentialId: w.wallet.credentialId,
+                copies: 2,
+              ),
             ),
-        );
+          ),
+          isA<SmartAccountWalletProvenanceUnverified>().having(
+            (e) => e.reason,
+            'reason',
+            SmartAccountWalletProvenanceReason.claimMismatch,
+          ),
+        ),
+        'indexer behind': (
+          (w) => w.indexerBody = indexerAnswer(
+            w.wallet.credentialId,
+            complete: false,
+            indexedThroughLedger: 900,
+            incompleteReasons: ['index_behind'],
+          ),
+          isA<SmartAccountWalletIndexerBehind>(),
+        ),
+        'failed request': (
+          (w) => w.rpc.getTransactionResponses.add(
+            SmartAccountTransactionException.submissionFailed('rpc down'),
+          ),
+          isA<SmartAccountTransactionSubmissionFailed>(),
+        ),
+      };
+      for (final entry in cases.entries) {
+        final w = _SyncWallet();
+        entry.value.$1(w);
+        final record = w.pending();
+        await w.store(record);
+        w.wallet.queueInstance(w.rpc);
+        final events = <OZSmartAccountEventCredentialSyncFailed>[];
+        w.kit.events.on<OZSmartAccountEventCredentialSyncFailed>(events.add);
 
-        final ctx = _newKitWithManager(sorobanServer: server);
+        Object? thrown;
+        try {
+          await w.manager.sync(w.id);
+        } catch (e) {
+          thrown = e;
+        }
+        expect(thrown, entry.value.$2, reason: entry.key);
+        expect(events.single.error, same(thrown), reason: entry.key);
+        expect(events.single.credentialId, w.id, reason: entry.key);
+        expect(await w.stored(), record, reason: entry.key);
+      }
+    });
 
-        await ctx.manager.createPendingCredential(
-          credentialId: 'sync-cred000',
-          publicKey: _testPublicKey(),
-          contractId: _contractA,
-        );
+    test('an added passkey whose wallet is absent gives false', () async {
+      final w = _SyncWallet();
+      final record = w.addition();
+      await w.store(record);
+      w.rpc.ledgerEntriesResponses.add(noLedgerEntries());
 
-        final received = <OZSmartAccountEventCredentialSyncFailed>[];
-        ctx.kit.events.on<OZSmartAccountEventCredentialSyncFailed>(
-          received.add,
-        );
+      expect(await w.manager.sync(record.credentialId), isFalse);
+      expect(await w.stored(record.credentialId), record);
+      expect(w.rpc.simulateCalls, isEmpty);
+    });
 
-        final isDeployed = await ctx.manager.sync('sync-cred000');
-        expect(isDeployed, isFalse);
+    test('an added passkey found in its rule approves an addition marker, '
+        'also after a failed addition', () async {
+      for (final status in [
+        OZCredentialDeploymentStatus.pending,
+        OZCredentialDeploymentStatus.failed,
+      ]) {
+        final w = _SyncWallet();
+        final record = w.addition(status: status, error: 'earlier error');
+        await w.store(record);
+        w.wallet.queueInstance(w.rpc);
+        w.queueAdditionRule();
 
-        expect(received, hasLength(1));
-        expect(received.single.credentialId, 'sync-cred000');
-        expect(received.single.error, isA<Exception>());
+        expect(await w.manager.sync(record.credentialId), isTrue);
         expect(
-          received.single.error.toString(),
-          'Exception: getContractData failed for $_contractA: '
-          'RPC error -32603: lookup unavailable',
+          await w.stored(record.credentialId),
+          record.copyWith(
+            deploymentStatus: OZCredentialDeploymentStatus.deployed,
+            setDeploymentError: true,
+          ),
+          reason: '$status',
         );
+        expect(w.rpc.getTransactionCalls, isEmpty, reason: '$status');
+      }
+    });
+
+    test('an approved added passkey whose rule lacks it is reported as an '
+        'absent signer and stays approved', () async {
+      final w = _SyncWallet();
+      final record = w.addition(
+        status: OZCredentialDeploymentStatus.deployed,
+        hash: 'ab' * 32,
+      );
+      await w.store(record);
+      w.wallet.queueInstance(w.rpc);
+      w.rpc.simulateResponses.add(
+        simulationFailing('HostError: Error(Contract, #3000)'),
+      );
+
+      final result = await w.manager.syncAll();
+      expect(result.outcomes, {
+        record.credentialId: OZCredentialSyncOutcome.signerAbsent,
+      });
+      expect(result.signerAbsent, 1);
+      expect(await w.stored(record.credentialId), record);
+      expect(w.rpc.getTransactionCalls, isEmpty);
+    });
+
+    test('an added passkey missing from its rule becomes failed when its '
+        'addition failed', () async {
+      final w = _SyncWallet();
+      final addition = walletCreation(
+        deployer: KeyPair.random(),
+        credentialId: Uint8List.fromList([9]),
+      );
+      final hash = testnetHash(addition);
+      final record = w.addition(hash: hash);
+      await w.store(record);
+      w.wallet.queueInstance(w.rpc);
+      w.rpc.simulateResponses.add(
+        simulationReturning(contextRuleScVal(id: 1, signers: const [])),
+      );
+      w.rpc.getTransactionResponses.add(
+        transactionFound(addition, successful: false),
+      );
+
+      expect(await w.manager.sync(record.credentialId), isFalse);
+      expect(
+        await w.stored(record.credentialId),
+        record.copyWith(
+          deploymentStatus: OZCredentialDeploymentStatus.failed,
+          deploymentError:
+              'The transaction $hash that adds the passkey failed.',
+        ),
+      );
+      expect(w.rpc.getTransactionCalls, [hash]);
+    });
+
+    test('an added passkey missing from its rule stays unchanged when its '
+        'addition succeeded, is unknown or is not stored', () async {
+      final addition = walletCreation(
+        deployer: KeyPair.random(),
+        credentialId: Uint8List.fromList([9]),
+      );
+      final cases = <String, (String?, Object?)>{
+        'succeeded': (testnetHash(addition), transactionFound(addition)),
+        'unknown': (testnetHash(addition), transactionNotFound()),
+        'no hash': (null, null),
+      };
+      for (final entry in cases.entries) {
+        final w = _SyncWallet();
+        final record = w.addition(hash: entry.value.$1);
+        await w.store(record);
+        w.wallet.queueInstance(w.rpc);
+        w.rpc.simulateResponses.add(
+          simulationFailing('HostError: Error(Contract, #3000)'),
+        );
+        if (entry.value.$2 != null) {
+          w.rpc.getTransactionResponses.add(entry.value.$2!);
+        }
+
+        expect(
+          await w.manager.sync(record.credentialId),
+          isFalse,
+          reason: entry.key,
+        );
+        expect(await w.stored(record.credentialId), record, reason: entry.key);
+      }
+    });
+
+    test('a failed rule read of an added passkey throws', () async {
+      final w = _SyncWallet();
+      final record = w.addition();
+      await w.store(record);
+      w.wallet.queueInstance(w.rpc);
+      w.rpc.simulateResponses.add(
+        simulationFailing('HostError: Error(WasmVm, InvalidAction)'),
+      );
+
+      await expectLater(
+        w.manager.sync(record.credentialId),
+        throwsA(isA<SmartAccountTransactionSimulationFailed>()),
+      );
+      expect(await w.stored(record.credentialId), record);
+    });
+
+    test(
+      'a record of neither kind gives false without a network read',
+      () async {
+        final w = _SyncWallet();
+        final record = w.pending(contractId: _contractB);
+        await w.store(record);
+
+        expect(await w.manager.sync(w.id), isFalse);
+        expect(w.rpc.ledgerEntriesCalls, isEmpty);
+        expect(await w.stored(), record);
+      },
+    );
+  });
+
+  group('OZCredentialManager.syncAll outcomes', () {
+    test('reports and counts every credential, a thrown sync with its error, '
+        'and continues', () async {
+      final w = _SyncWallet();
+      final occupiedWallet = ConnectableWallet(
+        deployer: w.wallet.deployer,
+        credentialId: Uint8List.fromList(utf8.encode('second-passkey')),
+      );
+      final creation = walletCreation(
+        deployer: occupiedWallet.deployer,
+        credentialId: occupiedWallet.credentialId,
+        wasmHash: v080AccountWasmHash,
+      );
+      final neither = OZStoredCredential(
+        credentialId: 'AQI',
+        publicKey: _testPublicKey(),
+        contractId: _contractB,
+      );
+      final failedAddition = w.addition(
+        status: OZCredentialDeploymentStatus.failed,
+        error: 'refused',
+      );
+      final pendingAddition = w.addition(credentialId: 'BAU');
+      final unreadable = w.addition(credentialId: 'BAY');
+      // syncAll walks storage in insertion order.
+      await w.store(w.wallet.approvedRecord());
+      await w.store(neither);
+      await w.store(
+        OZStoredCredential(
+          credentialId: occupiedWallet.credentialIdB64,
+          publicKey: occupiedWallet.publicKey,
+          contractId: occupiedWallet.contractId,
+          deploymentTransactionHash: testnetHash(creation),
+        ),
+      );
+      await w.store(failedAddition);
+      await w.store(unreadable);
+      await w.store(pendingAddition);
+      final failure = SmartAccountTransactionException.submissionFailed(
+        'rpc down',
+      );
+      final missingRule = simulationFailing(
+        'HostError: Error(Contract, #3000)',
+      );
+      w.wallet.queueInstance(w.rpc);
+      w.wallet.queueRule(w.rpc);
+      occupiedWallet.queueInstance(w.rpc);
+      w.rpc.getTransactionResponses.add(transactionFound(creation));
+      w.wallet.queueInstance(w.rpc);
+      w.rpc.simulateResponses.add(missingRule);
+      // The unreadable record fails before the pending one is synced.
+      w.rpc.ledgerEntriesResponses.add(failure);
+      w.wallet.queueInstance(w.rpc);
+      w.rpc.simulateResponses.add(missingRule);
+
+      final result = await w.manager.syncAll();
+
+      expect(
+        result,
+        OZSyncResult(
+          deployed: 1,
+          pending: 1,
+          failed: 1,
+          occupied: 1,
+          notApplicable: 1,
+          outcomes: {
+            w.id: OZCredentialSyncOutcome.deployed,
+            'AQI': OZCredentialSyncOutcome.notApplicable,
+            occupiedWallet.credentialIdB64: OZCredentialSyncOutcome.occupied,
+            failedAddition.credentialId: OZCredentialSyncOutcome.failed,
+            'BAU': OZCredentialSyncOutcome.pending,
+            'BAY': OZCredentialSyncOutcome.error,
+          },
+          errors: {'BAY': failure},
+        ),
+      );
+    });
+
+    test(
+      'syncs the padded and the unpadded entry of one credential once',
+      () async {
+        final w = _SyncWallet();
+        w.rpc.ledgerEntriesDefault = noLedgerEntries();
+        for (final id in ['AQI', 'AQI=']) {
+          await w.kit.getStorage().save(
+            OZStoredCredential(credentialId: id, publicKey: _testPublicKey()),
+          );
+        }
+
+        final result = await w.manager.syncAll();
+
+        expect(result.outcomes, {'AQI': OZCredentialSyncOutcome.pending});
+        expect(result.pending, 1);
+        expect(w.rpc.ledgerEntriesCalls, hasLength(1));
+      },
+    );
+  });
+
+  group('OZCredentialManager.deleteCredential by sync outcome', () {
+    test('refuses a record whose passkey is a signer of its wallet', () async {
+      final w = _SyncWallet();
+      await w.store(w.wallet.approvedRecord());
+      w.wallet.queueInstance(w.rpc);
+      w.wallet.queueRule(w.rpc);
+
+      await expectLater(
+        w.manager.deleteCredential(credentialId: w.id),
+        throwsA(isA<SmartAccountCredentialInvalid>()),
+      );
+      expect(await w.stored(), isNotNull);
+    });
+
+    test('refuses a record whose sync throws', () async {
+      final w = _SyncWallet();
+      w.indexerBody = indexerAnswer(
+        w.wallet.credentialId,
+        complete: false,
+        incompleteReasons: ['reducer_errors'],
+      );
+      await w.store(w.pending());
+      w.wallet.queueInstance(w.rpc);
+
+      await expectLater(
+        w.manager.deleteCredential(credentialId: w.id),
+        throwsA(
+          isA<SmartAccountWalletProvenanceUnverified>().having(
+            (e) => e.reason,
+            'reason',
+            SmartAccountWalletProvenanceReason.indexerReducerErrors,
+          ),
+        ),
+      );
+      expect(await w.stored(), isNotNull);
+    });
+
+    test(
+      'deletes a record whose wallet creation can never be verified',
+      () async {
+        final w = _SyncWallet(indexer: false);
+        await w.store(w.pending());
+        w.wallet.queueInstance(w.rpc);
+        final deleted = <OZSmartAccountEventCredentialDeleted>[];
+        w.kit.events.on<OZSmartAccountEventCredentialDeleted>(deleted.add);
+
+        await w.manager.deleteCredential(credentialId: w.id);
+
+        expect(await w.stored(), isNull);
+        expect(deleted.single.credentialId, w.id);
       },
     );
 
+    test('names clearAll when the record cannot be read', () async {
+      final faulting = _FaultingStorageAdapter(getError: Exception('corrupt'));
+      final manager = OZCredentialManager(FakePipelineKit(storage: faulting));
+
+      await expectLater(
+        manager.deleteCredential(credentialId: 'AQI'),
+        throwsA(
+          isA<SmartAccountStorageReadFailed>().having(
+            (e) => e.message,
+            'message',
+            contains('clearAll()'),
+          ),
+        ),
+      );
+    });
+  });
+
+  group('OZCredentialManager.clearAll resets the connection', () {
+    test('emits no event without a connection', () async {
+      final ctx = _newKitWithManager();
+      final disconnected = <OZSmartAccountEventWalletDisconnected>[];
+      ctx.kit.events.on<OZSmartAccountEventWalletDisconnected>(
+        disconnected.add,
+      );
+
+      await ctx.manager.clearAll();
+
+      expect(disconnected, isEmpty);
+    });
+
     test(
-      'sync does NOT emit when getContractData returns null (contract simply absent)',
+      'a failing session clear still ends the connection and throws',
       () async {
-        // why: a `null` ledger entry means "no contract on-chain" — the
-        // expected outcome for a pending deploy. No exception is thrown,
-        // so no event is emitted; only the boolean return communicates
-        // the result.
-        final mock = MockSorobanServer();
-        mock.getContractDataResponses.add(<Object?>[null].first);
-
-        final ctx = _newKitWithManager(sorobanServer: mock);
-
-        await ctx.manager.createPendingCredential(
-          credentialId: 'sync-cred-absent',
-          publicKey: _testPublicKey(),
-          contractId: _contractA,
+        final storage = _FaultingStorageAdapter(
+          clearSessionError: Exception('keychain locked'),
+        );
+        final kit = FakePipelineKit(storage: storage)
+          ..setConnected(credentialId: 'AQI', contractId: _contractA);
+        await storage.save(
+          OZStoredCredential(credentialId: 'AQI', publicKey: _testPublicKey()),
         );
 
-        final received = <OZSmartAccountEventCredentialSyncFailed>[];
-        ctx.kit.events.on<OZSmartAccountEventCredentialSyncFailed>(
-          received.add,
+        await expectLater(
+          OZCredentialManager(kit).clearAll(),
+          throwsA(isA<SmartAccountStorageWriteFailed>()),
         );
-
-        final isDeployed = await ctx.manager.sync('sync-cred-absent');
-        expect(isDeployed, isFalse);
-
-        expect(
-          received,
-          isEmpty,
-          reason: 'a null contract-data response is not an exception path',
-        );
+        expect(await storage.getAll(), isEmpty);
+        expect(kit.isConnected, isFalse);
       },
     );
   });
@@ -1055,11 +1606,7 @@ void main() {
 
   group('OZCredentialManager.deleteCredential fault injection', () {
     test('successful delete emits CredentialDeleted event', () async {
-      final mock = MockSorobanServer();
-      // sync() returns false (contract not deployed).
-      mock.getContractDataResponses.add(null);
-
-      final ctx = _newKitWithManager(sorobanServer: mock);
+      final ctx = _newKitWithManager();
       await ctx.manager.createPendingCredential(
         credentialId: 'del-success',
         publicKey: _testPublicKey(),
@@ -1085,26 +1632,6 @@ void main() {
         );
       },
     );
-
-    test('credential_alreadyDeployed_throwsCredentialInvalid', () async {
-      // When sync() returns true (contract deployed), deleteCredential throws
-      // SmartAccountCredentialInvalid (line 355).
-      final mock = MockSorobanServer();
-      // getContractData returns a LedgerEntry (contract IS deployed).
-      mock.getContractDataResponses.add(_fakeLedgerEntry());
-
-      final ctx = _newKitWithManager(sorobanServer: mock);
-      await ctx.manager.createPendingCredential(
-        credentialId: 'deployed-cred000',
-        publicKey: _testPublicKey(),
-        contractId: _contractA,
-      );
-
-      await expectLater(
-        ctx.manager.deleteCredential(credentialId: 'deployed-cred000'),
-        throwsA(isA<SmartAccountCredentialInvalid>()),
-      );
-    });
 
     test('storage get throws SmartAccountStorageException rethrows', () async {
       final faulting = _FaultingStorageAdapter(
@@ -1136,11 +1663,6 @@ void main() {
     );
 
     test('storage delete throws SmartAccountStorageWriteFailed', () async {
-      // sync() calls getContractData; return null (not deployed) so sync
-      // succeeds and we reach the delete step where we inject the fault.
-      final mock = MockSorobanServer();
-      mock.getContractDataResponses.add(null);
-
       final faulting = _FaultingStorageAdapter(
         deleteError: SmartAccountStorageException.writeFailed('del-fault000'),
       );
@@ -1155,7 +1677,7 @@ void main() {
         ),
       );
 
-      final kit = FakePipelineKit(storage: faulting, sorobanServer: mock);
+      final kit = FakePipelineKit(storage: faulting);
       final manager = OZCredentialManager(kit);
 
       await expectLater(
@@ -1167,9 +1689,6 @@ void main() {
     test(
       'storage delete throws generic Exception wraps as SmartAccountStorageWriteFailed',
       () async {
-        final mock = MockSorobanServer();
-        mock.getContractDataResponses.add(null);
-
         final faulting = _FaultingStorageAdapter(
           deleteError: Exception('delete io error'),
         );
@@ -1182,7 +1701,7 @@ void main() {
           ),
         );
 
-        final kit = FakePipelineKit(storage: faulting, sorobanServer: mock);
+        final kit = FakePipelineKit(storage: faulting);
         final manager = OZCredentialManager(kit);
 
         await expectLater(
@@ -1202,24 +1721,6 @@ void main() {
       expect(result.failed, 0);
     });
 
-    test('syncAll_pendingCredential_returnsPendingCount', () async {
-      final mock = MockSorobanServer();
-      // getContractData returns null (contract not deployed). Use queue entry
-      // for null rather than default (which throws when fallback is null).
-      mock.getContractDataResponses.add(null);
-      final ctx = _newKitWithManager(sorobanServer: mock);
-
-      await ctx.manager.createPendingCredential(
-        credentialId: 'cred-sync-10',
-        publicKey: _testPublicKey(),
-        contractId: _contractA,
-      );
-
-      final result = await ctx.manager.syncAll();
-      expect(result.pending, 1);
-      expect(result.deployed, 0);
-    });
-
     test('SyncResult_equalityAndHashCode', () {
       const a = OZSyncResult(deployed: 1, pending: 2, failed: 3);
       const b = OZSyncResult(deployed: 1, pending: 2, failed: 3);
@@ -1229,6 +1730,43 @@ void main() {
       expect(a.hashCode, equals(b.hashCode));
       expect(a == c, isFalse);
       expect(a == 'not-a-result', isFalse);
+    });
+
+    test('SyncResult equality covers every count, outcome and error', () {
+      final error = Exception('rpc down');
+      OZSyncResult result({
+        int occupied = 1,
+        int signerAbsent = 1,
+        int notApplicable = 1,
+        OZCredentialSyncOutcome outcome = OZCredentialSyncOutcome.error,
+        Object? failure,
+      }) => OZSyncResult(
+        deployed: 0,
+        pending: 0,
+        failed: 0,
+        occupied: occupied,
+        signerAbsent: signerAbsent,
+        notApplicable: notApplicable,
+        outcomes: {'AQI': outcome},
+        errors: {'AQI': failure ?? error},
+      );
+
+      expect(result(), result());
+      expect(result().hashCode, result().hashCode);
+      for (final other in [
+        result(occupied: 0),
+        result(signerAbsent: 0),
+        result(notApplicable: 0),
+        result(outcome: OZCredentialSyncOutcome.pending),
+        result(failure: Exception('other')),
+      ]) {
+        expect(result() == other, isFalse, reason: '$other');
+      }
+      expect(
+        result().toString(),
+        'OZSyncResult(deployed: 0, pending: 0, failed: 0, occupied: 1, '
+        'signerAbsent: 1, notApplicable: 1, errors: 1)',
+      );
     });
 
     test('SyncResult_equalityWithNonConstInstances', () {
@@ -1538,6 +2076,7 @@ class _FaultingStorageAdapter implements OZStorageAdapter {
     this.getAllError,
     this.deleteError,
     this.updateError,
+    this.clearSessionError,
   });
 
   final Exception? saveError;
@@ -1547,6 +2086,7 @@ class _FaultingStorageAdapter implements OZStorageAdapter {
   final Exception? getAllError;
   final Exception? deleteError;
   final Exception? updateError;
+  final Exception? clearSessionError;
 
   final OZInMemoryStorageAdapter _delegate = OZInMemoryStorageAdapter();
 
@@ -1607,5 +2147,9 @@ class _FaultingStorageAdapter implements OZStorageAdapter {
   Future<OZStoredSession?> getSession() async => _delegate.getSession();
 
   @override
-  Future<void> clearSession() async => _delegate.clearSession();
+  Future<void> clearSession() async {
+    final err = clearSessionError;
+    if (err != null) throw err;
+    await _delegate.clearSession();
+  }
 }

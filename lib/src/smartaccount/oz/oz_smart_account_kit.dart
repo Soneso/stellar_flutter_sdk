@@ -339,6 +339,24 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
     }
   }
 
+  /// Ends the in-memory connection without touching storage, and emits
+  /// [OZSmartAccountEventWalletDisconnected] when a wallet was connected.
+  @internal
+  @override
+  Future<void> endConnection() async {
+    final String? endedContractId = await _withLock<String?>(() {
+      final current = _contractId;
+      _credentialId = null;
+      _contractId = null;
+      return current;
+    });
+    if (endedContractId != null) {
+      events.emit(
+        OZSmartAccountEventWalletDisconnected(contractId: endedContractId),
+      );
+    }
+  }
+
   /// Returns the connected contract address and, for a passkey connection,
   /// the credential ID, or throws [SmartAccountWalletNotConnected] when no
   /// wallet is connected. For a headless connection the returned

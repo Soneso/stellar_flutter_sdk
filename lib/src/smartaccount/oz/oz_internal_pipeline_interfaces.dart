@@ -2,6 +2,7 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
@@ -19,6 +20,7 @@ import 'oz_smart_account_config.dart';
 import 'oz_smart_account_events.dart';
 import 'oz_smart_account_types.dart';
 import 'oz_storage_adapter.dart';
+import 'oz_submission_routing.dart';
 import 'oz_transaction_operations.dart';
 import 'oz_validation.dart';
 
@@ -67,6 +69,10 @@ abstract class OZContextRuleManagerInterface {
   /// when local storage does not have the credential.
   Future<List<XdrSCVal>> getAllContextRules();
 
+  /// Returns the number of context rules stored on the connected smart
+  /// account, expired rules included.
+  Future<int> getContextRulesCount();
+
   /// Returns the raw on-chain `ScVal` representation of a single rule
   /// identified by [id]. Sibling managers (signer manager, policy manager)
   /// use this together with [parseContextRule] to translate a value-form
@@ -112,13 +118,17 @@ abstract class OZMultiSignerManagerInterface {
   Future<void> validateSelectedSigners(List<OZSelectedSigner> selectedSigners);
 
   /// Submits [hostFunction] under [selectedSigners] with the given
-  /// [mutationIntent].
+  /// [mutationIntent]. [onSubmitted] receives the transaction hash once
+  /// known, before polling; [onOutcome] receives what the submission learned
+  /// about the transaction.
   Future<OZTransactionResult> submitWithMultipleSignersWithIntent({
     required XdrHostFunction hostFunction,
     required List<OZSelectedSigner> selectedSigners,
     OZSubmissionMethod? forceMethod,
     OZResolveContextRuleIds? resolveContextRuleIds,
     required OZMutationIntent mutationIntent,
+    FutureOr<void> Function(String hash)? onSubmitted,
+    void Function(OZSubmissionOutcome outcome)? onOutcome,
   });
 }
 
@@ -198,6 +208,10 @@ abstract class OZSmartAccountKitInterface {
 
   /// Removes the stored session when it names this contract.
   Future<void> removeSessionIfFor(String contractId);
+
+  /// Ends the in-memory connection without touching storage, and emits
+  /// [OZSmartAccountEventWalletDisconnected] when a wallet was connected.
+  Future<void> endConnection();
 
   /// The currently connected smart-account contract address, or `null`
   /// when no wallet is connected. Distinct from [requireConnected]: the

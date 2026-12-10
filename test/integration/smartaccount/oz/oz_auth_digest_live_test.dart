@@ -268,6 +268,12 @@ void main() {
   );
 
   test(
+    'passkey sync, addition and confirmation',
+    timeout: _indexerWaitTimeout,
+    _passkeyLifecycle,
+  );
+
+  test(
     'code identity refuses an unaccepted build and accepts a listed build',
     timeout: _liveTimeout,
     _codeIdentity,
@@ -1000,6 +1006,121 @@ Future<void> _verifiedConnect() async {
   }
 }
 
+Future<void> _passkeyLifecycle() async {
+  final skipReason = await probeTestnetIndexer();
+  if (skipReason != null) {
+    markTestSkipped(skipReason);
+    return;
+  }
+  final deployer = await _fundedAccount();
+  final provider = _SoftwareP256WebAuthnProvider();
+  OZSmartAccountKit device(OZStorageAdapter storage) => _kit(
+    _v080,
+    deployer,
+    webauthnProvider: provider,
+    relayerUrl: _relayerUrl,
+    storage: storage,
+  );
+
+  final storage = OZInMemoryStorageAdapter();
+  final first = device(storage);
+  final OZCreateWalletResult created;
+  final OZAddPasskeySignerResult added;
+  try {
+    created = await first.walletOperations.createWallet(
+      userName: 'Passkey lifecycle',
+      autoSubmit: true,
+    );
+    _result(
+      'lifecycle-create',
+      _v080,
+      created.contractId,
+      hash: created.transactionHash,
+    );
+
+    expect(await first.credentialManager.sync(created.credentialId), isTrue);
+    _result('lifecycle-sync-approved', _v080, created.contractId);
+
+    added = await first.signerManager.addNewPasskeySigner(
+      contextRuleId: 0,
+      userName: 'Added passkey',
+    );
+    expect(added.transactionResult.success, isTrue);
+    final addedRecord = await first.credentialManager.getCredential(
+      added.credentialId,
+    );
+    _expectApproved(addedRecord, created.contractId);
+    expect(addedRecord!.contextRuleId, 0);
+    _result(
+      'lifecycle-add',
+      _v080,
+      created.contractId,
+      hash: added.transactionResult.hash,
+    );
+
+    final promptsBefore = provider.authenticateCalls;
+    final connected = await first.walletOperations.connectWallet(
+      options: OZConnectWalletOptions(credentialId: added.credentialId),
+    );
+    expect(
+      (connected! as OZConnectWalletConnected).contractId,
+      created.contractId,
+    );
+    expect(provider.authenticateCalls, promptsBefore);
+    _result('lifecycle-connect-added', _v080, created.contractId);
+  } finally {
+    await first.close();
+  }
+
+  await _awaitCandidate(created);
+
+  final unapproved = device(OZInMemoryStorageAdapter());
+  try {
+    await unapproved.credentialManager.saveCredential(
+      credentialId: created.credentialId,
+      publicKey: created.publicKey,
+      contractId: created.contractId,
+    );
+    expect(
+      await unapproved.credentialManager.sync(created.credentialId),
+      isTrue,
+    );
+    final record = await unapproved.credentialManager.getCredential(
+      created.credentialId,
+    );
+    expect(record!.deploymentStatus, OZCredentialDeploymentStatus.pending);
+    _result('lifecycle-sync-unapproved', _v080, created.contractId);
+  } finally {
+    await unapproved.close();
+  }
+
+  final second = device(OZInMemoryStorageAdapter());
+  try {
+    await second.walletOperations.connectWallet(
+      options: const OZConnectWalletOptions(prompt: true),
+    );
+    final confirmed = await second.signerManager.confirmPasskeySigner(
+      credentialId: added.credentialId,
+    );
+    _expectApproved(confirmed, created.contractId);
+    expect(confirmed.contextRuleId, 0);
+    _result('lifecycle-confirm', _v080, created.contractId);
+
+    final promptsBefore = provider.authenticateCalls;
+    final connected = await second.walletOperations.connectWallet(
+      options: OZConnectWalletOptions(credentialId: added.credentialId),
+    );
+    expect(
+      (connected! as OZConnectWalletConnected).contractId,
+      created.contractId,
+    );
+    expect(provider.authenticateCalls, promptsBefore);
+    _result('lifecycle-connect-confirmed', _v080, created.contractId);
+  } finally {
+    await second.close();
+  }
+}
+
 void _expectApproved(OZStoredCredential? record, String contractId) {
   expect(record!.deploymentStatus, OZCredentialDeploymentStatus.deployed);
   expect(record.birthWasmHash, _v080WasmHash);
@@ -1534,21 +1655,17 @@ class _LocalDeployerSigner extends OZDeployerSigner {
   );
 }
 
-bool _bytesEqual(Uint8List a, Uint8List b) {
-  if (a.length != b.length) return false;
-  for (var i = 0; i < a.length; i++) {
-    if (a[i] != b[i]) return false;
-  }
-  return true;
-}
-
 /// A WebAuthn authenticator in software: a P-256 key generated per
 /// registration, assertions with the user present and user verified flags
 /// over client data that carries the challenge as given. Signatures are DER
 /// encoded, as a platform authenticator returns them.
 class _SoftwareP256WebAuthnProvider extends WebAuthnProvider {
-  Uint8List? _credentialId;
-  pc.ECPrivateKey? _privateKey;
+  /// The key of every registered passkey, by credential ID in hex.
+  final Map<String, pc.ECPrivateKey> _keys = {};
+
+  /// The first registered passkey, which a prompt without allowed
+  /// credentials uses.
+  Uint8List? _firstCredentialId;
 
   /// The number of assertions made.
   int authenticateCalls = 0;
@@ -1573,8 +1690,8 @@ class _SoftwareP256WebAuthnProvider extends WebAuthnProvider {
       );
     final keyPair = generator.generateKeyPair();
     final id = _randomBytes(16);
-    _credentialId = id;
-    _privateKey = keyPair.privateKey;
+    _keys[Util.bytesToHex(id)] = keyPair.privateKey;
+    _firstCredentialId ??= id;
     return WebAuthnRegistrationResult(
       credentialId: id,
       publicKey: keyPair.publicKey.Q!.getEncoded(false),
@@ -1590,17 +1707,16 @@ class _SoftwareP256WebAuthnProvider extends WebAuthnProvider {
     required Uint8List challenge,
     List<WebAuthnAllowCredential>? allowCredentials,
   }) async {
-    final id = _credentialId;
-    final key = _privateKey;
-    if (id == null || key == null) {
-      throw StateError('authenticate called before register');
+    final id = allowCredentials == null
+        ? _firstCredentialId
+        : allowCredentials
+              .map((credential) => credential.id)
+              .where((id) => _keys.containsKey(Util.bytesToHex(id)))
+              .firstOrNull;
+    if (id == null) {
+      throw StateError('no registered passkey is allowed');
     }
-    if (allowCredentials != null &&
-        !allowCredentials.any((credential) => _bytesEqual(credential.id, id))) {
-      throw StateError(
-        'the allowed credentials do not include the registered one',
-      );
-    }
+    final key = _keys[Util.bytesToHex(id)]!;
     authenticateCalls++;
     final signedChallenge = tamperChallenge
         ? Uint8List.fromList([...challenge.sublist(1), challenge.first ^ 1])

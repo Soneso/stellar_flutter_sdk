@@ -84,6 +84,8 @@ class RecordingTransactionOperations extends OZTransactionOperations {
     dynamic resolveContextRuleIds,
     dynamic cancelToken,
     required OZMutationIntent mutationIntent,
+    dynamic onSubmitted,
+    dynamic onOutcome,
   }) async {
     submitCalls.add((
       hostFunction: hostFunction,
@@ -151,6 +153,8 @@ class RecordingMultiSignerManager extends OZMultiSignerManager {
     OZSubmissionMethod? forceMethod,
     OZResolveContextRuleIds? resolveContextRuleIds,
     required OZMutationIntent mutationIntent,
+    dynamic onSubmitted,
+    dynamic onOutcome,
   }) async {
     calls.add((
       hostFunction: hostFunction,

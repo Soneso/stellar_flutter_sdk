@@ -2,6 +2,7 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart' as dio;
@@ -27,7 +28,6 @@ import 'oz_base64url.dart';
 import 'oz_cancellation.dart';
 import 'oz_constants.dart';
 import 'oz_internal_pipeline_interfaces.dart';
-import 'oz_relayer_client.dart';
 import 'oz_secure_nonce.dart';
 import 'oz_smart_account_auth.dart';
 import 'oz_smart_account_config.dart';
@@ -661,7 +661,10 @@ class OZTransactionOperations {
     mutationIntent: OZMutationIntent.generic,
   );
 
-  /// Submits [hostFunction] with the given [mutationIntent].
+  /// Submits [hostFunction] with the given [mutationIntent]. [onSubmitted]
+  /// receives the transaction hash once known, before polling, and is
+  /// awaited; [onOutcome] receives what the submission learned about the
+  /// transaction.
   @internal
   Future<OZTransactionResult> submitWithIntent({
     required XdrHostFunction hostFunction,
@@ -670,6 +673,8 @@ class OZTransactionOperations {
     OZResolveContextRuleIds? resolveContextRuleIds,
     dio.CancelToken? cancelToken,
     required OZMutationIntent mutationIntent,
+    FutureOr<void> Function(String hash)? onSubmitted,
+    void Function(OZSubmissionOutcome outcome)? onOutcome,
   }) => ozEndCancelledCall(
     cancelToken,
     () => _submitWithIntent(
@@ -679,6 +684,8 @@ class OZTransactionOperations {
       resolveContextRuleIds: resolveContextRuleIds,
       cancelToken: cancelToken,
       mutationIntent: mutationIntent,
+      onSubmitted: onSubmitted,
+      onOutcome: onOutcome,
     ),
   );
 
@@ -689,6 +696,8 @@ class OZTransactionOperations {
     required OZResolveContextRuleIds? resolveContextRuleIds,
     required dio.CancelToken? cancelToken,
     required OZMutationIntent mutationIntent,
+    required FutureOr<void> Function(String hash)? onSubmitted,
+    required void Function(OZSubmissionOutcome outcome)? onOutcome,
   }) async {
     ozCheckCancellation(cancelToken);
 
@@ -793,6 +802,8 @@ class OZTransactionOperations {
       signer: deployer,
       useRelayer: useRelayer,
       cancelToken: cancelToken,
+      onSubmitted: onSubmitted,
+      onOutcome: onOutcome,
     );
   }
 
@@ -1057,6 +1068,9 @@ class OZTransactionOperations {
   /// signature and applied them to the auth entries. Re-simulation has
   /// already been performed by the caller; this method only applies the
   /// re-simulation result, signs the envelope when required, and submits.
+  /// [onSubmitted] receives the transaction hash once known, before
+  /// polling, and is awaited; [onOutcome] receives what the submission
+  /// learned about the transaction.
   @internal
   Future<OZTransactionResult> submitMultiSignerTransaction({
     required XdrHostFunction hostFunction,
@@ -1064,6 +1078,8 @@ class OZTransactionOperations {
     required Transaction signedTransaction,
     required SimulateTransactionResponse simulation,
     OZSubmissionMethod? forceMethod,
+    FutureOr<void> Function(String hash)? onSubmitted,
+    void Function(OZSubmissionOutcome outcome)? onOutcome,
   }) async {
     final deployer = await _kit.getDeployer();
     _applySimulationToTransaction(signedTransaction, simulation);
@@ -1078,6 +1094,8 @@ class OZTransactionOperations {
       signedAuthEntries: signedAuthEntries,
       signer: deployer,
       useRelayer: useRelayer,
+      onSubmitted: onSubmitted,
+      onOutcome: onOutcome,
     );
   }
 
@@ -1662,6 +1680,12 @@ class OZTransactionOperations {
   /// always; relayer Mode 2 when source-account auth is present) and refuses
   /// to sign it with a deployer [ozRequireEnvelopeSource] refuses. Polls for
   /// confirmation on the RPC path and after Mode 1 relayer submission.
+  ///
+  /// [onSubmitted] receives the transaction hash once known, before
+  /// polling, and is awaited: the hash of a signed envelope before it is
+  /// sent, and a relayer's hash when it differs. [onOutcome] receives what
+  /// the submission learned about the transaction before it returns or
+  /// throws; an error before sending reports none.
   Future<OZTransactionResult> _submitOrRelay({
     required Transaction transaction,
     required XdrHostFunction hostFunction,
@@ -1670,13 +1694,19 @@ class OZTransactionOperations {
     required bool useRelayer,
     bool emitEvents = true,
     dio.CancelToken? cancelToken,
-    void Function(String)? onSubmitted,
+    FutureOr<void> Function(String hash)? onSubmitted,
+    void Function(OZSubmissionOutcome outcome)? onOutcome,
   }) async {
     final hasSourceAuth = ozHasSourceAccountAuth(signedAuthEntries);
 
+    // The hash of a signed envelope is known before it is sent, so an
+    // uncertain send can still be looked up later.
+    String? builtHash;
     if (!useRelayer || hasSourceAuth) {
       await ozRequireEnvelopeSource(_kit.config, signer);
-      transaction.sign(signer, Network(_kit.config.networkPassphrase));
+      final network = Network(_kit.config.networkPassphrase);
+      transaction.sign(signer, network);
+      builtHash = Util.bytesToHex(transaction.hash(network));
     }
 
     ozCheckCancellation(cancelToken);
@@ -1689,95 +1719,114 @@ class OZTransactionOperations {
         );
       }
 
-      final OZRelayerResponse relayerResponse;
-      if (hasSourceAuth) {
-        relayerResponse = await relayer.sendXdr(
-          transaction.toEnvelopeXdr(),
-          cancelToken: cancelToken,
-        );
-      } else {
-        relayerResponse = await relayer.send(
-          hostFunction,
-          signedAuthEntries,
-          cancelToken: cancelToken,
-        );
-      }
+      if (builtHash != null) await onSubmitted?.call(builtHash);
+      final sent = hasSourceAuth
+          ? await relayer.sendXdrClassified(
+              transaction.toEnvelopeXdr(),
+              cancelToken: cancelToken,
+            )
+          : await relayer.sendClassified(
+              hostFunction,
+              signedAuthEntries,
+              cancelToken: cancelToken,
+            );
+      final relayerResponse = sent.response;
+      final relayedHash = relayerResponse.hash;
+      final reportedHash = relayedHash != null && relayedHash.isNotEmpty
+          ? relayedHash
+          : null;
 
-      if (relayerResponse.hash?.isNotEmpty == true) {
-        onSubmitted?.call(relayerResponse.hash!);
+      if (reportedHash != null && reportedHash != builtHash) {
+        await onSubmitted?.call(reportedHash);
       }
-      if (emitEvents && relayerResponse.hash != null) {
+      if (emitEvents && reportedHash != null) {
         _kit.events.emit(
           OZSmartAccountEventTransactionSubmitted(
-            hash: relayerResponse.hash!,
+            hash: reportedHash,
             success: relayerResponse.success,
           ),
         );
       }
 
-      if (relayerResponse.success && relayerResponse.hash != null) {
-        return _pollForConfirmation(relayerResponse.hash!, cancelToken);
+      if (relayerResponse.success && reportedHash != null) {
+        return _pollForConfirmation(reportedHash, cancelToken, onOutcome);
       }
+      final error = relayerResponse.error ?? 'Relayer submission failed';
+      final failure = SmartAccountTransactionException.submissionFailed(error);
+      onOutcome?.call(
+        sent.uncertain || relayerResponse.success
+            ? OZSubmissionUncertain(reportedHash ?? builtHash, failure)
+            : OZSubmissionNotSent(failure),
+      );
       return OZTransactionResult(
         success: false,
-        hash: relayerResponse.hash,
-        error: relayerResponse.error ?? 'Relayer submission failed',
+        hash: reportedHash ?? builtHash,
+        error: error,
       );
     }
 
     // RPC path
+    await onSubmitted?.call(builtHash!);
     final SendTransactionResponse sendResult;
     try {
       sendResult = await _kit.sorobanServer.sendTransaction(transaction);
     } catch (e) {
-      throw SmartAccountTransactionException.submissionFailed(
+      final failure = SmartAccountTransactionException.submissionFailed(
         'Failed to send transaction: $e',
         cause: e,
       );
+      onOutcome?.call(OZSubmissionUncertain(builtHash, failure));
+      throw failure;
     }
 
-    if (sendResult.hash?.isNotEmpty == true) {
-      onSubmitted?.call(sendResult.hash!);
+    final sentHash = sendResult.hash;
+    if (sentHash != null && sentHash.isNotEmpty && sentHash != builtHash) {
+      await onSubmitted?.call(sentHash);
     }
     final status = sendResult.status;
-    if (status == SendTransactionResponse.STATUS_ERROR) {
-      return OZTransactionResult(
-        success: false,
-        hash: sendResult.hash ?? '',
-        error: sendResult.errorResultXdr ?? 'Transaction rejected by network',
+    if (status == SendTransactionResponse.STATUS_ERROR ||
+        status == SendTransactionResponse.STATUS_TRY_AGAIN_LATER) {
+      final error = status == SendTransactionResponse.STATUS_ERROR
+          ? sendResult.errorResultXdr ?? 'Transaction rejected by network'
+          : 'Network is congested. Try again later.';
+      onOutcome?.call(
+        OZSubmissionNotSent(
+          SmartAccountTransactionException.submissionFailed(error),
+        ),
       );
-    }
-    if (status == SendTransactionResponse.STATUS_TRY_AGAIN_LATER) {
       return OZTransactionResult(
         success: false,
         hash: sendResult.hash ?? '',
-        error: 'Network is congested. Try again later.',
+        error: error,
       );
     }
 
-    final hash = sendResult.hash;
-    if (hash == null) {
-      throw SmartAccountTransactionException.submissionFailed(
+    if (sentHash == null || sentHash.isEmpty) {
+      final failure = SmartAccountTransactionException.submissionFailed(
         'No transaction hash returned from send result',
       );
+      onOutcome?.call(OZSubmissionUncertain(builtHash, failure));
+      throw failure;
     }
 
     if (emitEvents) {
       _kit.events.emit(
-        OZSmartAccountEventTransactionSubmitted(hash: hash, success: true),
+        OZSmartAccountEventTransactionSubmitted(hash: sentHash, success: true),
       );
     }
-    return _pollForConfirmation(hash, cancelToken);
+    return _pollForConfirmation(sentHash, cancelToken, onOutcome);
   }
 
   /// Polls Soroban RPC for transaction confirmation using the SDK's built-in
   /// poll loop. Uses 30 attempts at 3-second intervals (90-second budget)
   /// to absorb ledger-close jitter and network congestion. Cancellation is
-  /// observed each time the sleep strategy fires.
+  /// observed each time the sleep strategy fires. [onOutcome] receives the
+  /// outcome before it returns or throws.
   Future<OZTransactionResult> _pollForConfirmation(
-    String hash, [
+    String hash,
     dio.CancelToken? cancelToken,
-  ]) async {
+    void Function(OZSubmissionOutcome outcome)? onOutcome,
+  ) async {
     final GetTransactionResponse response;
     try {
       response = await _kit.sorobanServer.pollTransaction(
@@ -1789,20 +1838,24 @@ class OZTransactionOperations {
         },
       );
     } catch (e) {
-      throw SmartAccountTransactionException.submissionFailed(
+      final failure = SmartAccountTransactionException.submissionFailed(
         'Failed to poll for transaction confirmation: $e',
         cause: e,
       );
+      onOutcome?.call(OZSubmissionUncertain(hash, failure));
+      throw failure;
     }
 
     switch (response.status) {
       case GetTransactionResponse.STATUS_SUCCESS:
+        onOutcome?.call(OZSubmissionKnown(hash, response));
         return OZTransactionResult(
           success: true,
           hash: hash,
           ledger: response.ledger,
         );
       case GetTransactionResponse.STATUS_FAILED:
+        onOutcome?.call(OZSubmissionKnown(hash, response));
         return OZTransactionResult(
           success: false,
           hash: hash,
@@ -1810,11 +1863,14 @@ class OZTransactionOperations {
           error: response.resultXdr ?? 'Transaction failed on-chain',
         );
       default:
-        return OZTransactionResult(
-          success: false,
-          hash: hash,
-          error: 'Transaction not confirmed after 30 polling attempts',
+        const error = 'Transaction not confirmed after 30 polling attempts';
+        onOutcome?.call(
+          OZSubmissionUncertain(
+            hash,
+            SmartAccountTransactionException.timeout(details: error),
+          ),
         );
+        return OZTransactionResult(success: false, hash: hash, error: error);
     }
   }
 

@@ -7,6 +7,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_submission_routing.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_validation.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 import '../../soroban/simulation_contract_error_fixtures.dart';
@@ -411,6 +413,53 @@ void main() {
       expect(result.success, isTrue);
       expect(result.hash, equals('multi-hash'));
       expect(h.provider.authenticateCalls, hasLength(1));
+    });
+
+    test('the submission reports its hash and outcome through the '
+        'multi-signer pipeline', () async {
+      final h = await _harness();
+      h.soroban.simulateResponses.add(
+        _simResponseWithAuthEntry(
+          entry: _makeAddressCredsEntry(_contractA),
+          minResourceFee: 100,
+        ),
+      );
+      h.soroban.ledgerEntriesResponses.add(
+        walletInstanceLedgerEntries(_contractA, latestLedger: 1000),
+      );
+      h.provider.authenticateResponses.add(_fakeAuthResult());
+      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
+      h.soroban.simulateResponses.add(_simResponseEmpty(minResourceFee: 200));
+      h.soroban.sendResponses.add(_sendPending(hash: 'multi-hash'));
+      h.soroban.pollResponses.add(_txSuccess(ledger: 9999));
+      final submitted = <String>[];
+      final outcomes = <OZSubmissionOutcome>[];
+
+      await OZMultiSignerManager(h.kit).submitWithMultipleSignersWithIntent(
+        hostFunction: XdrHostFunction.forInvokingContractWithArgs(
+          XdrInvokeContractArgs(
+            Address.forContractId(_contractB).toXdr(),
+            'vote',
+            const <XdrSCVal>[],
+          ),
+        ),
+        selectedSigners: <OZSelectedSigner>[
+          OZSelectedSignerPasskey(keyData: _passkeyKeyData()),
+        ],
+        mutationIntent: OZMutationIntent.generic,
+        onSubmitted: submitted.add,
+        onOutcome: outcomes.add,
+      );
+
+      // The envelope hash before the send, then the hash the RPC answered.
+      expect(submitted, [
+        testnetHash(h.soroban.sendCalls.single),
+        'multi-hash',
+      ]);
+      expect(
+        outcomes.single,
+        isA<OZSubmissionKnown>().having((o) => o.hash, 'hash', 'multi-hash'),
+      );
     });
 
     test('passkey_customResolveContextRuleIds_isUsed', () async {

@@ -62,6 +62,9 @@ class _MutableRuleManager implements OZContextRuleManagerInterface {
       List<XdrSCVal>.from(_byId.values);
 
   @override
+  Future<int> getContextRulesCount() async => _byId.length;
+
+  @override
   Future<XdrSCVal> getContextRule(int id) async {
     final scVal = _byId[id];
     if (scVal == null) {

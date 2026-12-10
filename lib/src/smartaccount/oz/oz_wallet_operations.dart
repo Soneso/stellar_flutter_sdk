@@ -787,7 +787,9 @@ class OZWalletOperations {
       if (restored != null || !options.prompt) return restored;
     }
 
-    final assertion = await _requestAssertion(null, cancelToken);
+    final assertion = await OZWalletProvenance(
+      _kit,
+    ).requestAssertion(null, cancelToken: cancelToken);
     final promptedId = ozBase64UrlEncode(assertion.result.credentialId);
     return _connectPasskey(
       credentialId: promptedId,
@@ -807,6 +809,16 @@ class OZWalletOperations {
   /// path. Unlike [connectWallet], this method performs no WebAuthn ceremony,
   /// consults no indexer, and persists no session — it sets the in-memory
   /// connected state and returns.
+  ///
+  /// It checks the address, the contract's existence and its code only. It
+  /// verifies neither the wallet's birth nor that any passkey controls the
+  /// wallet, so an app must not show such a wallet as a verified deposit
+  /// address. A passkey that signs through this connection with
+  /// `selectedSigners` passed no connect check. It is the only access to a
+  /// wallet that [connectWallet] refuses. The connection carries no
+  /// credential and saves no session, which marks it as unverified;
+  /// [OZSignerManager.addNewPasskeySigner] and
+  /// [OZSignerManager.confirmPasskeySigner] are refused on it.
   ///
   /// The resulting connection supports ONLY the multi-signer / external-signer
   /// pipeline (calls made with an explicit, non-empty `selectedSigners` list).
@@ -1003,7 +1015,7 @@ class OZWalletOperations {
       authenticationResult.credentialId,
     );
 
-    final webAuthnSignature = _webAuthnSignature(authenticationResult);
+    final webAuthnSignature = ozWebAuthnSignature(authenticationResult);
     final storedCredential = await _credentialManager.getCredential(
       credentialIdBase64url,
     );
@@ -1013,40 +1025,6 @@ class OZWalletOperations {
       signature: webAuthnSignature,
       publicKey: storedCredential?.publicKey ?? Uint8List(0),
     );
-  }
-
-  /// Builds the signature of an assertion, its DER signature normalised to
-  /// the compact low-S form.
-  OZWebAuthnSignature _webAuthnSignature(WebAuthnAuthenticationResult result) {
-    final Uint8List normalizedSignature;
-    try {
-      normalizedSignature = SmartAccountUtils.normalizeSignature(
-        result.signature,
-      );
-    } on SmartAccountValidationException {
-      rethrow;
-    } catch (e) {
-      throw SmartAccountValidationException.invalidInput(
-        'signature',
-        'Failed to normalize WebAuthn signature: $e',
-        cause: e,
-      );
-    }
-    try {
-      return OZWebAuthnSignature(
-        authenticatorData: result.authenticatorData,
-        clientData: result.clientDataJSON,
-        signature: normalizedSignature,
-      );
-    } on SmartAccountValidationException {
-      rethrow;
-    } catch (e) {
-      throw SmartAccountValidationException.invalidInput(
-        'signature',
-        'Failed to build WebAuthn signature: $e',
-        cause: e,
-      );
-    }
   }
 
   // Public API: deploy pending credential
@@ -1368,7 +1346,7 @@ class OZWalletOperations {
     required String credentialId,
     required String? namedContract,
     required OZStoredCredential? record,
-    required _Assertion? assertion,
+    required OZAssertion? assertion,
     required bool fresh,
     required dio.CancelToken? cancelToken,
   }) async {
@@ -1456,13 +1434,17 @@ class OZWalletOperations {
       if (fresh || !verified.approved || assertion != null) {
         final checked =
             assertion ??
-            await _requestAssertion(credentialIdBytes, cancelToken, record);
+            await provenance.requestAssertion(
+              credentialIdBytes,
+              transports: record?.transports,
+              cancelToken: cancelToken,
+            );
         await provenance.verifyAssertion(
           contractId: contractId,
           challenge: checked.challenge,
           publicKey: verified.publicKey,
           credentialId: credentialIdBytes,
-          signature: _webAuthnSignature(checked.result),
+          signature: ozWebAuthnSignature(checked.result),
         );
       }
       ozCheckCancellation(cancelToken);
@@ -1568,13 +1550,7 @@ class OZWalletOperations {
   }) async {
     if (counted?.contextRuleId != null) {
       if (!ozIsApproved(counted!)) {
-        await _credentialManager.saveRecord(
-          counted.copyWith(
-            deploymentStatus: OZCredentialDeploymentStatus.deployed,
-            deploymentError: null,
-            setDeploymentError: true,
-          ),
-        );
+        await _credentialManager.saveRecord(ozApprovedAddition(counted));
       }
     } else if (record != null &&
         counted == null &&
@@ -1630,55 +1606,6 @@ class OZWalletOperations {
     setDeploymentError: true,
     setDeploymentTransactionHash: true,
   );
-
-  /// Runs the WebAuthn ceremony over a fresh challenge, restricted to
-  /// [credentialId] when given; the assertion must then come from that
-  /// credential.
-  Future<_Assertion> _requestAssertion(
-    Uint8List? credentialId,
-    dio.CancelToken? cancelToken, [
-    OZStoredCredential? record,
-  ]) async {
-    final webauthnProvider = _kit.config.webauthnProvider;
-    if (webauthnProvider == null) {
-      throw WebAuthnException.notSupported(
-        details:
-            'No WebAuthnProvider configured. Set webauthnProvider in config before calling connectWallet().',
-      );
-    }
-    final challenge = _secureRandomBytes(32);
-    ozCheckCancellation(cancelToken);
-    final WebAuthnAuthenticationResult result;
-    try {
-      result = await webauthnProvider.authenticate(
-        challenge: challenge,
-        allowCredentials: credentialId == null
-            ? null
-            : [
-                WebAuthnAllowCredential(
-                  id: credentialId,
-                  transports: record?.transports,
-                ),
-              ],
-      );
-    } catch (e) {
-      if (e is WebAuthnException) rethrow;
-      throw WebAuthnException.authenticationFailed(
-        'WebAuthn authentication failed: $e',
-        cause: e,
-      );
-    }
-    if (credentialId != null &&
-        !Util.constantTimeEquals(result.credentialId, credentialId)) {
-      throw SmartAccountValidationException.invalidInput(
-        'credentialId',
-        'The WebAuthn provider returned an assertion of another credential '
-            'than ${ozBase64UrlEncode(credentialId)}',
-      );
-    }
-    ozCheckCancellation(cancelToken);
-    return (challenge: challenge, result: result);
-  }
 
   SmartAccountWalletNotFound _walletNotFound(
     String credentialId,
@@ -2634,12 +2561,6 @@ bool _stringListEquals(List<String> a, List<String> b) {
   }
   return true;
 }
-
-/// A WebAuthn assertion and the challenge it signs.
-typedef _Assertion = ({
-  Uint8List challenge,
-  WebAuthnAuthenticationResult result,
-});
 
 /// What a connect learned about the passkey's claim on a wallet.
 typedef _VerifiedPasskey = ({

@@ -2,6 +2,7 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -482,6 +483,8 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
     OZSubmissionMethod? forceMethod,
     OZResolveContextRuleIds? resolveContextRuleIds,
     required OZMutationIntent mutationIntent,
+    FutureOr<void> Function(String hash)? onSubmitted,
+    void Function(OZSubmissionOutcome outcome)? onOutcome,
   }) async {
     // Snapshot before the first await so caller mutations cannot diverge from
     // what the guard checks and what gets submitted.
@@ -888,6 +891,8 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
       signedTransaction: signedTransaction,
       simulation: reSimulation,
       forceMethod: forceMethod,
+      onSubmitted: onSubmitted,
+      onOutcome: onOutcome,
     );
   }
 

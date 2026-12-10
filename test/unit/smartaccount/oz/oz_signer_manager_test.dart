@@ -2,10 +2,13 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:pointycastle/export.dart' as pc;
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_internal_pipeline_interfaces.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_submission_routing.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_validation.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
@@ -66,10 +69,199 @@ class _ScriptedRuleManager implements OZContextRuleManagerInterface {
       <XdrSCVal>[XdrSCVal.forVoid()];
 
   @override
+  Future<int> getContextRulesCount() async => 1;
+
+  @override
   Future<XdrSCVal> getContextRule(int id) async => XdrSCVal.forVoid();
 
   @override
   OZParsedContextRule parseContextRule(XdrSCVal scVal) => _rule;
+}
+
+/// A wallet whose birth signer is connected with this device's approval
+/// unless [noRecord], a signer manager on it, scripted rule reads and
+/// submissions, and the passkey [addedId] that tests add or confirm.
+class _PasskeyHarness {
+  _PasskeyHarness({
+    OZStoredCredential? connectedRecord,
+    bool noRecord = false,
+  }) {
+    final ruleKit = FakePipelineKit()
+      ..setConnected(
+        credentialId: wallet.credentialIdB64,
+        contractId: wallet.contractId,
+      );
+    final ruleOps = MockOZTransactionOperations(ruleKit)
+      ..simulateAndExtractResultOverride = _readRule;
+    ruleKit.setTransactionOperations(ruleOps);
+    kit = FakePipelineKit(
+      sorobanServer: rpc,
+      deployer: wallet.deployer,
+      credentialManager: credentials,
+      contextRuleManager: OZContextRuleManager(ruleKit),
+    );
+    kit.replaceConfig(kit.config.copyWith(webauthnProvider: webauthn));
+    txOps = MockOZTransactionOperations(kit);
+    kit.setTransactionOperations(txOps);
+    kit.setConnected(
+      credentialId: wallet.credentialIdB64,
+      contractId: wallet.contractId,
+    );
+    if (!noRecord) {
+      credentials.inject(connectedRecord ?? wallet.approvedRecord());
+    }
+  }
+
+  /// The wallet of every harness: tests build records for it before the
+  /// harness exists.
+  static final ConnectableWallet fixedWallet = ConnectableWallet(
+    deployer: KeyPair.fromSecretSeedList(
+      Uint8List.fromList(List.filled(32, 7)),
+    ),
+  );
+  static final Uint8List addedId = Uint8List.fromList(
+    utf8.encode('added-passkey'),
+  );
+
+  /// The key of the passkey [addedId], another point than the birth
+  /// signer's key.
+  static final Uint8List addedKey = Uint8List.fromList(
+    (pc.ECCurve_secp256r1().G * BigInt.two)!.getEncoded(false),
+  );
+  static final String addedIdB64 = base64Url
+      .encode(addedId)
+      .replaceAll('=', '');
+
+  /// The rule the tests add the passkey to.
+  static const int ruleId = 1;
+
+  ConnectableWallet get wallet => fixedWallet;
+
+  final rpc = MockSorobanServer();
+  final webauthn = RecordingWebAuthnProvider();
+  final credentials = StubCredentialManager();
+  late final FakePipelineKit kit;
+  late final MockOZTransactionOperations txOps;
+
+  /// The rules `get_context_rule` answers by ID; another ID answers #3000.
+  final Map<int, XdrSCVal> rules = {
+    0: contextRuleScVal(
+      signers: webAuthnSignersScVal(
+        fixedWallet.publicKey,
+        fixedWallet.credentialId,
+      ).vec!,
+    ),
+    ruleId: contextRuleScVal(id: ruleId, signers: const []),
+  };
+
+  /// The rule count `get_context_rules_count` answers; the number of
+  /// [rules] unless set.
+  int? ruleCount;
+
+  /// The error every `get_context_rule` read fails with, when set.
+  String? ruleReadFailure;
+
+  /// Every rule read, in order: `'count'` or the rule ID.
+  final List<Object> ruleReads = [];
+
+  OZExternalSigner get addedSigner => OZExternalSigner(
+    fakeKitVerifier,
+    Uint8List.fromList([...addedKey, ...addedId]),
+  );
+
+  OZStoredCredential? get added => credentials.peek(addedIdB64);
+
+  /// The addition marker of the passkey [addedId].
+  OZStoredCredential marker() => OZStoredCredential(
+    credentialId: addedIdB64,
+    publicKey: addedKey,
+    contractId: wallet.contractId,
+    contextRuleId: ruleId,
+    birthWasmHash: fakeKitWasmHash,
+    createdAt: added?.createdAt,
+  );
+
+  XdrSCVal ruleWith({
+    required int id,
+    required List<OZExternalSigner> signers,
+    int? validUntil,
+  }) => contextRuleScVal(
+    id: id,
+    signers: [for (final signer in signers) signer.toScVal()],
+    validUntil: validUntil,
+  );
+
+  XdrSCVal _readRule(XdrHostFunction hostFunction) {
+    final call = hostFunction.invokeContract!;
+    if (call.functionName == 'get_context_rules_count') {
+      ruleReads.add('count');
+      return XdrSCVal.forU32(ruleCount ?? rules.length);
+    }
+    final id = call.args.single.u32!.uint32;
+    ruleReads.add(id);
+    final rule = rules[id];
+    if (ruleReadFailure != null || rule == null) {
+      throw SmartAccountTransactionException.simulationFailedFor(
+        'Simulation error',
+        simulationFailing(
+          ruleReadFailure ?? 'HostError: Error(Contract, #3000)',
+        ),
+      );
+    }
+    return rule;
+  }
+
+  /// Queues the registration of the passkey [addedId] with [publicKey].
+  void register({Uint8List? publicKey}) => webauthn.registerResponses.add(
+    WebAuthnRegistrationResult(
+      credentialId: addedId,
+      publicKey: publicKey ?? addedKey,
+      attestationObject: Uint8List(0),
+    ),
+  );
+
+  /// Queues an assertion of the passkey [addedId].
+  void queueAssertion() => webauthn.authenticateResponses.add(
+    WebAuthnAuthenticationResult(
+      credentialId: addedId,
+      authenticatorData: Uint8List(37),
+      clientDataJSON: Uint8List.fromList(utf8.encode('{}')),
+      signature: Uint8List.fromList([0x30, 6, 2, 1, 1, 2, 1, 1]),
+    ),
+  );
+
+  /// Queues the rule read after an addition, finding the added passkey.
+  void queueAddedRule() => rpc.simulateResponses.add(
+    simulationReturning(ruleWith(id: ruleId, signers: [addedSigner])),
+  );
+
+  /// Makes the submission report [outcome] and answer with [success].
+  void report(OZSubmissionOutcome outcome, {required bool success}) {
+    txOps.onSubmit = (invocation) async => invocation.onOutcome!(outcome);
+    txOps.submitDefault = OZTransactionResult(success: success);
+  }
+
+  /// The outcome of an applied addition.
+  OZSubmissionKnown known({required bool successful}) => OZSubmissionKnown(
+    'dd' * 32,
+    GetTransactionResponse(<String, dynamic>{})
+      ..status = successful
+          ? GetTransactionResponse.STATUS_SUCCESS
+          : GetTransactionResponse.STATUS_FAILED,
+  );
+
+  Future<OZAddPasskeySignerResult> add({int contextRuleId = ruleId}) =>
+      OZSignerManager(
+        kit,
+      ).addNewPasskeySigner(contextRuleId: contextRuleId, userName: 'user');
+
+  Future<OZStoredCredential> confirm({
+    String? credentialId,
+    int? contextRuleId,
+  }) => OZSignerManager(kit).confirmPasskeySigner(
+    credentialId: credentialId ?? addedIdB64,
+    contextRuleId: contextRuleId,
+  );
 }
 
 void main() {
@@ -614,20 +806,16 @@ void main() {
         expect(txOps.submitCalls, isEmpty);
       },
     );
+  });
 
-    test(
-      'addNewPasskeySigner_noWebAuthnProvider_throwsWebAuthnNotSupported',
-      () async {
-        final h = _buildHarness();
-        final mgr = OZSignerManager(h.kit);
-        // Kit config has no webauthnProvider (default null).
+  group('OZSignerManager.addNewPasskeySigner WebAuthn provider', () {
+    test('a kit without a provider is refused before the ceremony', () async {
+      final h = _PasskeyHarness();
+      h.kit.replaceConfig(h.kit.config.copyWith(setWebauthnProvider: true));
 
-        await expectLater(
-          () => mgr.addNewPasskeySigner(contextRuleId: 0, userName: 'user'),
-          throwsA(isA<WebAuthnNotSupported>()),
-        );
-      },
-    );
+      await expectLater(h.add(), throwsA(isA<WebAuthnNotSupported>()));
+      expect(h.ruleReads, isEmpty);
+    });
 
     for (final error in [
       WebAuthnException.registrationFailed('simulated failure'),
@@ -635,30 +823,14 @@ void main() {
       Exception('provider failed'),
     ]) {
       test(
-        'addNewPasskeySigner_provider_${error.runtimeType}${error is WebAuthnException ? '' : '_guard'}',
+        'a ${error.runtimeType} from the ceremony '
+        '${error is WebAuthnException ? 'passes through' : 'is wrapped'}',
         () async {
-          final webauthn = RecordingWebAuthnProvider();
-          webauthn.registerResponses.add(error);
-
-          final kit = FakePipelineKit(
-            config: OZSmartAccountConfig(
-              rpcUrl: 'https://soroban-testnet.stellar.org',
-              networkPassphrase: Network.TESTNET.networkPassphrase,
-              accountWasmHash:
-                  '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
-              webauthnVerifierAddress:
-                  'CDCYWK73YTYFJZZSJ5V7EDFNHYBG4QN3VUNG2IGD27KJDDPNCZKBCBXK',
-              webauthnProvider: webauthn,
-            ),
-          );
-          kit.setConnected(
-            credentialId: _credentialIdB64,
-            contractId: _validContractId,
-          );
-          final mgr = OZSignerManager(kit);
+          final h = _PasskeyHarness();
+          h.webauthn.registerResponses.add(error);
 
           await expectLater(
-            () => mgr.addNewPasskeySigner(contextRuleId: 0, userName: 'user'),
+            h.add(),
             throwsA(
               error is WebAuthnException
                   ? same(error)
@@ -669,9 +841,632 @@ void main() {
                     ),
             ),
           );
+          expect(h.added, isNull);
         },
       );
     }
+
+    test('a resolveContextRuleIds callback reaches the submission', () async {
+      final h = _PasskeyHarness();
+      h.register();
+      h.report(h.known(successful: true), success: true);
+      h.queueAddedRule();
+      Future<List<int>> callback(
+        XdrSorobanAuthorizationEntry entry,
+        int index,
+      ) async => <int>[42];
+
+      final result = await OZSignerManager(h.kit).addNewPasskeySigner(
+        contextRuleId: _PasskeyHarness.ruleId,
+        userName: 'alice',
+        resolveContextRuleIds: callback,
+      );
+
+      expect(result.credentialId, _PasskeyHarness.addedIdB64);
+      expect(result.publicKey, _PasskeyHarness.addedKey);
+      expect(result.transactionResult.success, isTrue);
+      expect(h.txOps.submitCalls.single.resolveContextRuleIds, same(callback));
+      expect(h.webauthn.registerCalls.single.userName, 'alice');
+    });
+  });
+
+  group('OZSignerManager.addNewPasskeySigner checks before the ceremony', () {
+    test(
+      'a connection without passkey is refused, naming addPasskey',
+      () async {
+        final h = _PasskeyHarness();
+        await h.kit.setHeadlessConnectedState(contractId: h.wallet.contractId);
+
+        await expectLater(
+          h.add(),
+          throwsA(
+            isA<SmartAccountInvalidInput>().having(
+              (e) => e.message,
+              'message',
+              contains('On a connection without passkey, addPasskey'),
+            ),
+          ),
+        );
+        expect(h.webauthn.registerCalls, isEmpty);
+      },
+    );
+
+    test('a connected passkey without this device\'s approval of the wallet '
+        'is refused, naming confirmPasskeySigner', () async {
+      final approved = _PasskeyHarness.fixedWallet.approvedRecord();
+      final cases = <String, OZStoredCredential?>{
+        'no record': null,
+        'unapproved record': approved.copyWith(
+          deploymentStatus: OZCredentialDeploymentStatus.pending,
+        ),
+        'approval of another wallet': approved.copyWith(
+          contractId: _validContractId,
+        ),
+      };
+      for (final entry in cases.entries) {
+        final h = _PasskeyHarness(
+          connectedRecord: entry.value,
+          noRecord: entry.value == null,
+        );
+
+        await expectLater(
+          h.add(),
+          throwsA(
+            isA<SmartAccountWalletOwnershipUnverified>().having(
+              (e) => e.message,
+              'message',
+              contains('confirmPasskeySigner'),
+            ),
+          ),
+          reason: entry.key,
+        );
+        expect(h.webauthn.registerCalls, isEmpty, reason: entry.key);
+      }
+    });
+
+    test('a missing context rule is refused before the ceremony', () async {
+      final h = _PasskeyHarness();
+
+      await expectLater(
+        h.add(contextRuleId: 4),
+        throwsA(
+          isA<SmartAccountInvalidInput>().having(
+            (e) => e.message,
+            'message',
+            contains('Context rule 4 does not exist'),
+          ),
+        ),
+      );
+      expect(h.webauthn.registerCalls, isEmpty);
+    });
+
+    test('a failed rule read other than a missing rule throws before the '
+        'ceremony', () async {
+      final h = _PasskeyHarness();
+      h.ruleReadFailure = 'HostError: Error(WasmVm, InvalidAction)';
+
+      await expectLater(
+        h.add(),
+        throwsA(isA<SmartAccountTransactionSimulationFailed>()),
+      );
+      expect(h.webauthn.registerCalls, isEmpty);
+    });
+  });
+
+  group('OZSignerManager.addNewPasskeySigner records the addition', () {
+    test(
+      'a registered key off the curve is refused without a record',
+      () async {
+        final h = _PasskeyHarness();
+        h.register(
+          publicKey: Uint8List.fromList(p256GeneratorPublicKey())..[64] ^= 1,
+        );
+
+        await expectLater(h.add(), throwsA(isA<SmartAccountInvalidInput>()));
+        expect(h.credentials.peek(_PasskeyHarness.addedIdB64), isNull);
+        expect(h.txOps.submitCalls, isEmpty);
+      },
+    );
+
+    test('a passkey with an approved record is refused', () async {
+      final h = _PasskeyHarness();
+      h.register();
+      h.credentials.inject(
+        h.marker().copyWith(
+          deploymentStatus: OZCredentialDeploymentStatus.deployed,
+        ),
+      );
+
+      await expectLater(
+        h.add(),
+        throwsA(isA<SmartAccountCredentialAlreadyExists>()),
+      );
+      expect(h.txOps.submitCalls, isEmpty);
+    });
+
+    test('the addition marker is stored before the hash, the hash before the '
+        'outcome', () async {
+      final h = _PasskeyHarness();
+      h.register();
+      final created = <OZSmartAccountEventCredentialCreated>[];
+      h.kit.events.on<OZSmartAccountEventCredentialCreated>(created.add);
+      OZStoredCredential? beforeHash;
+      OZStoredCredential? afterHash;
+      h.txOps.onSubmit = (invocation) async {
+        beforeHash = h.added;
+        await invocation.onSubmitted!('aa' * 32);
+        afterHash = h.added;
+        invocation.onOutcome!(
+          OZSubmissionUncertain(
+            'aa' * 32,
+            SmartAccountTransactionException.timeout(),
+          ),
+        );
+      };
+
+      await h.add();
+
+      expect(beforeHash, h.marker());
+      expect(created.single.credential, h.marker());
+      expect(
+        afterHash,
+        h.marker().copyWith(deploymentTransactionHash: 'aa' * 32),
+      );
+      expect(h.txOps.submitCalls.single.mutationIntent, OZMutationIntent.admin);
+    });
+
+    test('a failed record write keeps the submission result', () async {
+      final h = _PasskeyHarness();
+      h.register();
+      h.txOps.onSubmit = (invocation) async {
+        h.credentials.saveRecordError = Exception('disk full');
+        await invocation.onSubmitted!('aa' * 32);
+        invocation.onOutcome!(
+          OZSubmissionNotSent(
+            SmartAccountTransactionException.submissionFailed('refused'),
+          ),
+        );
+      };
+      h.txOps.submitDefault = const OZTransactionResult(success: false);
+
+      expect((await h.add()).transactionResult.success, isFalse);
+      expect(h.added, h.marker());
+    });
+
+    test('an error before the transaction left the device marks the record '
+        'failed and throws', () async {
+      final h = _PasskeyHarness();
+      h.register();
+      final failure = SmartAccountTransactionException.signingFailed(
+        'prompt dismissed',
+      );
+      h.txOps.onSubmit = (_) async => throw failure;
+
+      await expectLater(h.add(), throwsA(same(failure)));
+      expect(
+        h.added,
+        h.marker().copyWith(
+          deploymentStatus: OZCredentialDeploymentStatus.failed,
+          deploymentError: failure.message,
+        ),
+      );
+    });
+
+    test('a refused transaction marks the record failed and returns the '
+        'result', () async {
+      final h = _PasskeyHarness();
+      h.register();
+      final refusal = SmartAccountTransactionException.submissionFailed(
+        'Transaction rejected by network',
+      );
+      h.report(OZSubmissionNotSent(refusal), success: false);
+
+      final result = await h.add();
+
+      expect(result.transactionResult.success, isFalse);
+      expect(
+        h.added,
+        h.marker().copyWith(
+          deploymentStatus: OZCredentialDeploymentStatus.failed,
+          deploymentError: refusal.message,
+        ),
+      );
+    });
+
+    test('an unknown outcome leaves the record pending, also when the '
+        'submission throws', () async {
+      for (final thrown in [false, true]) {
+        final h = _PasskeyHarness();
+        h.register();
+        final timeout = SmartAccountTransactionException.timeout();
+        h.txOps.onSubmit = (invocation) async {
+          await invocation.onSubmitted!('bb' * 32);
+          invocation.onOutcome!(OZSubmissionUncertain('bb' * 32, timeout));
+          if (thrown) throw timeout;
+        };
+        h.txOps.submitDefault = const OZTransactionResult(success: false);
+
+        if (thrown) {
+          await expectLater(h.add(), throwsA(same(timeout)));
+        } else {
+          expect((await h.add()).transactionResult.success, isFalse);
+        }
+        expect(
+          h.added,
+          h.marker().copyWith(deploymentTransactionHash: 'bb' * 32),
+          reason: 'thrown: $thrown',
+        );
+        expect(h.rpc.simulateCalls, isEmpty, reason: 'thrown: $thrown');
+      }
+    });
+
+    test('with selected signers the multi-signer pipeline reports the hash '
+        'and the outcome', () async {
+      final h = _PasskeyHarness();
+      h.register();
+      final multi = MockOZMultiSignerManager(h.kit)
+        ..onSubmit = (invocation) async {
+          await invocation.onSubmitted!('ee' * 32);
+          invocation.onOutcome!(
+            OZSubmissionUncertain(
+              'ee' * 32,
+              SmartAccountTransactionException.timeout(),
+            ),
+          );
+        };
+      h.kit.setMultiSignerManager(multi);
+
+      await OZSignerManager(h.kit).addNewPasskeySigner(
+        contextRuleId: _PasskeyHarness.ruleId,
+        userName: 'user',
+        selectedSigners: [
+          OZSelectedSignerPasskey(keyData: h.addedSigner.keyData),
+        ],
+      );
+
+      expect(
+        multi.submitWithMultipleSignersCalls.single.mutationIntent,
+        OZMutationIntent.admin,
+      );
+      expect(
+        h.added,
+        h.marker().copyWith(deploymentTransactionHash: 'ee' * 32),
+      );
+    });
+
+    test('a known outcome approves the record when the rule holds the '
+        'passkey, also after a failed transaction', () async {
+      for (final successful in [true, false]) {
+        final h = _PasskeyHarness();
+        h.register();
+        h.report(h.known(successful: successful), success: successful);
+        h.queueAddedRule();
+
+        await h.add();
+
+        expect(
+          h.added,
+          h.marker().copyWith(
+            deploymentStatus: OZCredentialDeploymentStatus.deployed,
+          ),
+          reason: 'successful: $successful',
+        );
+        expect(
+          simulatedInvocation(
+            h.rpc.simulateCalls.single,
+          ).args.single.u32!.uint32,
+          _PasskeyHarness.ruleId,
+        );
+      }
+    });
+
+    test('a known outcome without the passkey in the rule leaves the record '
+        'pending after success and marks it failed after a failure', () async {
+      for (final successful in [true, false]) {
+        final h = _PasskeyHarness();
+        h.register();
+        final known = h.known(successful: successful);
+        h.report(known, success: successful);
+        h.rpc.simulateResponses.add(
+          simulationFailing('HostError: Error(Contract, #3000)'),
+        );
+
+        await h.add();
+
+        expect(
+          h.added,
+          successful
+              ? h.marker()
+              : h.marker().copyWith(
+                  deploymentStatus: OZCredentialDeploymentStatus.failed,
+                  deploymentError:
+                      'The transaction ${known.hash} that adds the passkey '
+                      'failed.',
+                ),
+          reason: 'successful: $successful',
+        );
+      }
+    });
+
+    test('a failed rule read after a known outcome throws and leaves the '
+        'record pending', () async {
+      final h = _PasskeyHarness();
+      h.register();
+      h.report(h.known(successful: true), success: true);
+      h.rpc.simulateResponses.add(
+        simulationFailing('HostError: Error(WasmVm, InvalidAction)'),
+      );
+
+      await expectLater(
+        h.add(),
+        throwsA(isA<SmartAccountTransactionSimulationFailed>()),
+      );
+      expect(h.added, h.marker());
+    });
+  });
+
+  group('OZSignerManager.confirmPasskeySigner', () {
+    test('a connection without passkey is refused', () async {
+      final h = _PasskeyHarness();
+      await h.kit.setHeadlessConnectedState(contractId: h.wallet.contractId);
+
+      await expectLater(
+        h.confirm(),
+        throwsA(
+          isA<SmartAccountInvalidInput>().having(
+            (e) => e.message,
+            'message',
+            'Invalid input for credentialId: confirmPasskeySigner needs a '
+                'wallet connected with a passkey.',
+          ),
+        ),
+      );
+    });
+
+    test('a connected passkey without this device\'s approval of the wallet '
+        'is refused, naming no confirmation method', () async {
+      final h = _PasskeyHarness(noRecord: true);
+
+      await expectLater(
+        h.confirm(),
+        throwsA(
+          isA<SmartAccountWalletOwnershipUnverified>().having(
+            (e) => e.message,
+            'message',
+            isNot(contains('confirmPasskeySigner')),
+          ),
+        ),
+      );
+      expect(h.ruleReads, isEmpty);
+    });
+
+    test(
+      'a kit without a WebAuthn provider is refused before any read',
+      () async {
+        final h = _PasskeyHarness();
+        h.kit.replaceConfig(h.kit.config.copyWith(setWebauthnProvider: true));
+
+        await expectLater(h.confirm(), throwsA(isA<WebAuthnNotSupported>()));
+        expect(h.ruleReads, isEmpty);
+      },
+    );
+
+    test('the birth signer\'s passkey is refused', () async {
+      final h = _PasskeyHarness();
+
+      await expectLater(
+        h.confirm(credentialId: h.wallet.credentialIdB64),
+        throwsA(
+          isA<SmartAccountInvalidInput>().having(
+            (e) => e.message,
+            'message',
+            contains('is the birth signer'),
+          ),
+        ),
+      );
+      expect(h.ruleReads, isEmpty);
+    });
+
+    test('confirms the passkey of the lowest unexpired rule that holds it once '
+        'and saves the approved record', () async {
+      final h = _PasskeyHarness();
+      h.rules[1] = h.ruleWith(id: 1, signers: [h.addedSigner]);
+      h.rules[2] = h.ruleWith(id: 2, signers: [h.addedSigner]);
+      h.rules[3] = h.ruleWith(id: 3, signers: [h.addedSigner]);
+      final existing = OZStoredCredential(
+        credentialId: _PasskeyHarness.addedIdB64,
+        publicKey: p256GeneratorPublicKey(),
+        contractId: _validContractId,
+        nickname: 'laptop',
+        transports: const ['usb'],
+        deploymentStatus: OZCredentialDeploymentStatus.failed,
+        deploymentError: 'old',
+        deploymentTransactionHash: 'cc' * 32,
+      );
+      h.credentials.inject(existing);
+      // Rule 1 expired since the scan; rule 2 holds the passkey.
+      h.rpc.simulateResponses.add(
+        simulationReturning(
+          h.ruleWith(id: 1, signers: [h.addedSigner], validUntil: 999),
+        ),
+      );
+      h.rpc.simulateResponses.add(simulationReturning(h.rules[2]!));
+      h.wallet.queueVerifier(h.rpc);
+      h.queueAssertion();
+
+      final confirmed = await h.confirm();
+
+      final expected = OZStoredCredential(
+        credentialId: _PasskeyHarness.addedIdB64,
+        publicKey: _PasskeyHarness.addedKey,
+        contractId: h.wallet.contractId,
+        nickname: 'laptop',
+        transports: const ['usb'],
+        deploymentStatus: OZCredentialDeploymentStatus.deployed,
+        contextRuleId: 2,
+        birthWasmHash: fakeKitWasmHash,
+        createdAt: existing.createdAt,
+      );
+      expect(confirmed, expected);
+      expect(h.added, expected);
+      expect(h.ruleReads, ['count', 0, 1, 2, 3]);
+      expect(
+        [
+          for (final call in h.rpc.simulateCalls.take(2))
+            simulatedInvocation(call).args.single.u32!.uint32,
+        ],
+        [1, 2],
+      );
+      final allowed = h.webauthn.authenticateCalls.single.allowCredentials!;
+      expect(allowed.single.id, _PasskeyHarness.addedId);
+      expect(allowed.single.transports, ['usb']);
+      expect(
+        simulatedInvocation(h.rpc.simulateCalls.last).args[1].bytes!.sCBytes,
+        h.addedSigner.keyData,
+      );
+    });
+
+    test('a named rule is the only rule read', () async {
+      final h = _PasskeyHarness();
+      h.rules[5] = h.ruleWith(id: 5, signers: [h.addedSigner]);
+      h.rpc.simulateResponses.add(simulationReturning(h.rules[5]!));
+      h.wallet.queueVerifier(h.rpc);
+      h.queueAssertion();
+
+      expect((await h.confirm(contextRuleId: 5)).contextRuleId, 5);
+      expect(h.ruleReads, [5]);
+    });
+
+    test(
+      'a passkey no unexpired rule holds exactly once is not found',
+      () async {
+        final duplicate = <String, void Function(_PasskeyHarness)>{
+          'no signer': (h) {},
+          'held twice': (h) {
+            h.rules[1] = h.ruleWith(
+              id: 1,
+              signers: [h.addedSigner, h.addedSigner],
+            );
+            h.rpc.simulateResponses.add(simulationReturning(h.rules[1]!));
+          },
+        };
+        for (final entry in duplicate.entries) {
+          final h = _PasskeyHarness();
+          entry.value(h);
+
+          await expectLater(
+            h.confirm(),
+            throwsA(
+              isA<SmartAccountSignerNotFound>().having(
+                (e) => e.message,
+                'message',
+                isNot(contains('Raise maxContextRuleScanId')),
+              ),
+            ),
+            reason: entry.key,
+          );
+          expect(h.webauthn.authenticateCalls, isEmpty, reason: entry.key);
+        }
+      },
+    );
+
+    test('a named rule that does not exist gives not found', () async {
+      final h = _PasskeyHarness();
+
+      await expectLater(
+        h.confirm(contextRuleId: 9),
+        throwsA(isA<SmartAccountSignerNotFound>()),
+      );
+      expect(h.ruleReads, [9]);
+    });
+
+    test('names the scan bound when the wallet holds more rules than the scan '
+        'read', () async {
+      final h = _PasskeyHarness();
+      h.ruleCount = 3;
+
+      await expectLater(
+        h.confirm(),
+        throwsA(
+          isA<SmartAccountSignerNotFound>().having(
+            (e) => e.message,
+            'message',
+            contains('maxContextRuleScanId'),
+          ),
+        ),
+      );
+    });
+
+    test(
+      'several distinct signers with the credential ID are refused',
+      () async {
+        final h = _PasskeyHarness();
+        final other = OZExternalSigner(
+          fakeKitVerifier,
+          Uint8List.fromList([
+            ...(Uint8List.fromList(p256GeneratorPublicKey())..[64] ^= 1),
+            ..._PasskeyHarness.addedId,
+          ]),
+        );
+        h.rules[1] = h.ruleWith(id: 1, signers: [h.addedSigner, other]);
+
+        await expectLater(
+          h.confirm(),
+          throwsA(
+            isA<SmartAccountInvalidInput>().having(
+              (e) => e.message,
+              'message',
+              contains('2 distinct signers'),
+            ),
+          ),
+        );
+      },
+    );
+
+    test('a signer with a key off the curve or of another verifier is '
+        'refused', () async {
+      final cases = <String, OZExternalSigner>{
+        'key off the curve': OZExternalSigner(
+          fakeKitVerifier,
+          Uint8List.fromList([
+            ...(Uint8List.fromList(p256GeneratorPublicKey())..[64] ^= 1),
+            ..._PasskeyHarness.addedId,
+          ]),
+        ),
+        'another verifier': OZExternalSigner(
+          _verifierContract,
+          Uint8List.fromList([
+            ...p256GeneratorPublicKey(),
+            ..._PasskeyHarness.addedId,
+          ]),
+        ),
+      };
+      for (final entry in cases.entries) {
+        final h = _PasskeyHarness();
+        h.rules[1] = h.ruleWith(id: 1, signers: [entry.value]);
+
+        await expectLater(
+          h.confirm(),
+          throwsA(isA<SmartAccountInvalidInput>()),
+          reason: entry.key,
+        );
+        expect(h.rpc.simulateCalls, isEmpty, reason: entry.key);
+      }
+    });
+
+    test('a refused assertion saves nothing', () async {
+      final h = _PasskeyHarness();
+      h.rules[1] = h.ruleWith(id: 1, signers: [h.addedSigner]);
+      h.rpc.simulateResponses.add(simulationReturning(h.rules[1]!));
+      h.wallet.queueVerifier(h.rpc, verified: false);
+      h.queueAssertion();
+
+      await expectLater(
+        h.confirm(),
+        throwsA(isA<SmartAccountWalletOwnershipUnverified>()),
+      );
+      expect(h.added, isNull);
+    });
   });
 
   group('OZAddPasskeySignerResult equality and hashCode', () {
@@ -698,65 +1493,6 @@ void main() {
       expect(a.hashCode, equals(b.hashCode));
       expect(a == c, isFalse);
       expect(a.toString(), contains('cred-1'));
-    });
-  });
-
-  group('OZSignerManager.addNewPasskeySigner success path', () {
-    test('successfulRegistration_returnsAddPasskeySignerResult', () async {
-      final credIdBytes = Uint8List.fromList(<int>[1, 2, 3, 4, 5]);
-      final pubKey = Uint8List(65);
-      pubKey[0] = 0x04;
-      for (var i = 1; i < 65; i++) pubKey[i] = i & 0xFF;
-
-      final regResult = WebAuthnRegistrationResult(
-        credentialId: credIdBytes,
-        publicKey: pubKey,
-        attestationObject: Uint8List.fromList(<int>[0xAA, 0xBB]),
-        transports: <String>['internal'],
-        deviceType: 'multiDevice',
-        backedUp: true,
-      );
-
-      final webauthn = RecordingWebAuthnProvider();
-      webauthn.registerResponses.add(regResult);
-
-      final kit = FakePipelineKit(
-        config: OZSmartAccountConfig(
-          rpcUrl: 'https://soroban-testnet.stellar.org',
-          networkPassphrase: Network.TESTNET.networkPassphrase,
-          accountWasmHash:
-              '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
-          webauthnVerifierAddress:
-              'CDCYWK73YTYFJZZSJ5V7EDFNHYBG4QN3VUNG2IGD27KJDDPNCZKBCBXK',
-          webauthnProvider: webauthn,
-        ),
-      );
-      kit.setConnected(
-        credentialId: _credentialIdB64,
-        contractId: _validContractId,
-      );
-
-      final txOps = MockOZTransactionOperations(kit);
-      kit.setTransactionOperations(txOps);
-
-      Future<List<int>> callback(
-        XdrSorobanAuthorizationEntry entry,
-        int index,
-      ) async => <int>[42];
-      final mgr = OZSignerManager(kit);
-      final result = await mgr.addNewPasskeySigner(
-        contextRuleId: 0,
-        userName: 'alice',
-        resolveContextRuleIds: callback,
-      );
-
-      expect(result.publicKey.length, 65);
-      expect(result.publicKey[0], 0x04);
-      expect(result.transactionResult.success, isTrue);
-      // Verify a CredentialCreated event was emitted.
-      expect(txOps.submitCalls, hasLength(1));
-      expect(txOps.submitCalls.single.mutationIntent, OZMutationIntent.admin);
-      expect(txOps.submitCalls.single.resolveContextRuleIds, same(callback));
     });
   });
 

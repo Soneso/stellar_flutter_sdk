@@ -276,6 +276,18 @@ class FakePipelineKit implements OZSmartAccountWalletKitInterface {
   }
 
   @override
+  Future<void> endConnection() async {
+    final endedContractId = _connectedContractId;
+    _connectedCredentialId = null;
+    _connectedContractId = null;
+    if (endedContractId != null) {
+      _events.emit(
+        OZSmartAccountEventWalletDisconnected(contractId: endedContractId),
+      );
+    }
+  }
+
+  @override
   OZTransactionOperations get transactionOperations => _transactionOperations;
 
   @override
@@ -455,6 +467,9 @@ class StubContextRuleManager implements OZContextRuleManagerInterface {
 
   @override
   Future<List<XdrSCVal>> getAllContextRules({int? maxScanId}) async => allRules;
+
+  @override
+  Future<int> getContextRulesCount() async => allRules.length;
 
   @override
   Future<XdrSCVal> getContextRule(int id) async {
@@ -887,6 +902,12 @@ GetLedgerEntriesResponse rawWalletInstanceLedgerEntries(
     ]
     ..latestLedger = latestLedger;
 }
+
+/// The answer to an instance read that finds no contract, at [latestLedger].
+GetLedgerEntriesResponse noLedgerEntries({int latestLedger = 1000}) =>
+    GetLedgerEntriesResponse(<String, dynamic>{})
+      ..entries = const <LedgerEntry>[]
+      ..latestLedger = latestLedger;
 
 /// The error the SDK's decoder throws for [entryXdr] as ledger entry data.
 /// Throws [StateError] when [entryXdr] decodes.
@@ -1572,6 +1593,13 @@ Map<String, Object?> indexerCandidate(
   'collision': false,
   'incomplete': false,
 };
+
+/// The contract call a simulation [request] makes.
+XdrInvokeContractArgs simulatedInvocation(SimulateTransactionRequest request) =>
+    (request.transaction.operations.single as InvokeHostFunctionOperation)
+        .function
+        .toXdr()
+        .invokeContract!;
 
 /// A context rule as `get_context_rule` returns it.
 XdrSCVal contextRuleScVal({
