@@ -482,6 +482,89 @@ void main() {
       expect(await adapter.getSession(), isNull);
     });
 
+    test('test_new_statuses_and_record_fields_round_trip', () async {
+      final adapter = newAdapter();
+      for (final status in [
+        OZCredentialDeploymentStatus.deployed,
+        OZCredentialDeploymentStatus.occupied,
+      ]) {
+        final cred = _credential(contractId: 'X').copyWith(
+          deploymentStatus: status,
+          contextRuleId: 6,
+          birthWasmHash: 'ab' * 32,
+        );
+        await adapter.save(cred);
+        expect(await adapter.get(cred.credentialId), cred);
+        expect(await adapter.getByContract('X'), [cred]);
+      }
+    });
+
+    test('test_expired_session_returned_and_kept', () async {
+      final adapter = newAdapter();
+      final expired = _session(connectedAt: 0, expiresAt: 1);
+      await adapter.saveSession(expired);
+      expect(await adapter.getSession(), expired);
+      expect(await adapter.getSession(), expired);
+    });
+
+    test('test_corrupted_records_throw_typed_read_failure', () async {
+      final adapter = newAdapter();
+      await adapter.save(_credential(credentialId: 'good', contractId: 'X'));
+      await adapter.saveSession(_session());
+      final db = fakeFactory.databases['unit_test_db']!;
+      db.stores['credentials']!.put(
+        JSObject()
+          ..setProperty('credentialId'.toJS, 'bad'.toJS)
+          ..setProperty('contractId'.toJS, 'X'.toJS)
+          ..setProperty('deploymentStatus'.toJS, 'not_a_status'.toJS),
+      );
+      db.stores['sessions']!.put(
+        JSObject()..setProperty('key'.toJS, 'current'.toJS),
+      );
+      final corruptCredential = throwsA(
+        isA<SmartAccountStorageReadFailed>().having(
+          (e) => e.message,
+          'message',
+          contains('credential'),
+        ),
+      );
+      await expectLater(adapter.get('bad'), corruptCredential);
+      await expectLater(adapter.getAll(), corruptCredential);
+      await expectLater(adapter.getByContract('X'), corruptCredential);
+      await expectLater(
+        adapter.update('bad', const OZStoredCredentialUpdate(nickname: 'n')),
+        corruptCredential,
+      );
+      await expectLater(
+        adapter.getSession(),
+        throwsA(isA<SmartAccountStorageReadFailed>()),
+      );
+      await adapter.clear();
+      expect(await adapter.getAll(), isEmpty);
+      expect(await adapter.getSession(), isNull);
+    });
+
+    test(
+      'test_new_record_fields_of_a_wrong_type_throw_typed_read_failure',
+      () async {
+        final adapter = newAdapter();
+        await adapter.save(_credential(credentialId: 'rule'));
+        await adapter.save(_credential(credentialId: 'hash'));
+        final store =
+            fakeFactory.databases['unit_test_db']!.stores['credentials']!;
+        store.get('rule')!.setProperty('contextRuleId'.toJS, '0'.toJS);
+        store.get('hash')!.setProperty('birthWasmHash'.toJS, 7.toJS);
+        await expectLater(
+          adapter.get('rule'),
+          throwsA(isA<SmartAccountStorageReadFailed>()),
+        );
+        await expectLater(
+          adapter.get('hash'),
+          throwsA(isA<SmartAccountStorageReadFailed>()),
+        );
+      },
+    );
+
     test('test_database_open_with_correct_schema_version', () async {
       final adapter = newAdapter(dbName: 'schema_db');
       await adapter.save(_credential());

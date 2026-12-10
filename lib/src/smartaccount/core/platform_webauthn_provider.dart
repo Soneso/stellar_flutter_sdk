@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import 'allow_credential.dart';
 import 'smart_account_errors.dart';
+import 'smart_account_utils.dart';
 import 'web_authn_provider.dart';
 
 /// Method-channel name used by the platform WebAuthn bridge.
@@ -182,6 +183,15 @@ class PlatformWebAuthnProvider implements WebAuthnProvider {
       _codeRegistrationFailed,
     );
     final publicKey = _requireBytes(raw, 'publicKey', _codeRegistrationFailed);
+    // The native plugins return the point; the curve check happens here.
+    try {
+      SmartAccountUtils.requireUncompressedPublicKey(publicKey);
+    } on SmartAccountException catch (e) {
+      throw WebAuthnException.registrationFailed(
+        'Invalid secp256r1 public key in native response: ${e.message}',
+        cause: e,
+      );
+    }
     final attestationObject = _requireBytes(
       raw,
       'attestationObject',

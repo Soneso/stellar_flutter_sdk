@@ -36,18 +36,15 @@ abstract class SmartAccountUtils {
   /// Parses a DER-encoded secp256r1 signature and returns its `(r, s)`
   /// components as [BigInt] values.
   ///
-  /// Validates the full DER structure, strips leading `0x00` padding bytes
-  /// from both components, and enforces secp256r1-specific constraints:
-  ///
-  /// - `r` and `s` must each be at most 32 bytes after stripping.
-  /// - `r` and `s` must not be all-zero (invalid ECDSA values).
-  /// - `r` and `s` must each be strictly less than the curve order.
-  ///
   /// DER format:
-  /// `0x30 [total_len] 0x02 [r_len] [r_bytes] 0x02 [s_len] [s_bytes]`.
+  /// `0x30 [total_len] 0x02 [r_len] [r_bytes] 0x02 [s_len] [s_bytes]`, with
+  /// short-form lengths that span the input exactly. Each integer is
+  /// non-negative and minimally encoded: a leading `0x00` byte only in front
+  /// of a byte with the high bit set. `r` and `s` lie in `[1, n)`, where `n`
+  /// is the curve order.
   ///
   /// Throws [SmartAccountInvalidInput] when the DER structure is malformed or the
-  /// `r`/`s` values violate the secp256r1 constraints.
+  /// `r`/`s` values violate these constraints.
   @internal
   static List<BigInt> parseDerSignature(Uint8List derSignature) {
     if (derSignature.length < 8 || derSignature[0] != 0x30) {
@@ -57,7 +54,7 @@ abstract class SmartAccountUtils {
       );
     }
 
-    final totalLength = derSignature[1] & 0xFF;
+    final totalLength = derSignature[1];
     if (2 + totalLength != derSignature.length) {
       throw SmartAccountValidationException.invalidInput(
         'derSignature',
@@ -66,110 +63,64 @@ abstract class SmartAccountUtils {
       );
     }
 
-    var offset = 2;
-    if (offset + 1 >= derSignature.length || derSignature[offset] != 0x02) {
-      throw SmartAccountValidationException.invalidInput(
-        'derSignature',
-        'Invalid DER signature format: missing r component marker',
-      );
-    }
-
-    final rLength = derSignature[offset + 1] & 0xFF;
-    if (rLength == 0 || offset + 2 + rLength > derSignature.length) {
-      throw SmartAccountValidationException.invalidInput(
-        'derSignature',
-        'Invalid DER signature format: truncated r component',
-      );
-    }
-
-    var r = Uint8List.sublistView(
-      derSignature,
-      offset + 2,
-      offset + 2 + rLength,
-    );
-
-    while (r.length > 1 && r[0] == 0x00) {
-      r = Uint8List.sublistView(r, 1);
-    }
-
-    offset = offset + 2 + rLength;
-    if (offset + 1 >= derSignature.length || derSignature[offset] != 0x02) {
-      throw SmartAccountValidationException.invalidInput(
-        'derSignature',
-        'Invalid DER signature format: missing s component marker',
-      );
-    }
-
-    final sLength = derSignature[offset + 1] & 0xFF;
-    if (sLength == 0 || offset + 2 + sLength > derSignature.length) {
-      throw SmartAccountValidationException.invalidInput(
-        'derSignature',
-        'Invalid DER signature format: truncated s component',
-      );
-    }
-
-    var s = Uint8List.sublistView(
-      derSignature,
-      offset + 2,
-      offset + 2 + sLength,
-    );
-
-    while (s.length > 1 && s[0] == 0x00) {
-      s = Uint8List.sublistView(s, 1);
-    }
-
-    final endOffset = offset + 2 + sLength;
-    if (endOffset != derSignature.length) {
+    final r = _readDerInteger(derSignature, 2, 'r');
+    final s = _readDerInteger(derSignature, r.end, 's');
+    if (s.end != derSignature.length) {
       throw SmartAccountValidationException.invalidInput(
         'derSignature',
         'Invalid DER signature format: trailing bytes after s component',
       );
     }
+    return <BigInt>[r.value, s.value];
+  }
 
-    if (r.length > 32) {
+  /// Reads the DER INTEGER named [component] at [offset] of [der] and returns
+  /// its value and the offset after it.
+  static ({BigInt value, int end}) _readDerInteger(
+    Uint8List der,
+    int offset,
+    String component,
+  ) {
+    if (offset + 1 >= der.length || der[offset] != 0x02) {
       throw SmartAccountValidationException.invalidInput(
         'derSignature',
-        'Invalid DER signature: r component exceeds 32 bytes after '
-            'stripping (${r.length} bytes)',
+        'Invalid DER signature format: missing $component component marker',
       );
     }
-    if (s.length > 32) {
+    final length = der[offset + 1];
+    final start = offset + 2;
+    // 33 bytes: 32 value bytes behind the zero byte that keeps the sign
+    // positive.
+    if (length == 0 || length > 33 || start + length > der.length) {
       throw SmartAccountValidationException.invalidInput(
         'derSignature',
-        'Invalid DER signature: s component exceeds 32 bytes after '
-            'stripping (${s.length} bytes)',
+        'Invalid DER signature format: $component length $length is out of '
+            'range or truncated',
       );
     }
-
-    if (r.length == 1 && r[0] == 0x00) {
+    final bytes = Uint8List.sublistView(der, start, start + length);
+    if (bytes[0] & 0x80 != 0) {
       throw SmartAccountValidationException.invalidInput(
         'derSignature',
-        'Invalid DER signature: r component is zero (invalid ECDSA value)',
+        'Invalid DER signature: $component component is negative',
       );
     }
-    if (s.length == 1 && s[0] == 0x00) {
+    if (bytes.length > 1 && bytes[0] == 0x00 && bytes[1] & 0x80 == 0) {
       throw SmartAccountValidationException.invalidInput(
         'derSignature',
-        'Invalid DER signature: s component is zero (invalid ECDSA value)',
+        'Invalid DER signature: $component component has a non-minimal '
+            'leading zero byte',
       );
     }
-
-    final rBigInt = _bytesToUnsignedBigInteger(r);
-    if (rBigInt >= _curveOrder) {
+    final value = _bytesToUnsignedBigInteger(bytes);
+    if (value == BigInt.zero || value >= _curveOrder) {
       throw SmartAccountValidationException.invalidInput(
         'derSignature',
-        'Invalid DER signature: r component exceeds curve order',
+        'Invalid DER signature: $component component is outside [1, n) of '
+            'the curve order',
       );
     }
-    final sBigInt = _bytesToUnsignedBigInteger(s);
-    if (sBigInt >= _curveOrder) {
-      throw SmartAccountValidationException.invalidInput(
-        'derSignature',
-        'Invalid DER signature: s component exceeds curve order',
-      );
-    }
-
-    return <BigInt>[rBigInt, sBigInt];
+    return (value: value, end: start + length);
   }
 
   /// Normalises a DER-encoded secp256r1 signature to compact format with
@@ -208,89 +159,108 @@ abstract class SmartAccountUtils {
   // Public key extraction
 
   /// Extracts the secp256r1 public key from a WebAuthn registration
-  /// response using multiple fallback strategies.
+  /// response and validates it.
   ///
-  /// The method tries three strategies in order:
+  /// When [publicKey] is non-empty it decides alone: it is either a 65-byte
+  /// uncompressed point (`0x04 || X || Y`) or a DER SubjectPublicKeyInfo of
+  /// a P-256 key, which `getPublicKey()` of the WebAuthn API returns.
+  /// Otherwise the COSE key of the attested credential data is parsed, from
+  /// [authenticatorData] or from the `authData` entry of
+  /// [attestationObject]. Every key is checked to lie on the P-256 curve.
   ///
-  /// 1. **Direct public key**: when [publicKey] is provided, validate it
-  ///    as a 65-byte uncompressed secp256r1 key (`0x04` prefix) and verify
-  ///    the point is on the curve.
-  /// 2. **Authenticator data parsing**: when [authenticatorData] is
-  ///    provided, parse the attested credential data structure to extract
-  ///    `X`/`Y` coordinates from the COSE key.
-  /// 3. **Attestation object pattern matching**: when [attestationObject]
-  ///    is provided, search for the COSE key prefix pattern and extract
-  ///    `X`/`Y` coordinates.
-  ///
-  /// At least one of the three parameters must be non-null. Compressed
-  /// keys (`0x02`/`0x03` prefix) are not supported and cause the method
-  /// to throw immediately rather than fall through to other strategies.
-  ///
-  /// Throws [SmartAccountInvalidInput] when a compressed-key prefix is detected, when
-  /// no extraction source is provided, or when all strategies fail.
+  /// Throws [SmartAccountInvalidInput] when the key has another format or
+  /// curve, a compressed point included, when it is not on the curve, or
+  /// when no source is provided.
   static Uint8List extractPublicKeyFromRegistration({
     Uint8List? publicKey,
     Uint8List? authenticatorData,
     Uint8List? attestationObject,
   }) {
     if (publicKey != null && publicKey.isNotEmpty) {
-      final candidate =
-          publicKey.length > SmartAccountConstants.secp256r1PublicKeySize
-          ? Uint8List.fromList(
-              publicKey.sublist(
-                publicKey.length - SmartAccountConstants.secp256r1PublicKeySize,
-                publicKey.length,
-              ),
-            )
-          : Uint8List.fromList(publicKey);
-
-      if (candidate.length == SmartAccountConstants.secp256r1PublicKeySize &&
-          candidate[0] == SmartAccountConstants.uncompressedPubkeyPrefix) {
-        _validatePointOnCurve(
-          Uint8List.sublistView(candidate, 1, 33),
-          Uint8List.sublistView(candidate, 33, 65),
-        );
-        return candidate;
-      }
-
-      if (candidate[0] == 0x02 || candidate[0] == 0x03) {
-        final prefixHex = candidate[0].toRadixString(16).padLeft(2, '0');
-        throw SmartAccountValidationException.invalidInput(
-          'publicKey',
-          'Compressed secp256r1 key format (prefix 0x$prefixHex) is not '
-              'supported; the platform must provide an uncompressed key '
-              '(0x04 prefix)',
-        );
-      }
-
-      // Non-key data (e.g. CBOR/attestation bytes); fall through to the
-      // remaining strategies.
+      return _parseRegistrationPublicKey(publicKey);
     }
-
     if (authenticatorData != null) {
-      final extracted = extractPublicKeyFromAuthenticatorData(
-        authenticatorData,
-      );
-      if (extracted != null) {
-        return extracted;
-      }
+      return extractPublicKeyFromAuthenticatorData(authenticatorData);
     }
-
     if (attestationObject != null) {
-      return extractPublicKeyFromAttestationObject(attestationObject);
+      final authData =
+          WebAuthnCborParser.extractAuthenticatorDataFromAttestation(
+            attestationObject,
+          );
+      if (authData == null) {
+        throw SmartAccountValidationException.invalidInput(
+          'attestationObject',
+          'The attestation object holds no authenticator data',
+        );
+      }
+      return extractPublicKeyFromAuthenticatorData(authData);
     }
-
     throw SmartAccountValidationException.invalidInput(
       'registration',
-      'Could not extract public key from attestation response: no valid '
+      'Could not extract public key from attestation response: no '
           'publicKey, authenticatorData, or attestationObject provided',
     );
   }
 
-  /// Extracts the secp256r1 public key from WebAuthn authenticator data.
+  static Uint8List _parseRegistrationPublicKey(Uint8List publicKey) {
+    if (publicKey.length == SmartAccountConstants.secp256r1PublicKeySize) {
+      requireUncompressedPublicKey(publicKey);
+      return Uint8List.fromList(publicKey);
+    }
+    final spkiKey = WebAuthnCborParser.extractPublicKeyFromSpki(publicKey);
+    if (spkiKey != null) {
+      requireUncompressedPublicKey(spkiKey);
+      return spkiKey;
+    }
+    if (publicKey[0] == 0x02 || publicKey[0] == 0x03) {
+      final prefixHex = publicKey[0].toRadixString(16).padLeft(2, '0');
+      throw SmartAccountValidationException.invalidInput(
+        'publicKey',
+        'Compressed secp256r1 key format (prefix 0x$prefixHex) is not '
+            'supported; the platform must provide an uncompressed key '
+            '(0x04 prefix)',
+      );
+    }
+    throw SmartAccountValidationException.invalidInput(
+      'publicKey',
+      'A key of ${publicKey.length} bytes is neither a '
+          '${SmartAccountConstants.secp256r1PublicKeySize}-byte uncompressed '
+          'secp256r1 point nor a P-256 SubjectPublicKeyInfo',
+    );
+  }
+
+  /// Checks that [publicKey] is an uncompressed secp256r1 point
+  /// (`0x04 || X || Y`, 65 bytes) on the P-256 curve.
   ///
-  /// Parses the attested credential data structure defined by the WebAuthn
-  /// specification to locate and extract the COSE public key.
+  /// Throws [SmartAccountInvalidInput] naming [field] otherwise.
+  @internal
+  static void requireUncompressedPublicKey(
+    Uint8List publicKey, {
+    String field = 'publicKey',
+  }) {
+    if (publicKey.length != SmartAccountConstants.secp256r1PublicKeySize) {
+      throw SmartAccountValidationException.invalidInput(
+        field,
+        'Expected ${SmartAccountConstants.secp256r1PublicKeySize} bytes, '
+        'got ${publicKey.length}',
+      );
+    }
+    if (publicKey[0] != SmartAccountConstants.uncompressedPubkeyPrefix) {
+      final prefixHex = publicKey[0].toRadixString(16).padLeft(2, '0');
+      throw SmartAccountValidationException.invalidInput(
+        field,
+        'Expected the uncompressed point prefix 0x04, got 0x$prefixHex',
+      );
+    }
+    _validatePointOnCurve(
+      Uint8List.sublistView(publicKey, 1, 33),
+      Uint8List.sublistView(publicKey, 33, 65),
+      field,
+    );
+  }
+
+  /// Extracts the secp256r1 public key from the attested credential data of
+  /// WebAuthn authenticator data.
   ///
   /// The authenticator data layout is:
   ///
@@ -301,74 +271,37 @@ abstract class SmartAccountUtils {
   /// [37..52]  aaguid            (16 bytes) -- if AT flag set
   /// [53..54]  credentialIdLen   (2 bytes, big-endian) -- if AT flag set
   /// [55..55+N-1] credentialId   (N bytes) -- if AT flag set
-  /// [55+N..]  COSE public key   (variable) -- if AT flag set
+  /// [55+N..]  COSE public key   (CBOR map) -- if AT flag set
   /// ```
   ///
-  /// The COSE ES256 key prefix is
-  /// `[0xA5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]`,
-  /// followed by 32 bytes of `X`, then `[0x22, 0x58, 0x20]`, then 32 bytes
-  /// of `Y`.
+  /// The COSE key is read as a CBOR map; its `-2` and `-3` entries hold the
+  /// 32-byte `X` and `Y` coordinates.
   ///
-  /// Returns the 65-byte uncompressed public key or `null` when the data
-  /// is too short, when the `AT` flag is not set, or when the COSE prefix
-  /// does not match. Throws [SmartAccountInvalidInput] when the `Y` marker is
-  /// malformed or when the extracted point is not on the secp256r1 curve.
+  /// Throws [SmartAccountInvalidInput] when the `AT` flag is not set, when
+  /// the data is too short, when the COSE key holds no 32-byte coordinates,
+  /// or when the point is not on the secp256r1 curve.
   @internal
-  static Uint8List? extractPublicKeyFromAuthenticatorData(
+  static Uint8List extractPublicKeyFromAuthenticatorData(
     Uint8List authenticatorData,
   ) {
-    if (authenticatorData.length < 55) {
-      return null;
+    const headerSize = WebAuthnCborParser.attestedCredDataHeaderSize;
+    // 0x40 is the AT flag: attested credential data follows the header.
+    if (authenticatorData.length < headerSize ||
+        authenticatorData[WebAuthnCborParser.flagsOffset] & 0x40 == 0) {
+      throw SmartAccountValidationException.invalidInput(
+        'authenticatorData',
+        'The authenticator data holds no attested credential data',
+      );
     }
-
-    final flags = authenticatorData[32] & 0xFF;
-    if ((flags & 0x40) == 0) {
-      return null;
-    }
-
     final credentialIdLength =
-        ((authenticatorData[53] & 0xFF) << 8) | (authenticatorData[54] & 0xFF);
-
-    final coseKeyStart = 55 + credentialIdLength;
-
-    final expectedCosePrefix = Uint8List.fromList(<int>[
-      0xA5,
-      0x01,
-      0x02,
-      0x03,
-      0x26,
-      0x20,
-      0x01,
-      0x21,
-      0x58,
-      0x20,
-    ]);
-
-    if (authenticatorData.length < coseKeyStart + 10) {
-      return null;
-    }
-    final actualPrefix = Uint8List.sublistView(
-      authenticatorData,
-      coseKeyStart,
-      coseKeyStart + 10,
-    );
-    if (!_byteListEquals(actualPrefix, expectedCosePrefix)) {
-      return null;
-    }
-
-    // Full-key length guard. Returns null (not throw) so the public method
-    // falls through to the attestation-object strategy when the buffer is
-    // truncated after the prefix but before the complete key.
-    final fullKeyRequiredLength = coseKeyStart + 10 + 32 + 3 + 32;
-    if (authenticatorData.length < fullKeyRequiredLength) {
-      return null;
-    }
-
-    // All structural gates passed — delegate parsing to WebAuthnCborParser,
-    // which handles CBOR map iteration (order-tolerant) and a strict pattern
-    // fallback (validates the [0x22, 0x58, 0x20] Y-coordinate separator).
-    final coseKeySlice = Uint8List.sublistView(authenticatorData, coseKeyStart);
-    final key = WebAuthnCborParser.extractPublicKeyFromCoseKey(coseKeySlice);
+        (authenticatorData[headerSize - 2] << 8) |
+        authenticatorData[headerSize - 1];
+    final coseKeyStart = headerSize + credentialIdLength;
+    final key = coseKeyStart < authenticatorData.length
+        ? WebAuthnCborParser.extractPublicKeyFromCoseKey(
+            Uint8List.sublistView(authenticatorData, coseKeyStart),
+          )
+        : null;
     if (key == null) {
       throw SmartAccountValidationException.invalidInput(
         'authenticatorData',
@@ -376,68 +309,7 @@ abstract class SmartAccountUtils {
             'coordinates from authenticator data',
       );
     }
-
-    _validatePointOnCurve(
-      Uint8List.sublistView(key, 1, 33),
-      Uint8List.sublistView(key, 33, 65),
-    );
-    return key;
-  }
-
-  /// Extracts the secp256r1 public key from a raw WebAuthn attestation
-  /// object.
-  ///
-  /// Pattern-matches the 10-byte COSE key prefix in raw attestation data
-  /// and extracts the `X`/`Y` coordinates of the public key. Returns the
-  /// 65-byte uncompressed public key (`0x04` prefix + `X` + `Y`).
-  ///
-  /// Throws [SmartAccountInvalidInput] when the COSE prefix is not found, when there
-  /// is insufficient data after the prefix, when the `Y` marker does not
-  /// match `[0x22, 0x58, 0x20]`, or when the extracted point is not on
-  /// the secp256r1 curve.
-  @internal
-  static Uint8List extractPublicKeyFromAttestationObject(
-    Uint8List attestationObject,
-  ) {
-    final prefix = Uint8List.fromList(<int>[
-      0xA5,
-      0x01,
-      0x02,
-      0x03,
-      0x26,
-      0x20,
-      0x01,
-      0x21,
-      0x58,
-      0x20,
-    ]);
-
-    final prefixIndex = findSubarray(attestationObject, prefix);
-    if (prefixIndex < 0) {
-      throw SmartAccountValidationException.invalidInput(
-        'attestationObject',
-        'COSE key prefix not found in attestation',
-      );
-    }
-
-    // Prefix present; delegate full parsing to WebAuthnCborParser. Its pattern
-    // fallback locates the prefix and strictly validates the [0x22, 0x58, 0x20]
-    // Y-coordinate separator.
-    final key = WebAuthnCborParser.extractPublicKeyFromCoseKey(
-      attestationObject,
-    );
-    if (key == null) {
-      throw SmartAccountValidationException.invalidInput(
-        'attestationObject',
-        'COSE key structure is malformed: could not extract secp256r1 '
-            'coordinates from attestation object',
-      );
-    }
-
-    _validatePointOnCurve(
-      Uint8List.sublistView(key, 1, 33),
-      Uint8List.sublistView(key, 33, 65),
-    );
+    requireUncompressedPublicKey(key, field: 'authenticatorData');
     return key;
   }
 
@@ -585,34 +457,6 @@ abstract class SmartAccountUtils {
         : address;
   }
 
-  // Internal helpers
-
-  /// Finds the first occurrence of [subarray] within [array] using a
-  /// sliding-window scan; returns `-1` when not found, when [subarray] is
-  /// empty, or when [array] is shorter than [subarray].
-  ///
-  /// The method is exposed at library scope so tests can exercise it
-  /// directly; consumers of the public API typically use
-  /// [extractPublicKeyFromRegistration] instead.
-  @internal
-  static int findSubarray(Uint8List array, Uint8List subarray) {
-    if (subarray.isEmpty || array.length < subarray.length) {
-      return -1;
-    }
-    final maxStart = array.length - subarray.length;
-    for (var i = 0; i <= maxStart; i++) {
-      var found = true;
-      for (var j = 0; j < subarray.length; j++) {
-        if (array[i + j] != subarray[j]) {
-          found = false;
-          break;
-        }
-      }
-      if (found) return i;
-    }
-    return -1;
-  }
-
   // Private helpers and curve constants
 
   /// secp256r1 curve order `n`.
@@ -647,25 +491,24 @@ abstract class SmartAccountUtils {
   ///
   /// Verifies the short Weierstrass equation
   /// `y^2 ≡ x^3 + a·x + b (mod p)` and rejects coordinates with a zero
-  /// component or coordinates outside the field prime. Used to guard
-  /// against accepting garbage byte sequences that happen to follow a
-  /// COSE-prefix pattern.
-  static void _validatePointOnCurve(Uint8List x, Uint8List y) {
+  /// component or coordinates outside the field prime. Throws
+  /// [SmartAccountInvalidInput] naming [field].
+  static void _validatePointOnCurve(Uint8List x, Uint8List y, String field) {
     final xBig = _bytesToUnsignedBigInteger(x);
     final yBig = _bytesToUnsignedBigInteger(y);
 
     if (xBig == BigInt.zero || yBig == BigInt.zero) {
       throw SmartAccountValidationException.invalidInput(
-        'publicKey',
-        'Extracted secp256r1 coordinates contain a zero component; the '
-            'point is not a valid curve point',
+        field,
+        'The secp256r1 coordinates contain a zero component; the point is '
+        'not a valid curve point',
       );
     }
 
     if (xBig >= _curveP || yBig >= _curveP) {
       throw SmartAccountValidationException.invalidInput(
-        'publicKey',
-        'Extracted secp256r1 coordinates exceed the field prime',
+        field,
+        'The secp256r1 coordinates exceed the field prime',
       );
     }
 
@@ -676,9 +519,8 @@ abstract class SmartAccountUtils {
 
     if (lhs != rhs) {
       throw SmartAccountValidationException.invalidInput(
-        'publicKey',
-        'Extracted secp256r1 public key coordinates are not on the P-256 '
-            'curve; the attestation data may be malformed or corrupted',
+        field,
+        'The secp256r1 public key coordinates are not on the P-256 curve',
       );
     }
   }
@@ -736,15 +578,5 @@ abstract class SmartAccountUtils {
     if (codeUnit >= 0x61 && codeUnit <= 0x66) return codeUnit - 0x61 + 10;
     if (codeUnit >= 0x41 && codeUnit <= 0x46) return codeUnit - 0x41 + 10;
     return -1;
-  }
-
-  /// Plain (non-constant-time) byte equality used by COSE-prefix
-  /// comparisons where the bytes are not secret material.
-  static bool _byteListEquals(Uint8List a, Uint8List b) {
-    if (a.length != b.length) return false;
-    for (var i = 0; i < a.length; i++) {
-      if (a[i] != b[i]) return false;
-    }
-    return true;
   }
 }

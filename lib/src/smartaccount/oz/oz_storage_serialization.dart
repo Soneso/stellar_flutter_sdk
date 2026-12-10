@@ -30,6 +30,8 @@ class SerializableCredential {
     this.deploymentStatus = 'pending',
     this.deploymentError,
     this.deploymentTransactionHash,
+    this.contextRuleId,
+    this.birthWasmHash,
     required this.createdAt,
     this.lastUsedAt,
     this.nickname,
@@ -48,7 +50,7 @@ class SerializableCredential {
   /// Smart account contract address, or `null` if not yet derived.
   final String? contractId;
 
-  /// Deployment status name (`pending` or `failed`).
+  /// Deployment status name (`pending`, `failed`, `deployed` or `occupied`).
   final String deploymentStatus;
 
   /// Error message captured when deployment failed or confirmation is uncertain.
@@ -56,6 +58,12 @@ class SerializableCredential {
 
   /// Transaction hash recorded at the deployment outcome, when known.
   final String? deploymentTransactionHash;
+
+  /// ID of the context rule that holds the passkey, for an added passkey.
+  final int? contextRuleId;
+
+  /// Lowercase hex WASM hash of the verified wallet creation.
+  final String? birthWasmHash;
 
   /// Creation timestamp in milliseconds since epoch.
   final int createdAt;
@@ -87,6 +95,8 @@ class SerializableCredential {
     if (deploymentError != null) 'deploymentError': deploymentError,
     if (deploymentTransactionHash != null)
       'deploymentTransactionHash': deploymentTransactionHash,
+    if (contextRuleId != null) 'contextRuleId': contextRuleId,
+    if (birthWasmHash != null) 'birthWasmHash': birthWasmHash,
     'createdAt': createdAt,
     if (lastUsedAt != null) 'lastUsedAt': lastUsedAt,
     if (nickname != null) 'nickname': nickname,
@@ -129,6 +139,8 @@ class SerializableCredential {
         json,
         'deploymentTransactionHash',
       ),
+      contextRuleId: _readNullableInt(json, 'contextRuleId'),
+      birthWasmHash: _readNullableString(json, 'birthWasmHash'),
       createdAt: createdAt,
       lastUsedAt: _readNullableInt(json, 'lastUsedAt'),
       nickname: _readNullableString(json, 'nickname'),
@@ -257,6 +269,8 @@ extension StoredCredentialSerialization on OZStoredCredential {
       deploymentStatus: deploymentStatus.name,
       deploymentError: deploymentError,
       deploymentTransactionHash: deploymentTransactionHash,
+      contextRuleId: contextRuleId,
+      birthWasmHash: birthWasmHash,
       createdAt: createdAt,
       lastUsedAt: lastUsedAt,
       nickname: nickname,
@@ -284,6 +298,8 @@ extension SerializableCredentialConversion on SerializableCredential {
       deploymentStatus: _statusFromName(deploymentStatus),
       deploymentError: deploymentError,
       deploymentTransactionHash: deploymentTransactionHash,
+      contextRuleId: contextRuleId,
+      birthWasmHash: birthWasmHash,
       createdAt: createdAt,
       lastUsedAt: lastUsedAt,
       nickname: nickname,

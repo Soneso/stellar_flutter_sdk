@@ -37,17 +37,12 @@ const String _codeNotFound = 'CREDENTIAL_NOT_FOUND';
 /// this adapter in a Dart-side lock; the native side provides actual mutual
 /// exclusion of read-modify-write sequences.
 ///
-/// ### Asymmetric corruption handling (matches the native handler contract)
+/// ### Corrupt entries
 ///
-/// - [get] returns `null` if the stored payload is corrupt or unreadable;
-///   the corruption is logged on the native side but not surfaced to Dart
-///   to keep "look up an entry that may not exist" calls non-fatal.
-/// - [getAll] skips corrupted entries (logged) and returns the valid
-///   subset.
-/// - [update] throws [SmartAccountStorageReadFailed] when the entry to be updated is
-///   corrupt, because the read-modify-write sequence cannot proceed safely
-///   without a known prior state. Callers that want lossy semantics should
-///   delete the corrupt entry and `save` a replacement.
+/// Every read of an entry that cannot be decoded, on the native side or in
+/// Dart, throws [SmartAccountStorageReadFailed]: [get], [getByContract],
+/// [getAll], [update] and [getSession]. [clear] removes the entries without
+/// decoding them.
 class OZPlatformStorageAdapter implements OZStorageAdapter {
   /// Constructs a platform storage adapter.
   ///
@@ -83,7 +78,7 @@ class OZPlatformStorageAdapter implements OZStorageAdapter {
         <String, Object?>{'credentialId': credentialId},
       );
       if (raw == null) return null;
-      return _decodeCredential(raw);
+      return _decodeCredential(raw, 'credential:$credentialId');
     } on PlatformException catch (e) {
       throw _mapStorageException(e, 'credential:$credentialId');
     }
@@ -91,21 +86,15 @@ class OZPlatformStorageAdapter implements OZStorageAdapter {
 
   @override
   Future<List<OZStoredCredential>> getByContract(String contractId) async {
+    final key = 'credentials:contract:${keyForMessage(contractId)}';
     try {
       final raw = await _channel.invokeListMethod<Object?>(
         'storage.getByContract',
         <String, Object?>{'contractId': contractId},
       );
-      if (raw == null) return const <OZStoredCredential>[];
-      return raw
-          .whereType<Map<Object?, Object?>>()
-          .map(_decodeCredential)
-          .toList(growable: false);
+      return _decodeCredentialList(raw, key);
     } on PlatformException catch (e) {
-      throw _mapStorageException(
-        e,
-        'credentials:contract:${keyForMessage(contractId)}',
-      );
+      throw _mapStorageException(e, key);
     }
   }
 
@@ -116,11 +105,7 @@ class OZPlatformStorageAdapter implements OZStorageAdapter {
         'storage.getAll',
         null,
       );
-      if (raw == null) return const <OZStoredCredential>[];
-      return raw
-          .whereType<Map<Object?, Object?>>()
-          .map(_decodeCredential)
-          .toList(growable: false);
+      return _decodeCredentialList(raw, 'credentials:all');
     } on PlatformException catch (e) {
       throw _mapStorageException(e, 'credentials:all');
     }
@@ -204,14 +189,32 @@ class OZPlatformStorageAdapter implements OZStorageAdapter {
 
   // Marshaling helpers
 
-  OZStoredCredential _decodeCredential(Map<Object?, Object?> raw) {
-    final json = _stringKeyedMap(raw);
-    return SerializableCredential.fromJson(json).toStoredCredential();
+  OZStoredCredential _decodeCredential(Object? raw, String key) {
+    try {
+      final json = _stringKeyedMap(raw! as Map<Object?, Object?>);
+      return SerializableCredential.fromJson(json).toStoredCredential();
+    } on Object catch (e) {
+      throw SmartAccountStorageException.readFailed(key, cause: e);
+    }
+  }
+
+  List<OZStoredCredential> _decodeCredentialList(
+    List<Object?>? raw,
+    String key,
+  ) {
+    if (raw == null) return const <OZStoredCredential>[];
+    return raw
+        .map((entry) => _decodeCredential(entry, key))
+        .toList(growable: false);
   }
 
   OZStoredSession _decodeSession(Map<Object?, Object?> raw) {
-    final json = _stringKeyedMap(raw);
-    return SerializableSession.fromJson(json).toStoredSession();
+    try {
+      final json = _stringKeyedMap(raw);
+      return SerializableSession.fromJson(json).toStoredSession();
+    } on Object catch (e) {
+      throw SmartAccountStorageException.readFailed('session', cause: e);
+    }
   }
 
   /// Serialises a [OZStoredCredentialUpdate] to a JSON-shaped map. Only

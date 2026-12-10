@@ -67,6 +67,10 @@ void main() {
       'deploymentStatus': credential.deploymentStatus.name,
       if (credential.deploymentError != null)
         'deploymentError': credential.deploymentError,
+      if (credential.contextRuleId != null)
+        'contextRuleId': credential.contextRuleId,
+      if (credential.birthWasmHash != null)
+        'birthWasmHash': credential.birthWasmHash,
       'createdAt': credential.createdAt,
       if (credential.lastUsedAt != null) 'lastUsedAt': credential.lastUsedAt,
       if (credential.nickname != null) 'nickname': credential.nickname,
@@ -176,6 +180,52 @@ void main() {
       final loaded = await newAdapter().get('missing-credential');
       expect(loaded, isNull);
     });
+
+    test('new statuses and record fields cross the channel', () async {
+      Map<String, Object?>? wire;
+      handler = (call) {
+        final args = (call.arguments as Map).cast<String, Object?>();
+        if (call.method == 'storage.save') {
+          wire = (args['credential'] as Map).cast<String, Object?>();
+          return null;
+        }
+        return wire;
+      };
+      final adapter = newAdapter();
+      for (final status in [
+        OZCredentialDeploymentStatus.deployed,
+        OZCredentialDeploymentStatus.occupied,
+      ]) {
+        final credential = sampleCredential().copyWith(
+          deploymentStatus: status,
+          contextRuleId: 4,
+          birthWasmHash: 'ab' * 32,
+        );
+        await adapter.save(credential);
+        expect(wire!['deploymentStatus'], status.name);
+        expect(wire!['contextRuleId'], 4);
+        expect(wire!['birthWasmHash'], 'ab' * 32);
+        expect(await adapter.get('cred-001'), credential);
+      }
+    });
+
+    test('get throws a typed read failure for an undecodable entry', () async {
+      handler = (call) => <String, Object?>{
+        ...credentialJson(sampleCredential()),
+        'deploymentStatus': 'not_a_status',
+      };
+
+      await expectLater(
+        newAdapter().get('cred-001'),
+        throwsA(
+          isA<SmartAccountStorageReadFailed>().having(
+            (e) => e.message,
+            'message',
+            contains('credential:cred-001'),
+          ),
+        ),
+      );
+    });
   });
 
   group('getByContract / getAll', () {
@@ -192,6 +242,27 @@ void main() {
       final loaded = await newAdapter().getByContract(c1.contractId!);
       expect(loaded, hasLength(2));
       expect(loaded.map((c) => c.credentialId), <String>['cred-1', 'cred-2']);
+    });
+
+    test('list reads throw a typed read failure for a corrupt entry', () async {
+      for (final corrupt in <Object?>[
+        <String, Object?>{'credentialId': 'cred-2'},
+        'not a map',
+      ]) {
+        handler = (call) => <Object?>[
+          credentialJson(sampleCredential(id: 'cred-1')),
+          corrupt,
+        ];
+        final adapter = newAdapter();
+        await expectLater(
+          adapter.getAll(),
+          throwsA(isA<SmartAccountStorageReadFailed>()),
+        );
+        await expectLater(
+          adapter.getByContract('CBCD'),
+          throwsA(isA<SmartAccountStorageReadFailed>()),
+        );
+      }
     });
 
     test('getAll returns empty list when none', () async {
@@ -326,17 +397,36 @@ void main() {
       expect(loaded, equals(session));
     });
 
-    test('get session auto cleared expired returns null', () async {
-      // The native handler is responsible for the auto-clear behaviour and
-      // returns `null` to the bridge. The bridge surfaces `null` as no
-      // session.
+    test('get session returns an expired session', () async {
+      const expired = OZStoredSession(
+        credentialId: 'cred-1',
+        contractId: 'CBCD000',
+        connectedAt: 1000,
+        expiresAt: 2000,
+      );
       handler = (call) {
         expect(call.method, 'storage.getSession');
-        return null;
+        return sessionJson(expired);
       };
 
       final loaded = await newAdapter().getSession();
-      expect(loaded, isNull);
+      expect(loaded, expired);
+      expect(loaded!.isExpired, isTrue);
+    });
+
+    test('get session throws a typed read failure when undecodable', () async {
+      handler = (call) => <String, Object?>{'credentialId': 'cred-1'};
+
+      await expectLater(
+        newAdapter().getSession(),
+        throwsA(
+          isA<SmartAccountStorageReadFailed>().having(
+            (e) => e.message,
+            'message',
+            contains('session'),
+          ),
+        ),
+      );
     });
   });
 

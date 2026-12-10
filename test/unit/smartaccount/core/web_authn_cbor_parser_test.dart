@@ -11,6 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 // Library-private parser is reached via direct relative-path import (the
 // file is intentionally not exported from the SDK barrel).
 import 'package:stellar_flutter_sdk/src/smartaccount/core/web_authn_cbor_parser.dart';
+import 'package:stellar_flutter_sdk/src/util.dart';
 
 // ===========================================================================
 // CBOR builder helpers
@@ -951,8 +952,10 @@ void main() {
     });
 
     test(
-      'test_extract_public_key_from_cose_key_non_map_input_falls_back_to_pattern_matching',
+      'test_extract_public_key_from_cose_key_pattern_without_map_returns_null',
       () {
+        // The ES256 key bytes behind a leading non-map byte: only a CBOR map
+        // is read, so no key pattern is searched for.
         final prefix = Uint8List.fromList(const [
           0xA5,
           0x01,
@@ -966,96 +969,11 @@ void main() {
           0x20,
         ]);
         final yHeader = Uint8List.fromList(const [0x22, 0x58, 0x20]);
-        final rawData = _concat(<Uint8List>[prefix, _testX, yHeader, _testY]);
-
-        final result = WebAuthnCborParser.extractPublicKeyFromCoseKey(rawData);
-        expect(result, isNotNull);
-        expect(result!.length, equals(65));
-        expect(result.sublist(1, 33), equals(_testX));
-        expect(result.sublist(33, 65), equals(_testY));
-      },
-    );
-
-    test(
-      'test_extract_public_key_from_cose_key_map_parsing_fails_then_pattern_succeeds',
-      () {
-        final prefix = Uint8List.fromList(const [
-          0xA5,
-          0x01,
-          0x02,
-          0x03,
-          0x26,
-          0x20,
-          0x01,
-          0x21,
-          0x58,
-          0x20,
-        ]);
-        final yHeader = Uint8List.fromList(const [0x22, 0x58, 0x20]);
-        final fullData = _concat(<Uint8List>[prefix, _testX, yHeader, _testY]);
-        final result = WebAuthnCborParser.extractPublicKeyFromCoseKey(fullData);
-        expect(result, isNotNull);
-        expect(result!.length, equals(65));
-      },
-    );
-
-    test(
-      'test_extract_public_key_pattern_fallback_accepts_valid_separator',
-      () {
-        // A leading non-map byte forces the pattern-matching fallback (map
-        // iteration is skipped for a non-map major type), exercising the
-        // separator validation added to the fallback path.
-        final prefix = Uint8List.fromList(const [
-          0xA5,
-          0x01,
-          0x02,
-          0x03,
-          0x26,
-          0x20,
-          0x01,
-          0x21,
-          0x58,
-          0x20,
-        ]);
-        final validSeparator = Uint8List.fromList(const [0x22, 0x58, 0x20]);
         final data = _concat(<Uint8List>[
           Uint8List.fromList(const [0x00]),
           prefix,
           _testX,
-          validSeparator,
-          _testY,
-        ]);
-        final result = WebAuthnCborParser.extractPublicKeyFromCoseKey(data);
-        expect(result, isNotNull);
-        expect(result!.sublist(1, 33), equals(_testX));
-        expect(result.sublist(33, 65), equals(_testY));
-      },
-    );
-
-    test(
-      'test_extract_public_key_pattern_fallback_rejects_corrupted_separator',
-      () {
-        // Same forced-fallback shape but with a corrupted Y-coordinate
-        // separator: the strict pattern fallback must return null rather than
-        // accept a coincidental prefix match.
-        final prefix = Uint8List.fromList(const [
-          0xA5,
-          0x01,
-          0x02,
-          0x03,
-          0x26,
-          0x20,
-          0x01,
-          0x21,
-          0x58,
-          0x20,
-        ]);
-        final corruptedSeparator = Uint8List.fromList(const [0x99, 0x99, 0x99]);
-        final data = _concat(<Uint8List>[
-          Uint8List.fromList(const [0x00]),
-          prefix,
-          _testX,
-          corruptedSeparator,
+          yHeader,
           _testY,
         ]);
         expect(WebAuthnCborParser.extractPublicKeyFromCoseKey(data), isNull);
@@ -1067,48 +985,47 @@ void main() {
   // 8. extractPublicKeyFromSpki
   // =========================================================================
   group('extractPublicKeyFromSpki', () {
-    test('test_extract_public_key_from_spki_exact_65_bytes_with_prefix', () {
-      final spki = _concat(<Uint8List>[
-        Uint8List.fromList(const [0x04]),
-        _testX,
-        _testY,
-      ]);
-      expect(spki.length, equals(65));
-      final result = WebAuthnCborParser.extractPublicKeyFromSpki(spki);
-      expect(result, isNotNull);
-      expect(result, equals(spki));
-    });
-
-    test('test_extract_public_key_from_spki_91byte_spki_with_prefix_at_26', () {
-      final header = Uint8List(26)..fillRange(0, 26, 0x30);
-      final keyBytes = _concat(<Uint8List>[
-        Uint8List.fromList(const [0x04]),
-        _testX,
-        _testY,
-      ]);
-      final spki = _concat(<Uint8List>[header, keyBytes]);
-      expect(spki.length, equals(91));
-      final result = WebAuthnCborParser.extractPublicKeyFromSpki(spki);
-      expect(result, isNotNull);
-      expect(result, equals(keyBytes));
-    });
-
-    test(
-      'test_extract_public_key_from_spki_larger_than_91bytes_with_prefix_at_correct_position',
-      () {
-        final spki = Uint8List(100);
-        spki[35] = 0x04;
-        final result = WebAuthnCborParser.extractPublicKeyFromSpki(spki);
-        expect(result, isNotNull);
-        expect(result!.length, equals(65));
-        expect(result[0], equals(0x04));
-      },
+    final p256Header = Util.hexToBytes(
+      '3059301306072a8648ce3d020106082a8648ce3d030107034200',
     );
+    final point = _concat(<Uint8List>[
+      Uint8List.fromList(const [0x04]),
+      _testX,
+      _testY,
+    ]);
+
+    test('test_extract_public_key_from_spki_p256_returns_point', () {
+      final spki = _concat(<Uint8List>[p256Header, point]);
+      expect(spki.length, equals(91));
+      expect(WebAuthnCborParser.extractPublicKeyFromSpki(spki), equals(point));
+    });
+
+    test('test_extract_public_key_from_spki_raw_point_returns_null', () {
+      expect(WebAuthnCborParser.extractPublicKeyFromSpki(point), isNull);
+    });
+
+    test('test_extract_public_key_from_spki_other_header_returns_null', () {
+      // 91 bytes whose point sits at the P-256 offset, behind a header that
+      // differs from the P-256 one in its last OID byte.
+      final header = Uint8List.fromList(p256Header)..[22] = 0x22;
+      final spki = _concat(<Uint8List>[header, point]);
+      expect(WebAuthnCborParser.extractPublicKeyFromSpki(spki), isNull);
+    });
+
+    test('test_extract_public_key_from_spki_extra_byte_returns_null', () {
+      final spki = _concat(<Uint8List>[
+        p256Header,
+        point,
+        Uint8List.fromList(const [0x00]),
+      ]);
+      expect(WebAuthnCborParser.extractPublicKeyFromSpki(spki), isNull);
+    });
 
     test(
-      'test_extract_public_key_from_spki_shorter_than_65bytes_returns_null',
+      'test_extract_public_key_from_spki_compressed_prefix_returns_null',
       () {
-        final spki = Uint8List(64)..fillRange(0, 64, 0x01);
+        final spki = _concat(<Uint8List>[p256Header, point]);
+        spki[p256Header.length] = 0x02;
         expect(WebAuthnCborParser.extractPublicKeyFromSpki(spki), isNull);
       },
     );
@@ -1116,30 +1033,6 @@ void main() {
     test('test_extract_public_key_from_spki_empty_input_returns_null', () {
       expect(WebAuthnCborParser.extractPublicKeyFromSpki(Uint8List(0)), isNull);
     });
-
-    test(
-      'test_extract_public_key_from_spki_65bytes_without_prefix_returns_null',
-      () {
-        final spki = Uint8List(65)..fillRange(0, 65, 0x01);
-        spki[0] = 0x03;
-        expect(WebAuthnCborParser.extractPublicKeyFromSpki(spki), isNull);
-      },
-    );
-
-    test('test_extract_public_key_from_spki_exactly_64bytes_returns_null', () {
-      final spki = Uint8List(64)..fillRange(0, 64, 0x04);
-      expect(WebAuthnCborParser.extractPublicKeyFromSpki(spki), isNull);
-    });
-
-    test(
-      'test_extract_public_key_from_spki_91bytes_with_wrong_prefix_byte_returns_null',
-      () {
-        expect(
-          WebAuthnCborParser.extractPublicKeyFromSpki(Uint8List(91)),
-          isNull,
-        );
-      },
-    );
   });
 
   // =========================================================================

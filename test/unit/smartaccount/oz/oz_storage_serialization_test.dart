@@ -67,6 +67,62 @@ void main() {
       expect(stored.deploymentStatus.name, 'failed');
     });
 
+    test('newStatusesAndRecordFields_roundTrip', () {
+      for (final status in [
+        OZCredentialDeploymentStatus.deployed,
+        OZCredentialDeploymentStatus.occupied,
+      ]) {
+        final stored = SerializableCredential(
+          credentialId: 'cred-001',
+          publicKeyHex: '04' + ('aa' * 64),
+          deploymentStatus: status.name,
+          contextRuleId: 2,
+          birthWasmHash: 'bb' * 32,
+          createdAt: 1700000000000,
+        ).toStoredCredential();
+        final json = stored.toSerializable().toJson();
+        expect(json['deploymentStatus'], status.name);
+        expect(json['contextRuleId'], 2);
+        expect(json['birthWasmHash'], 'bb' * 32);
+        expect(
+          SerializableCredential.fromJson(json).toStoredCredential(),
+          stored,
+        );
+      }
+    });
+
+    test('recordOfEarlierRelease_decodesUnapproved', () {
+      // JSON written by 3.13.0: no contextRuleId, no birthWasmHash.
+      final stored = SerializableCredential.fromJson({
+        'credentialId': 'cred-001',
+        'publicKeyHex': '04' + ('aa' * 64),
+        'contractId':
+            'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM',
+        'deploymentStatus': 'pending',
+        'createdAt': 1700000000000,
+        'isPrimary': true,
+      }).toStoredCredential();
+      expect(stored.deploymentStatus, OZCredentialDeploymentStatus.pending);
+      expect(stored.contextRuleId, isNull);
+      expect(stored.birthWasmHash, isNull);
+      expect(
+        stored.toSerializable().toJson().containsKey('contextRuleId'),
+        isFalse,
+      );
+    });
+
+    test('contextRuleId_wrongType_throwsFormatException', () {
+      expect(
+        () => SerializableCredential.fromJson({
+          'credentialId': 'cred-001',
+          'publicKeyHex': '04' + ('aa' * 64),
+          'createdAt': 1700000000000,
+          'contextRuleId': '2',
+        }),
+        throwsA(isA<FormatException>()),
+      );
+    });
+
     test('unknownStatus_throwsArgumentError', () {
       final cred = SerializableCredential(
         credentialId: 'cred-001',

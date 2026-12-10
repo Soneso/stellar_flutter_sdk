@@ -1203,6 +1203,260 @@ void main() {
     });
   });
 
+  group('birth profile configuration', () {
+    const hash1e51 =
+        '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a';
+    final unmappedHash = 'f' * 64;
+    final policy = StrKey.encodeContractId(Uint8List(32));
+    final policySet = <String, OZPolicyInstallParams>{
+      policy: const OZSimpleThresholdPolicyParams(threshold: 1),
+    };
+
+    OZSmartAccountConfig makeConfig({
+      String networkPassphrase = _validPassphrase,
+      List<String>? acceptedBirthWasmHashes,
+      List<String> acceptedDeployers = const <String>[],
+      List<Map<String, OZPolicyInstallParams>> acceptedPolicySets =
+          const <Map<String, OZPolicyInstallParams>>[],
+      OZHorizonUrl horizonUrl = const OZHorizonUrlNetworkDefault(),
+    }) => OZSmartAccountConfig(
+      rpcUrl: _validRpcUrl,
+      networkPassphrase: networkPassphrase,
+      accountWasmHash: hash1e51.toUpperCase(),
+      webauthnVerifierAddress: _validVerifier,
+      acceptedBirthWasmHashes: acceptedBirthWasmHashes,
+      acceptedDeployers: acceptedDeployers,
+      acceptedPolicySets: acceptedPolicySets,
+      horizonUrl: horizonUrl,
+    );
+
+    Matcher invalidConfig(String message) => throwsA(
+      isA<SmartAccountInvalidConfig>().having(
+        (e) => e.message,
+        'message',
+        'Invalid configuration: $message',
+      ),
+    );
+
+    test('defaults', () {
+      final config = makeConfig();
+      expect(config.acceptedBirthWasmHashes, const <String>[hash1e51]);
+      expect(config.acceptedDeployers, isEmpty);
+      expect(config.acceptedPolicySets, isEmpty);
+      expect(config.encodedAcceptedPolicySets, isEmpty);
+      expect(config.horizonUrl, const OZHorizonUrlNetworkDefault());
+    });
+
+    test('acceptedBirthWasmHashes needs no digest scheme and normalizes', () {
+      final config = makeConfig(
+        acceptedBirthWasmHashes: <String>[
+          unmappedHash.toUpperCase(),
+          hash1e51,
+          unmappedHash,
+        ],
+      );
+      expect(config.acceptedBirthWasmHashes, <String>[unmappedHash, hash1e51]);
+      expect(config.acceptedWasmHashes, const <String>[hash1e51]);
+    });
+
+    test('acceptedBirthWasmHashes refuses an empty or invalid list', () {
+      expect(
+        () => makeConfig(acceptedBirthWasmHashes: const <String>[]),
+        invalidConfig(
+          'acceptedBirthWasmHashes must not be empty; omit it to accept only '
+          'accountWasmHash',
+        ),
+      );
+      expect(
+        () => makeConfig(acceptedBirthWasmHashes: <String>[hash1e51, 'a' * 63]),
+        invalidConfig(
+          'acceptedBirthWasmHashes entry must be a 64-character hex string '
+          '(SHA-256 of WASM), got: ${'a' * 63}',
+        ),
+      );
+      expect(
+        () => makeConfig(acceptedBirthWasmHashes: <String>[unmappedHash]),
+        invalidConfig(
+          'acceptedBirthWasmHashes must contain accountWasmHash ($hash1e51)',
+        ),
+      );
+      final seed = KeyPair.random().secretSeed;
+      expect(
+        () => makeConfig(acceptedBirthWasmHashes: <String>[seed]),
+        throwsA(
+          isA<SmartAccountInvalidConfig>().having(
+            (e) => e.message,
+            'message',
+            allOf(contains('a secret seed (S...)'), isNot(contains(seed))),
+          ),
+        ),
+      );
+    });
+
+    test('acceptedDeployers takes account addresses only', () {
+      final deployer = KeyPair.random().accountId;
+      expect(makeConfig(acceptedDeployers: [deployer]).acceptedDeployers, [
+        deployer,
+      ]);
+      expect(
+        () => makeConfig(acceptedDeployers: [deployer, _validVerifier]),
+        invalidConfig(
+          'acceptedDeployers entry must be an account (G...) address, got: '
+          'a contract (C...) address: $_validVerifier',
+        ),
+      );
+      final seed = KeyPair.random().secretSeed;
+      expect(
+        () => makeConfig(acceptedDeployers: [seed]),
+        throwsA(
+          isA<SmartAccountInvalidConfig>().having(
+            (e) => e.message,
+            'message',
+            allOf(contains('a secret seed (S...)'), isNot(contains(seed))),
+          ),
+        ),
+      );
+    });
+
+    test('acceptedPolicySets are validated and encoded at construction', () {
+      final config = makeConfig(
+        acceptedPolicySets: [<String, OZPolicyInstallParams>{}, policySet],
+      );
+      expect(
+        config.encodedAcceptedPolicySets.map(OZPolicyManager.scValToXdrBytes),
+        [
+          OZPolicyManager.scValToXdrBytes(
+            XdrSCVal.forMap(const <XdrSCMapEntry>[]),
+          ),
+          OZPolicyManager.scValToXdrBytes(
+            OZPolicyManager.policiesToScVal({
+              policy: policySet[policy]!.toScVal(),
+            }),
+          ),
+        ],
+      );
+      expect(
+        () => makeConfig(
+          acceptedPolicySets: [
+            policySet,
+            <String, OZPolicyInstallParams>{
+              policy: const OZSimpleThresholdPolicyParams(threshold: 0),
+            },
+          ],
+        ),
+        throwsA(
+          isA<SmartAccountInvalidConfig>().having(
+            (e) => e.message,
+            'message',
+            startsWith('Invalid configuration: acceptedPolicySets[1]: '),
+          ),
+        ),
+      );
+    });
+
+    test('horizonUrl resolves the network default, disabled and custom', () {
+      expect(
+        makeConfig().effectiveHorizonUrl(),
+        'https://horizon-testnet.stellar.org',
+      );
+      expect(
+        makeConfig(networkPassphrase: _publicPassphrase).effectiveHorizonUrl(),
+        'https://horizon.stellar.org',
+      );
+      expect(
+        makeConfig(
+          networkPassphrase: 'Standalone Network ; February 2017',
+        ).effectiveHorizonUrl(),
+        isNull,
+      );
+      expect(
+        makeConfig(
+          horizonUrl: const OZHorizonUrlDisabled(),
+        ).effectiveHorizonUrl(),
+        isNull,
+      );
+      expect(
+        makeConfig(
+          horizonUrl: const OZHorizonUrlCustom('https://history.example/'),
+        ).effectiveHorizonUrl(),
+        'https://history.example',
+      );
+      expect(
+        makeConfig(
+          horizonUrl: const OZHorizonUrlCustom('http://localhost:8000'),
+        ).effectiveHorizonUrl(),
+        'http://localhost:8000',
+      );
+    });
+
+    test('a custom horizonUrl uses the indexer URL rule', () {
+      expect(
+        () => makeConfig(
+          horizonUrl: const OZHorizonUrlCustom('http://history.example'),
+        ),
+        invalidConfig(
+          'Horizon URL must use HTTPS (or http://localhost for development): '
+          'http://history.example',
+        ),
+      );
+      expect(
+        () => makeConfig(horizonUrl: const OZHorizonUrlCustom('https://')),
+        invalidConfig('Horizon URL must include a host: https://'),
+      );
+    });
+
+    test('builder, copyWith and equality carry the new fields', () {
+      final deployer = KeyPair.random().accountId;
+      const custom = OZHorizonUrlCustom('https://history.example');
+      final built =
+          OZSmartAccountConfig.builder(
+                rpcUrl: _validRpcUrl,
+                networkPassphrase: _validPassphrase,
+                accountWasmHash: hash1e51.toUpperCase(),
+                webauthnVerifierAddress: _validVerifier,
+              )
+              .acceptedBirthWasmHashes([hash1e51, unmappedHash])
+              .acceptedDeployers([deployer])
+              .acceptedPolicySets([policySet])
+              .horizonUrl(custom)
+              .build();
+      final direct = makeConfig(
+        acceptedBirthWasmHashes: [hash1e51, unmappedHash],
+        acceptedDeployers: [deployer],
+        acceptedPolicySets: [policySet],
+        horizonUrl: custom,
+      );
+      expect(built, direct);
+      expect(built.hashCode, direct.hashCode);
+      expect(
+        built.copyWith(timeoutInSeconds: 45).copyWith(timeoutInSeconds: 30),
+        direct,
+      );
+
+      for (final changed in [
+        built.copyWith(acceptedBirthWasmHashes: [hash1e51]),
+        built.copyWith(acceptedDeployers: const <String>[]),
+        built.copyWith(acceptedPolicySets: const []),
+        built.copyWith(horizonUrl: const OZHorizonUrlDisabled()),
+      ]) {
+        expect(changed == direct, isFalse);
+      }
+      // New instances, so equality does not rest on one canonical constant.
+      final disabled = makeConfig(horizonUrl: OZHorizonUrlDisabled());
+      final disabledAgain = makeConfig(horizonUrl: OZHorizonUrlDisabled());
+      expect(disabled, disabledAgain);
+      expect(disabled.hashCode, disabledAgain.hashCode);
+      expect(disabled == makeConfig(), isFalse);
+      final url = 'https://a.example';
+      expect(OZHorizonUrlCustom(url), OZHorizonUrlCustom(url));
+      expect(
+        OZHorizonUrlCustom(url).hashCode,
+        OZHorizonUrlCustom(url).hashCode,
+      );
+      expect(OZHorizonUrlCustom(url) == OZHorizonUrlCustom('$url/x'), isFalse);
+    });
+  });
+
   group('deployerSigner', () {
     final address = KeyPair.random().accountId;
     OZSmartAccountConfig Function(OZDeployerSigner?, KeyPair?) via(

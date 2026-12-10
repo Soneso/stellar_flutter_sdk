@@ -8,8 +8,9 @@ import 'package:meta/meta.dart';
 
 import '../../soroban/contract_address_guard.dart';
 import '../../xdr/xdr.dart';
-import '../core/smart_account_constants.dart';
 import '../core/smart_account_errors.dart';
+import '../core/smart_account_utils.dart';
+import 'oz_base64url.dart';
 import 'oz_internal_pipeline_interfaces.dart';
 import 'oz_smart_account_events.dart';
 import 'oz_storage_adapter.dart';
@@ -32,6 +33,10 @@ import 'oz_storage_adapter.dart';
 /// removed from storage. Reconnection is handled via sessions or the
 /// indexer. Failed deployments can be retried by deleting the credential
 /// and creating a new one.
+///
+/// Credential IDs are Base64URL. Every operation stores and finds a
+/// credential under its unpadded ID, also when an app saved it padded, and
+/// throws [SmartAccountInvalidInput] for an ID that is not Base64.
 ///
 /// Thread safety: every operation delegates to the [OZStorageAdapter], which
 /// is responsible for serialising concurrent calls.
@@ -64,9 +69,11 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
   ///
   /// Validation:
   ///
-  /// - [publicKey] must be exactly 65 bytes (uncompressed secp256r1 format).
-  /// - [credentialId] must not be empty.
-  /// - [credentialId] must be unique (no existing credential with same ID).
+  /// - [publicKey] must be an uncompressed secp256r1 point (65 bytes,
+  ///   `0x04` prefix) on the P-256 curve.
+  /// - [credentialId] must be Base64URL; it is stored unpadded.
+  /// - [credentialId] must be unique (no existing credential with same ID,
+  ///   padded or not).
   ///
   /// Throws [SmartAccountInvalidInput] when validation fails,
   /// [SmartAccountCredentialAlreadyExists] when a credential with the same ID exists,
@@ -81,28 +88,15 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
     String? deviceType,
     bool? backedUp,
   }) async {
-    if (publicKey.length != SmartAccountConstants.secp256r1PublicKeySize) {
-      throw SmartAccountValidationException.invalidInput(
-        'publicKey',
-        'Expected ${SmartAccountConstants.secp256r1PublicKeySize} bytes, '
-            'got ${publicKey.length}',
-      );
-    }
+    SmartAccountUtils.requireUncompressedPublicKey(publicKey);
+    final canonicalId = ozCanonicalCredentialId(credentialId);
 
-    if (credentialId.isEmpty) {
-      throw SmartAccountValidationException.invalidInput(
-        'credentialId',
-        'Credential ID cannot be empty',
-      );
-    }
-
-    final existing = await _storage.get(credentialId);
-    if (existing != null) {
-      throw SmartAccountCredentialException.alreadyExists(credentialId);
+    if ((await _findRecord(canonicalId)).record != null) {
+      throw SmartAccountCredentialException.alreadyExists(canonicalId);
     }
 
     final credential = OZStoredCredential(
-      credentialId: credentialId,
+      credentialId: canonicalId,
       publicKey: publicKey,
       contractId: contractId,
       deploymentStatus: OZCredentialDeploymentStatus.pending,
@@ -112,17 +106,7 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
       deviceType: deviceType,
       backedUp: backedUp,
     );
-
-    try {
-      await _storage.save(credential);
-    } on SmartAccountCredentialException {
-      rethrow;
-    } on SmartAccountStorageException {
-      rethrow;
-    } catch (e) {
-      throw SmartAccountStorageException.writeFailed(credentialId, cause: e);
-    }
-
+    await _saveRecord(credential, removePadded: false);
     return credential;
   }
 
@@ -132,49 +116,38 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
   /// Persists the credential with `deploymentStatus = pending` and
   /// `isPrimary = false`. Unlike [createPendingCredential], deployment
   /// metadata fields ([transports], [deviceType], [backedUp]) are not
-  /// retained, no duplicate check is performed, and any existing credential
-  /// with the same ID is silently overwritten. A `null` [contractId] is
-  /// stored as the empty string.
+  /// retained, and an existing credential with the same ID, padded or not,
+  /// is overwritten unless this device verified its wallet. A `null`
+  /// [contractId] is stored as the empty string.
   ///
-  /// Throws [SmartAccountInvalidInput] when [credentialId] is empty or [publicKey] is
-  /// the wrong size, and [SmartAccountStorageWriteFailed] when persistence fails.
+  /// Throws [SmartAccountInvalidInput] when [credentialId] is not Base64URL
+  /// or [publicKey] is no uncompressed secp256r1 point on the curve,
+  /// [SmartAccountCredentialAlreadyExists] when the stored credential has
+  /// status `deployed` and a birth WASM hash, and
+  /// [SmartAccountStorageWriteFailed] when persistence fails.
   Future<OZStoredCredential> saveCredential({
     required String credentialId,
     required Uint8List publicKey,
     String? nickname,
     String? contractId,
   }) async {
-    if (credentialId.isEmpty) {
-      throw SmartAccountValidationException.invalidInput(
-        'credentialId',
-        'Credential ID cannot be empty',
-      );
-    }
+    final canonicalId = ozCanonicalCredentialId(credentialId);
+    SmartAccountUtils.requireUncompressedPublicKey(publicKey);
 
-    if (publicKey.length != SmartAccountConstants.secp256r1PublicKeySize) {
-      throw SmartAccountValidationException.invalidInput(
-        'publicKey',
-        'Expected ${SmartAccountConstants.secp256r1PublicKeySize} bytes, '
-            'got ${publicKey.length}',
-      );
+    final found = await _findRecord(canonicalId);
+    final existing = found.record;
+    if (existing != null && _isApproved(existing)) {
+      throw SmartAccountCredentialException.alreadyExists(canonicalId);
     }
 
     final credential = OZStoredCredential(
-      credentialId: credentialId,
+      credentialId: canonicalId,
       publicKey: publicKey,
       contractId: contractId ?? '',
       nickname: nickname,
       deploymentStatus: OZCredentialDeploymentStatus.pending,
     );
-
-    try {
-      await _storage.save(credential);
-    } on SmartAccountStorageException {
-      rethrow;
-    } catch (e) {
-      throw SmartAccountStorageException.writeFailed(credentialId, cause: e);
-    }
-
+    await _saveRecord(credential, removePadded: found.hasPaddedEntry);
     return credential;
   }
 
@@ -190,26 +163,14 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
     required OZCredentialDeploymentStatus status,
     String? transactionHash,
   }) async {
-    final existing = await _storage.get(credentialId);
-    if (existing == null) {
-      throw SmartAccountCredentialException.notFound(credentialId);
-    }
-
-    final update = OZStoredCredentialUpdate(
-      deploymentStatus: status,
-      deploymentError: error,
-      deploymentTransactionHash: transactionHash,
+    await _updateRecord(
+      ozCanonicalCredentialId(credentialId),
+      OZStoredCredentialUpdate(
+        deploymentStatus: status,
+        deploymentError: error,
+        deploymentTransactionHash: transactionHash,
+      ),
     );
-
-    try {
-      await _storage.update(credentialId, update);
-    } on SmartAccountCredentialException {
-      rethrow;
-    } on SmartAccountStorageException {
-      rethrow;
-    } catch (e) {
-      throw SmartAccountStorageException.writeFailed(credentialId, cause: e);
-    }
   }
 
   /// Synchronises a credential with on-chain state.
@@ -232,17 +193,10 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
   /// Throws [SmartAccountCredentialNotFound] when the credential does not exist in
   /// storage and [SmartAccountStorageReadFailed] when the read itself fails.
   Future<bool> sync(String credentialId) async {
-    final OZStoredCredential? credential;
-    try {
-      credential = await _storage.get(credentialId);
-    } on SmartAccountStorageException {
-      rethrow;
-    } catch (e) {
-      throw SmartAccountStorageException.readFailed(credentialId, cause: e);
-    }
-
+    final canonicalId = ozCanonicalCredentialId(credentialId);
+    final credential = (await _findRecord(canonicalId)).record;
     if (credential == null) {
-      throw SmartAccountCredentialException.notFound(credentialId);
+      throw SmartAccountCredentialException.notFound(canonicalId);
     }
 
     final contractAddress = credential.contractId;
@@ -258,7 +212,7 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
         XdrContractDataDurability.PERSISTENT,
       );
       if (result != null) {
-        await _storage.delete(credentialId);
+        await _deleteRecord(canonicalId);
         return true;
       }
       return false;
@@ -268,7 +222,7 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
       // event emitter.
       _kit.events.emit(
         OZSmartAccountEventCredentialSyncFailed(
-          credentialId: credentialId,
+          credentialId: canonicalId,
           error: e,
           stackTrace: stackTrace,
         ),
@@ -333,52 +287,33 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
   /// [SmartAccountStorageWriteFailed] when deletion fails.
   @override
   Future<void> deleteCredential({required String credentialId}) async {
-    final OZStoredCredential? credential;
-    try {
-      credential = await _storage.get(credentialId);
-    } on SmartAccountStorageException {
-      rethrow;
-    } catch (e) {
-      throw SmartAccountStorageException.readFailed(credentialId, cause: e);
+    final canonicalId = ozCanonicalCredentialId(credentialId);
+    if ((await _findRecord(canonicalId)).record == null) {
+      throw SmartAccountCredentialException.notFound(canonicalId);
     }
 
-    if (credential == null) {
-      throw SmartAccountCredentialException.notFound(credentialId);
-    }
-
-    final isDeployed = await sync(credentialId);
+    final isDeployed = await sync(canonicalId);
     if (isDeployed) {
       throw SmartAccountCredentialException.invalid(
         'Cannot delete a deployed credential. The wallet exists on-chain.',
       );
     }
 
-    try {
-      await _storage.delete(credentialId);
-    } on SmartAccountStorageException {
-      rethrow;
-    } catch (e) {
-      throw SmartAccountStorageException.writeFailed(credentialId, cause: e);
-    }
+    await _deleteRecord(canonicalId);
 
     _kit.events.emit(
-      OZSmartAccountEventCredentialDeleted(credentialId: credentialId),
+      OZSmartAccountEventCredentialDeleted(credentialId: canonicalId),
     );
   }
 
-  /// Retrieves a credential by its ID.
+  /// Retrieves a credential by its ID, padded or not.
   ///
   /// Returns `null` when no credential is stored under [credentialId].
-  /// Throws [SmartAccountStorageReadFailed] when the read fails.
+  /// Throws [SmartAccountInvalidInput] when [credentialId] is not Base64URL
+  /// and [SmartAccountStorageReadFailed] when the read fails.
   @override
   Future<OZStoredCredential?> getCredential(String credentialId) async {
-    try {
-      return await _storage.get(credentialId);
-    } on SmartAccountStorageException {
-      rethrow;
-    } catch (e) {
-      throw SmartAccountStorageException.readFailed(credentialId, cause: e);
-    }
+    return (await _findRecord(ozCanonicalCredentialId(credentialId))).record;
   }
 
   /// Retrieves all credentials whose [OZStoredCredential.contractId] matches
@@ -421,8 +356,8 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
     return getCredentialsByContract(contractId);
   }
 
-  /// Retrieves credentials whose deployment status is `pending` or
-  /// `failed`, useful for surfacing wallets that still need attention
+  /// Retrieves credentials whose deployment status is `pending`, `failed`
+  /// or `occupied`, useful for surfacing wallets that still need attention
   /// (retry, sync, or delete).
   ///
   /// Throws [SmartAccountStorageReadFailed] when reading fails.
@@ -440,7 +375,8 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
         .where(
           (c) =>
               c.deploymentStatus == OZCredentialDeploymentStatus.pending ||
-              c.deploymentStatus == OZCredentialDeploymentStatus.failed,
+              c.deploymentStatus == OZCredentialDeploymentStatus.failed ||
+              c.deploymentStatus == OZCredentialDeploymentStatus.occupied,
         )
         .toList(growable: false);
   }
@@ -459,20 +395,7 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
     String credentialId,
     OZStoredCredentialUpdate updates,
   ) async {
-    final existing = await _storage.get(credentialId);
-    if (existing == null) {
-      throw SmartAccountCredentialException.notFound(credentialId);
-    }
-
-    try {
-      await _storage.update(credentialId, updates);
-    } on SmartAccountCredentialException {
-      rethrow;
-    } on SmartAccountStorageException {
-      rethrow;
-    } catch (e) {
-      throw SmartAccountStorageException.writeFailed(credentialId, cause: e);
-    }
+    await _updateRecord(ozCanonicalCredentialId(credentialId), updates);
   }
 
   /// Updates the `lastUsedAt` timestamp on the stored credential when one
@@ -513,9 +436,10 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
   @override
   @internal
   Future<void> setPrimary(String credentialId) async {
-    final credential = await _storage.get(credentialId);
+    final canonicalId = ozCanonicalCredentialId(credentialId);
+    final credential = (await _findRecord(canonicalId)).record;
     if (credential == null) {
-      throw SmartAccountCredentialException.notFound(credentialId);
+      throw SmartAccountCredentialException.notFound(canonicalId);
     }
 
     final contractId = credential.contractId;
@@ -524,7 +448,7 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
         : await _storage.getAll();
 
     for (final cred in allCredentials) {
-      if (cred.isPrimary && cred.credentialId != credentialId) {
+      if (cred.isPrimary && cred.credentialId != credential.credentialId) {
         try {
           await _storage.update(
             cred.credentialId,
@@ -538,16 +462,10 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
       }
     }
 
-    const update = OZStoredCredentialUpdate(isPrimary: true);
-    try {
-      await _storage.update(credentialId, update);
-    } on SmartAccountCredentialException {
-      rethrow;
-    } on SmartAccountStorageException {
-      rethrow;
-    } catch (e) {
-      throw SmartAccountStorageException.writeFailed(credentialId, cause: e);
-    }
+    await _updateRecord(
+      canonicalId,
+      const OZStoredCredentialUpdate(isPrimary: true),
+    );
   }
 
   /// Clears every credential from storage. Irreversible; intended for
@@ -563,6 +481,102 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
       throw SmartAccountStorageException.writeFailed('all', cause: e);
     }
   }
+
+  /// Reads the record of [canonicalId], stored under that spelling or under
+  /// its padded spelling, which apps may have passed to the writers. When
+  /// both entries exist, the one with status `deployed` and a birth WASM
+  /// hash wins, otherwise the canonical one.
+  Future<({OZStoredCredential? record, bool hasPaddedEntry})> _findRecord(
+    String canonicalId,
+  ) async {
+    final paddedId = ozPaddedCredentialId(canonicalId);
+    try {
+      final canonical = await _storage.get(canonicalId);
+      final padded = paddedId == canonicalId
+          ? null
+          : await _storage.get(paddedId);
+      final OZStoredCredential? record;
+      if (canonical == null) {
+        record = padded;
+      } else if (padded != null &&
+          _isApproved(padded) &&
+          !_isApproved(canonical)) {
+        record = padded;
+      } else {
+        record = canonical;
+      }
+      return (record: record, hasPaddedEntry: padded != null);
+    } on SmartAccountStorageException {
+      rethrow;
+    } catch (e) {
+      throw SmartAccountStorageException.readFailed(canonicalId, cause: e);
+    }
+  }
+
+  /// Applies [update] to the record of [canonicalId]. A record found under
+  /// the padded spelling is saved under [canonicalId] with every field, and
+  /// the padded entry is removed.
+  Future<void> _updateRecord(
+    String canonicalId,
+    OZStoredCredentialUpdate update,
+  ) async {
+    final found = await _findRecord(canonicalId);
+    final record = found.record;
+    if (record == null) {
+      throw SmartAccountCredentialException.notFound(canonicalId);
+    }
+    if (!found.hasPaddedEntry) {
+      try {
+        await _storage.update(canonicalId, update);
+      } on SmartAccountException {
+        rethrow;
+      } catch (e) {
+        throw SmartAccountStorageException.writeFailed(canonicalId, cause: e);
+      }
+      return;
+    }
+    await _saveRecord(
+      record.applyUpdate(update).copyWith(credentialId: canonicalId),
+      removePadded: true,
+    );
+  }
+
+  /// Saves [record] under its canonical ID and, with [removePadded], removes
+  /// the entry under the padded spelling.
+  Future<void> _saveRecord(
+    OZStoredCredential record, {
+    required bool removePadded,
+  }) async {
+    final canonicalId = record.credentialId;
+    try {
+      await _storage.save(record);
+      if (removePadded) {
+        await _storage.delete(ozPaddedCredentialId(canonicalId));
+      }
+    } on SmartAccountStorageException {
+      rethrow;
+    } catch (e) {
+      throw SmartAccountStorageException.writeFailed(canonicalId, cause: e);
+    }
+  }
+
+  /// Removes the record of [canonicalId] under both spellings.
+  Future<void> _deleteRecord(String canonicalId) async {
+    final paddedId = ozPaddedCredentialId(canonicalId);
+    try {
+      await _storage.delete(canonicalId);
+      if (paddedId != canonicalId) await _storage.delete(paddedId);
+    } on SmartAccountStorageException {
+      rethrow;
+    } catch (e) {
+      throw SmartAccountStorageException.writeFailed(canonicalId, cause: e);
+    }
+  }
+
+  /// Whether this device verified the wallet of [record].
+  static bool _isApproved(OZStoredCredential record) =>
+      record.deploymentStatus == OZCredentialDeploymentStatus.deployed &&
+      record.birthWasmHash != null;
 }
 
 /// Result of synchronising every credential against on-chain state.

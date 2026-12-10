@@ -934,7 +934,7 @@ void main() {
       );
       final saved = await credentials.saveCredential(
         credentialId: _credentialIdB64,
-        publicKey: _bytes(65),
+        publicKey: p256GeneratorPublicKey(),
       );
       expect(saved.contractId, '');
       final soroban = MockSorobanServer();

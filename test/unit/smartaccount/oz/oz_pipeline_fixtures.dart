@@ -43,6 +43,8 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart'
         InvokeHostFunctionOperation,
         SACClient;
 
+export '../core/mock_webauthn_provider.dart' show p256GeneratorPublicKey;
+
 /// Test fixture: a fake transaction-operations kit that supplies just enough
 /// surface to drive pipeline-level test cases without opening real network
 /// connections. The default [_sorobanServer] is a [_NullSorobanServer] that

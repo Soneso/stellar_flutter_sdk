@@ -46,15 +46,13 @@ import org.json.JSONObject
  * - `STORAGE_WRITE_FAILED`
  * - `CREDENTIAL_NOT_FOUND` (only emitted by `storage.update`)
  *
- * ### Asymmetric corruption handling
+ * ### Corrupt entries
  *
- * - `storage.get` returns `null` if the stored entry cannot be decoded; the
- *   corruption is logged via `Log.w` but not surfaced.
- * - `storage.getAll` skips corrupted entries (logged) and returns the
- *   valid subset.
- * - `storage.update` emits `STORAGE_READ_FAILED` when the entry is corrupt
- *   because the read-modify-write sequence cannot proceed safely without
- *   a known prior state.
+ * Every read of an entry that cannot be decoded emits `STORAGE_READ_FAILED`:
+ * `storage.get`, `storage.getByContract`, `storage.getAll`, `storage.update`
+ * and `storage.getSession`. `storage.clear` removes entries by key prefix
+ * without decoding them. `storage.getSession` returns an expired session;
+ * the Dart kit clears it.
  *
  * ### Storage layout
  *
@@ -191,14 +189,7 @@ class AndroidStorageAdapter(
                     result.success(null)
                     return@withLock
                 }
-                val map = decodeCredential(raw, credentialId)
-                if (map == null) {
-                    // Corruption surfaces as `null` for `get`; the asymmetry
-                    // versus `update` is documented on the Dart bridge.
-                    result.success(null)
-                    return@withLock
-                }
-                result.success(map)
+                result.success(decodeCredential(raw, credentialId))
             } catch (e: Exception) {
                 result.error(
                     "STORAGE_READ_FAILED",
@@ -311,13 +302,12 @@ class AndroidStorageAdapter(
                     )
                     return@withLock
                 }
-                val existing = decodeCredentialOrNull(raw)
-                if (existing == null) {
-                    // Corruption surfaces as STORAGE_READ_FAILED on update —
-                    // the read-modify-write sequence is not safe to continue.
+                val existing = try {
+                    decodeCredential(raw, credentialId)
+                } catch (e: CorruptEntryException) {
                     result.error(
                         "STORAGE_READ_FAILED",
-                        "Storage read failed for key: credential:$credentialId (corrupt entry)",
+                        "Storage read failed for key: credential:$credentialId (${e.message})",
                         null
                     )
                     return@withLock
@@ -422,21 +412,7 @@ class AndroidStorageAdapter(
                     result.success(null)
                     return@withLock
                 }
-                val map = decodeSession(raw)
-                if (map == null) {
-                    result.success(null)
-                    return@withLock
-                }
-                val expiresAt = (map["expiresAt"] as? Number)?.toLong()
-                if (expiresAt != null && System.currentTimeMillis() >= expiresAt) {
-                    val removed = prefs.edit().remove(SESSION_KEY).commit()
-                    if (!removed) {
-                        Log.w(TAG, "Failed to remove expired session from storage")
-                    }
-                    result.success(null)
-                    return@withLock
-                }
-                result.success(map)
+                result.success(decodeSession(raw))
             } catch (e: Exception) {
                 result.error(
                     "STORAGE_READ_FAILED",
@@ -478,36 +454,21 @@ class AndroidStorageAdapter(
         for (key in keys) {
             if (!key.startsWith(CREDENTIAL_KEY_PREFIX)) continue
             val raw = prefs.getString(key, null) ?: continue
-            val credentialId = key.removePrefix(CREDENTIAL_KEY_PREFIX)
-            val decoded = decodeCredential(raw, credentialId)
-            if (decoded != null) all.add(decoded)
+            all.add(decodeCredential(raw, key.removePrefix(CREDENTIAL_KEY_PREFIX)))
         }
         return all
     }
 
-    private fun decodeCredential(raw: String, credentialId: String): Map<String, Any?>? {
+    private fun decodeCredential(raw: String, credentialId: String): Map<String, Any?> =
+        decodeEntry(raw, "credential:$credentialId")
+
+    private fun decodeSession(raw: String): Map<String, Any?> = decodeEntry(raw, "session")
+
+    private fun decodeEntry(raw: String, key: String): Map<String, Any?> {
         return try {
             jsonObjectToMap(JSONObject(raw))
         } catch (e: JSONException) {
-            Log.w(TAG, "Failed to deserialize credential $credentialId: ${e.message}")
-            null
-        }
-    }
-
-    private fun decodeCredentialOrNull(raw: String): Map<String, Any?>? {
-        return try {
-            jsonObjectToMap(JSONObject(raw))
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun decodeSession(raw: String): Map<String, Any?>? {
-        return try {
-            jsonObjectToMap(JSONObject(raw))
-        } catch (e: JSONException) {
-            Log.w(TAG, "Failed to deserialize session: ${e.message}")
-            null
+            throw CorruptEntryException("corrupt entry $key: ${e.message}")
         }
     }
 
@@ -587,6 +548,9 @@ class AndroidStorageAdapter(
         }
         return null
     }
+
+    /** An entry whose stored JSON cannot be decoded. */
+    private class CorruptEntryException(message: String) : Exception(message)
 
     companion object {
         const val TAG: String = "AndroidStorageAdapter"

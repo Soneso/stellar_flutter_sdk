@@ -180,7 +180,7 @@ final class IOSStorageAdapterTests: XCTestCase {
         XCTAssertEqual(thisCred?.count, 1, "Expected exactly one index entry for the overwritten credential")
     }
 
-    func test_corrupted_payload_returns_nil_on_get() {
+    func test_corrupted_payload_throws_storage_read_failed_on_get() {
         let credentialId = uniqueCredentialId("corrupt_get")
         // Write garbage bytes that will never decode as JSON.
         keychainWriteRaw(
@@ -188,7 +188,41 @@ final class IOSStorageAdapterTests: XCTestCase {
             data: Data([0xff, 0xfe, 0xfd, 0xfc])
         )
         let result = invoke(method: "storage.get", arguments: ["credentialId": credentialId])
-        XCTAssertNil(result, "Get of corrupted entry must return nil, got: \(String(describing: result))")
+        let error = result as? FlutterError
+        XCTAssertEqual(error?.code, "STORAGE_READ_FAILED", "Got: \(String(describing: result))")
+    }
+
+    func test_corrupted_indexed_payload_throws_storage_read_failed_on_list_reads() {
+        let credentialId = uniqueCredentialId("corrupt_list")
+        XCTAssertNil(invoke(
+            method: "storage.save",
+            arguments: ["credential": sampleCredential(id: credentialId, contractId: "C_LIST")]
+        ))
+        keychainWriteRaw(account: "cred_" + credentialId, data: Data([0x00, 0x01]))
+
+        let reads: [(method: String, arguments: Any?)] = [
+            ("storage.getAll", nil),
+            ("storage.getByContract", ["contractId": "C_LIST"]),
+        ]
+        for (method, arguments) in reads {
+            let error = invoke(method: method, arguments: arguments) as? FlutterError
+            XCTAssertEqual(error?.code, "STORAGE_READ_FAILED", method)
+        }
+    }
+
+    func test_new_statuses_and_record_fields_pass_through() {
+        let credentialId = uniqueCredentialId("verified")
+        var credential = sampleCredential(id: credentialId, contractId: "C_VERIFIED")
+        credential["deploymentStatus"] = "deployed"
+        credential["contextRuleId"] = NSNumber(value: 3)
+        credential["birthWasmHash"] = String(repeating: "ab", count: 32)
+        XCTAssertNil(invoke(method: "storage.save", arguments: ["credential": credential]))
+
+        let map = invoke(method: "storage.get", arguments: ["credentialId": credentialId])
+            as? [String: Any?]
+        XCTAssertEqual(map?["deploymentStatus"] as? String, "deployed")
+        XCTAssertEqual(map?["contextRuleId"] as? Int, 3)
+        XCTAssertEqual(map?["birthWasmHash"] as? String, String(repeating: "ab", count: 32))
     }
 
     func test_corrupted_payload_throws_storage_read_failed_on_update() {
@@ -207,9 +241,34 @@ final class IOSStorageAdapterTests: XCTestCase {
         let error = result as? FlutterError
         XCTAssertEqual(error?.code, "STORAGE_READ_FAILED")
         XCTAssertTrue(
-            error?.message?.contains("Corrupted") == true,
+            error?.message?.contains("Corrupt entry") == true,
             "Expected message to mention corruption, got: \(String(describing: error?.message))"
         )
+    }
+
+    func test_corrupted_index_fails_list_reads_and_writes_without_change() {
+        let kept = uniqueCredentialId("index_kept")
+        let added = uniqueCredentialId("index_added")
+        XCTAssertNil(invoke(
+            method: "storage.save",
+            arguments: ["credential": sampleCredential(id: kept)]
+        ))
+        keychainWriteRaw(account: "credential_index", data: Data([0xff]))
+
+        let calls: [(method: String, arguments: Any?)] = [
+            ("storage.getAll", nil),
+            ("storage.save", ["credential": sampleCredential(id: added)]),
+            ("storage.delete", ["credentialId": kept]),
+        ]
+        for (method, arguments) in calls {
+            let error = invoke(method: method, arguments: arguments) as? FlutterError
+            XCTAssertEqual(error?.code, "STORAGE_READ_FAILED", method)
+        }
+        XCTAssertNotNil(invoke(method: "storage.get", arguments: ["credentialId": kept]))
+        XCTAssertNil(invoke(method: "storage.get", arguments: ["credentialId": added]))
+
+        // The corrupt index would fail the deletes of tearDown.
+        XCTAssertNil(invoke(method: "storage.clear", arguments: nil))
     }
 
     // ========================================================================
@@ -233,6 +292,22 @@ final class IOSStorageAdapterTests: XCTestCase {
         XCTAssertNil(invoke(method: "storage.getSession", arguments: nil))
     }
 
+    func test_clear_removes_undecodable_and_unindexed_entries() {
+        let unindexed = uniqueCredentialId("unindexed")
+        keychainWriteRaw(account: "cred_" + unindexed, data: Data([0xff]))
+        keychainWriteRaw(account: "credential_index", data: Data([0xff]))
+        keychainWriteRaw(account: "session_current", data: Data([0xff]))
+
+        XCTAssertNil(invoke(method: "storage.clear", arguments: nil))
+
+        XCTAssertNil(invoke(method: "storage.get", arguments: ["credentialId": unindexed]))
+        XCTAssertNil(invoke(method: "storage.getSession", arguments: nil))
+        XCTAssertEqual(
+            (invoke(method: "storage.getAll", arguments: nil) as? [Any])?.count,
+            0
+        )
+    }
+
     // ========================================================================
     // Session
     // ========================================================================
@@ -247,20 +322,25 @@ final class IOSStorageAdapterTests: XCTestCase {
         XCTAssertEqual(result?["contractId"] as? String, session["contractId"] as? String)
     }
 
-    func test_get_session_returns_nil_when_expired() {
+    func test_get_session_returns_expired_session() {
         // ExpiresAt one second ago.
         let expired = Int64(Date().timeIntervalSince1970 * 1000.0) - 1000
         XCTAssertNil(invoke(
             method: "storage.saveSession",
             arguments: ["session": sampleSession(expiresAt: expired)]
         ))
-        let result = invoke(method: "storage.getSession", arguments: nil)
-        XCTAssertNil(result, "Expired session must auto-clear and return nil, got: \(String(describing: result))")
+        // The Dart kit clears an expired session, so the adapter returns it
+        // and keeps it.
+        for _ in 0..<2 {
+            let result = invoke(method: "storage.getSession", arguments: nil) as? [String: Any?]
+            XCTAssertEqual((result?["expiresAt"] as? NSNumber)?.int64Value, expired)
+        }
+    }
 
-        // Calling getSession a second time must also return nil; the
-        // first call should have purged the entry.
-        let second = invoke(method: "storage.getSession", arguments: nil)
-        XCTAssertNil(second)
+    func test_get_session_throws_storage_read_failed_when_corrupted() {
+        keychainWriteRaw(account: "session_current", data: Data([0xff]))
+        let error = invoke(method: "storage.getSession", arguments: nil) as? FlutterError
+        XCTAssertEqual(error?.code, "STORAGE_READ_FAILED")
     }
 
     func test_clear_session_removes_session_only_not_credentials() {

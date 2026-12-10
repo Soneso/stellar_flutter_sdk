@@ -11,6 +11,9 @@ const Map<SmartAccountErrorCode, int> _codeTable = {
   SmartAccountErrorCode.walletAlreadyExists: 2002,
   SmartAccountErrorCode.walletNotFound: 2003,
   SmartAccountErrorCode.walletCodeNotAccepted: 2005,
+  SmartAccountErrorCode.walletProvenanceUnverified: 2006,
+  SmartAccountErrorCode.walletOwnershipUnverified: 2007,
+  SmartAccountErrorCode.walletIndexerBehind: 2008,
   SmartAccountErrorCode.credentialNotFound: 3001,
   SmartAccountErrorCode.credentialAlreadyExists: 3002,
   SmartAccountErrorCode.credentialInvalid: 3003,
@@ -47,6 +50,11 @@ final Map<SmartAccountErrorCode, Type> _expectedArmType = {
   SmartAccountErrorCode.walletNotFound: SmartAccountWalletNotFound,
   SmartAccountErrorCode.walletCodeNotAccepted:
       SmartAccountWalletCodeNotAccepted,
+  SmartAccountErrorCode.walletProvenanceUnverified:
+      SmartAccountWalletProvenanceUnverified,
+  SmartAccountErrorCode.walletOwnershipUnverified:
+      SmartAccountWalletOwnershipUnverified,
+  SmartAccountErrorCode.walletIndexerBehind: SmartAccountWalletIndexerBehind,
   SmartAccountErrorCode.credentialNotFound: SmartAccountCredentialNotFound,
   SmartAccountErrorCode.credentialAlreadyExists:
       SmartAccountCredentialAlreadyExists,
@@ -120,10 +128,10 @@ void main() {
   });
 
   group('SmartAccountErrorCode', () {
-    test('test_smart_account_error_code_has_29_distinct_numeric_values', () {
+    test('test_smart_account_error_code_has_32_distinct_numeric_values', () {
       final allValues = SmartAccountErrorCode.values.map((c) => c.code).toSet();
-      expect(SmartAccountErrorCode.values.length, 29);
-      expect(allValues.length, 29);
+      expect(SmartAccountErrorCode.values.length, 32);
+      expect(allValues.length, 32);
     });
 
     test('test_smart_account_error_code_INVALID_CONFIG_equals_1001', () {
@@ -135,9 +143,9 @@ void main() {
     });
 
     test(
-      'test_smart_account_error_code_all_29_codes_match_authoritative_table',
+      'test_smart_account_error_code_all_32_codes_match_authoritative_table',
       () {
-        expect(_codeTable.length, 29);
+        expect(_codeTable.length, 32);
         _codeTable.forEach((code, expected) {
           expect(code.code, expected, reason: 'Mismatch for $code');
         });
@@ -193,7 +201,7 @@ void main() {
       expect(wrapped.code, SmartAccountErrorCode.invalidInput);
     });
 
-    test('test_wrap_error_maps_each_of_29_codes_to_correct_arm', () {
+    test('test_wrap_error_maps_each_of_32_codes_to_correct_arm', () {
       for (final code in SmartAccountErrorCode.values) {
         final wrapped = SmartAccountException.wrapError(
           Exception('underlying'),
@@ -224,6 +232,36 @@ void main() {
       expect(codeErr.actualWasmHash, isNull);
       expect(codeErr.acceptedWasmHashes, isEmpty);
     });
+
+    test('test_wrap_error_connect_verification_errors_clear_fields', () {
+      final cause = Exception('unverified');
+      final provenance =
+          SmartAccountException.wrapError(
+                cause,
+                defaultCode: SmartAccountErrorCode.walletProvenanceUnverified,
+              )
+              as SmartAccountWalletProvenanceUnverified;
+      expect(provenance.contractId, isNull);
+      expect(provenance.reason, isNull);
+      expect(provenance.cause, same(cause));
+      final ownership =
+          SmartAccountException.wrapError(
+                cause,
+                defaultCode: SmartAccountErrorCode.walletOwnershipUnverified,
+              )
+              as SmartAccountWalletOwnershipUnverified;
+      expect(ownership.contractId, isNull);
+      expect(ownership.credentialId, isNull);
+      final behind =
+          SmartAccountException.wrapError(
+                cause,
+                defaultCode: SmartAccountErrorCode.walletIndexerBehind,
+              )
+              as SmartAccountWalletIndexerBehind;
+      expect(behind.contractId, isNull);
+      expect(behind.indexedThroughLedger, isNull);
+      expect(behind.latestLedger, isNull);
+    });
   });
 
   group('Sealed-subtype arm counts', () {
@@ -240,8 +278,11 @@ void main() {
           SmartAccountWalletAlreadyExists,
           SmartAccountWalletNotFound,
           SmartAccountWalletCodeNotAccepted,
+          SmartAccountWalletProvenanceUnverified,
+          SmartAccountWalletOwnershipUnverified,
+          SmartAccountWalletIndexerBehind,
         }.length,
-        4,
+        7,
       );
       // Credential: 4
       expect(
@@ -477,6 +518,67 @@ void main() {
       ]);
     });
 
+    test('connect verification factories', () {
+      const contractId =
+          'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';
+      final cause = Exception('history');
+      final provenance = SmartAccountWalletException.provenanceUnverified(
+        contractId: contractId,
+        reason: SmartAccountWalletProvenanceReason.creationHistoryUnavailable,
+        details: 'No source holds the creation transaction.',
+        cause: cause,
+      );
+      expect(provenance.code.code, 2006);
+      expect(
+        provenance.message,
+        'Wallet $contractId has unverified birth provenance. '
+        'No source holds the creation transaction.',
+      );
+      expect(provenance.contractId, contractId);
+      expect(
+        provenance.reason,
+        SmartAccountWalletProvenanceReason.creationHistoryUnavailable,
+      );
+      expect(provenance.cause, same(cause));
+
+      final ownership = SmartAccountWalletException.ownershipUnverified(
+        contractId: contractId,
+        credentialId: 'AQID',
+        details: 'The verifier refused the assertion.',
+      );
+      expect(ownership.code.code, 2007);
+      expect(ownership.message, 'The verifier refused the assertion.');
+      expect(ownership.contractId, contractId);
+      expect(ownership.credentialId, 'AQID');
+
+      final behind = SmartAccountWalletException.indexerBehind(
+        contractId: contractId,
+        indexedThroughLedger: 100,
+        latestLedger: 101,
+      );
+      expect(behind.code.code, 2008);
+      expect(behind.contractId, contractId);
+      expect(behind.indexedThroughLedger, 100);
+      expect(behind.latestLedger, 101);
+      expect(behind.message, contains('through 100'));
+      expect(behind.message, contains('latest ledger is 101'));
+    });
+
+    test('provenance reasons mark the permanent outcomes', () {
+      expect(
+        SmartAccountWalletProvenanceReason.values
+            .where((reason) => reason.isPermanent)
+            .toSet(),
+        {
+          SmartAccountWalletProvenanceReason.notTopLevelCreation,
+          SmartAccountWalletProvenanceReason.creationHashUnknown,
+          SmartAccountWalletProvenanceReason.creationHistoryUnavailable,
+          SmartAccountWalletProvenanceReason.indexerTargetMissing,
+        },
+      );
+      expect(SmartAccountWalletProvenanceReason.values, hasLength(13));
+    });
+
     test('credential factories', () {
       expect(
         SmartAccountCredentialException.notFound('cid'),
@@ -686,6 +788,9 @@ void main() {
         SmartAccountWalletAlreadyExists('a'),
         SmartAccountWalletNotFound('a'),
         SmartAccountWalletCodeNotAccepted('a'),
+        SmartAccountWalletProvenanceUnverified('a'),
+        SmartAccountWalletOwnershipUnverified('a'),
+        SmartAccountWalletIndexerBehind('a'),
         SmartAccountCredentialNotFound('a'),
         SmartAccountCredentialAlreadyExists('a'),
         SmartAccountCredentialInvalid('a'),
@@ -730,7 +835,7 @@ void main() {
 
       // Inventory: the switch above lists 10 sealed sub-types, matching the
       // expected error-class tree.
-      expect(samples.length, 29);
+      expect(samples.length, 32);
     });
   });
 }

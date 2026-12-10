@@ -4,7 +4,6 @@
 
 import 'dart:async';
 import 'dart:convert';
-import 'dart:developer' as developer;
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 
@@ -97,9 +96,13 @@ class OZLocalStorageAdapter implements OZStorageAdapter {
       final storage = _requireLocalStorage();
       try {
         final json = _serializeCredential(credential);
-        final key = _credentialKey(credential.credentialId);
-        storage.setItem(key, json);
-        _addToIndex(storage, credential.credentialId);
+        final index = _readIndex(storage);
+        storage.setItem(_credentialKey(credential.credentialId), json);
+        if (!index.contains(credential.credentialId)) {
+          _writeIndex(storage, [...index, credential.credentialId]);
+        }
+      } on SmartAccountStorageException {
+        rethrow;
       } on Object catch (e) {
         final messageStr = _readJsErrorMessage(e) ?? 'Unknown error';
         if (messageStr.toLowerCase().contains('quota')) {
@@ -118,86 +121,68 @@ class OZLocalStorageAdapter implements OZStorageAdapter {
 
   @override
   Future<OZStoredCredential?> get(String credentialId) {
-    return _withLock<OZStoredCredential?>(() {
-      final storage = _requireLocalStorage();
-      final key = _credentialKey(credentialId);
-      final json = storage.getItem(key);
-      if (json == null) return null;
-      try {
-        return _deserializeCredential(json);
-      } on Object catch (e) {
-        throw SmartAccountStorageException.readFailed(
-          'credential:$credentialId',
-          cause: Exception(
-            _readJsErrorMessage(e) ?? 'Failed to deserialize credential',
-          ),
-        );
-      }
-    });
+    return _withLock<OZStoredCredential?>(
+      () => _readCredential(_requireLocalStorage(), credentialId),
+    );
   }
 
   @override
   Future<List<OZStoredCredential>> getByContract(String contractId) {
     return _withLock<List<OZStoredCredential>>(() {
-      final storage = _requireLocalStorage();
-      final index = _readIndex(storage);
-      final result = <OZStoredCredential>[];
-      for (final id in index) {
-        final key = _credentialKey(id);
-        final json = storage.getItem(key);
-        if (json == null) continue;
-        try {
-          final cred = _deserializeCredential(json);
-          if (cred.contractId == contractId) {
-            result.add(cred);
-          }
-        } on Object catch (e) {
-          final message = _readJsErrorMessage(e) ?? 'unknown error';
-          developer.log(
-            "OZLocalStorageAdapter: corrupted credential data for '$id', "
-            'skipping: $message',
-            name: 'OZLocalStorageAdapter',
-            level: 900,
-          );
-        }
-      }
-      return List<OZStoredCredential>.unmodifiable(result);
+      return List<OZStoredCredential>.unmodifiable(
+        _readAllCredentials().where((cred) => cred.contractId == contractId),
+      );
     });
   }
 
   @override
   Future<List<OZStoredCredential>> getAll() {
     return _withLock<List<OZStoredCredential>>(() {
-      final storage = _requireLocalStorage();
-      final index = _readIndex(storage);
-      final result = <OZStoredCredential>[];
-      for (final credentialId in index) {
-        final key = _credentialKey(credentialId);
-        final json = storage.getItem(key);
-        if (json == null) continue;
-        try {
-          result.add(_deserializeCredential(json));
-        } on Object catch (e) {
-          final message = _readJsErrorMessage(e) ?? 'unknown error';
-          developer.log(
-            "OZLocalStorageAdapter: corrupted credential data for "
-            "'$credentialId', skipping: $message",
-            name: 'OZLocalStorageAdapter',
-            level: 900,
-          );
-        }
-      }
-      return List<OZStoredCredential>.unmodifiable(result);
+      return List<OZStoredCredential>.unmodifiable(_readAllCredentials());
     });
+  }
+
+  /// Reads every indexed credential. Must only be called from inside a
+  /// lock-held body.
+  List<OZStoredCredential> _readAllCredentials() {
+    final storage = _requireLocalStorage();
+    final result = <OZStoredCredential>[];
+    for (final credentialId in _readIndex(storage)) {
+      final credential = _readCredential(storage, credentialId);
+      if (credential != null) result.add(credential);
+    }
+    return result;
+  }
+
+  /// Returns the credential stored under [credentialId], or `null` when no
+  /// entry exists. Throws [SmartAccountStorageReadFailed] when the entry
+  /// cannot be decoded.
+  OZStoredCredential? _readCredential(
+    web.Storage storage,
+    String credentialId,
+  ) {
+    final json = storage.getItem(_credentialKey(credentialId));
+    if (json == null) return null;
+    try {
+      return _deserializeCredential(json);
+    } on Object catch (e) {
+      throw SmartAccountStorageException.readFailed(
+        'credential:$credentialId',
+        cause: Exception(
+          _readJsErrorMessage(e) ?? 'Failed to deserialize credential',
+        ),
+      );
+    }
   }
 
   @override
   Future<void> delete(String credentialId) {
     return _withLock<void>(() {
       final storage = _requireLocalStorage();
-      final key = _credentialKey(credentialId);
-      storage.removeItem(key);
-      _removeFromIndex(storage, credentialId);
+      // Read first, so an unreadable index fails the delete before any change.
+      final index = _readIndex(storage);
+      storage.removeItem(_credentialKey(credentialId));
+      _writeIndex(storage, List<String>.from(index)..remove(credentialId));
     });
   }
 
@@ -206,20 +191,9 @@ class OZLocalStorageAdapter implements OZStorageAdapter {
     return _withLock<void>(() {
       final storage = _requireLocalStorage();
       final key = _credentialKey(credentialId);
-      final json = storage.getItem(key);
-      if (json == null) {
+      final existing = _readCredential(storage, credentialId);
+      if (existing == null) {
         throw SmartAccountCredentialException.notFound(credentialId);
-      }
-      OZStoredCredential existing;
-      try {
-        existing = _deserializeCredential(json);
-      } on Object catch (e) {
-        throw SmartAccountStorageException.readFailed(
-          'credential:$credentialId',
-          cause: Exception(
-            _readJsErrorMessage(e) ?? 'Failed to deserialize credential',
-          ),
-        );
       }
       final updated = existing.applyUpdate(updates);
       final updatedJson = _serializeCredential(updated);
@@ -239,9 +213,17 @@ class OZLocalStorageAdapter implements OZStorageAdapter {
   Future<void> clear() {
     return _withLock<void>(() {
       final storage = _requireLocalStorage();
-      final index = _readIndex(storage);
-      for (final credentialId in index) {
-        storage.removeItem(_credentialKey(credentialId));
+      final credentialPrefix = _prefixedKey(_credKeyPrefix);
+      // Collected first: removing items while iterating shifts the indexes.
+      final credentialKeys = <String>[];
+      for (var i = 0; i < storage.length; i++) {
+        final key = storage.key(i);
+        if (key != null && key.startsWith(credentialPrefix)) {
+          credentialKeys.add(key);
+        }
+      }
+      for (final key in credentialKeys) {
+        storage.removeItem(key);
       }
       storage.removeItem(_prefixedKey(_credIndexKey));
       _clearSessionUnlocked(storage);
@@ -276,12 +258,7 @@ class OZLocalStorageAdapter implements OZStorageAdapter {
       final json = storage.getItem(_prefixedKey(_sessionKey));
       if (json == null) return null;
       try {
-        final session = _deserializeSession(json);
-        if (session.isExpired) {
-          _clearSessionUnlocked(storage);
-          return null;
-        }
-        return session;
+        return _deserializeSession(json);
       } on Object catch (e) {
         throw SmartAccountStorageException.readFailed(
           'session',
@@ -322,36 +299,29 @@ class OZLocalStorageAdapter implements OZStorageAdapter {
   // Index management
   // ---------------------------------------------------------------------------
 
+  /// Throws [SmartAccountStorageReadFailed] when the index cannot be
+  /// decoded, so that a list read hides no credential and a save keeps the
+  /// index of the stored ones.
   List<String> _readIndex(web.Storage storage) {
     final indexKey = _prefixedKey(_credIndexKey);
     final raw = storage.getItem(indexKey);
     if (raw == null) return const <String>[];
     try {
-      final decoded = jsonDecode(raw);
-      if (decoded is! List) return const <String>[];
-      return decoded.map((e) => e as String).toList(growable: false);
-    } on Object {
-      return const <String>[];
+      final decoded = jsonDecode(raw) as List<Object?>;
+      return decoded.map((e) => e! as String).toList(growable: false);
+    } on Object catch (e) {
+      throw SmartAccountStorageException.readFailed(
+        _credIndexKey,
+        cause: Exception(
+          _readJsErrorMessage(e) ?? 'Failed to deserialize credential index',
+        ),
+      );
     }
   }
 
   void _writeIndex(web.Storage storage, List<String> index) {
     final indexKey = _prefixedKey(_credIndexKey);
     storage.setItem(indexKey, jsonEncode(index));
-  }
-
-  void _addToIndex(web.Storage storage, String credentialId) {
-    final index = List<String>.from(_readIndex(storage));
-    if (!index.contains(credentialId)) {
-      index.add(credentialId);
-    }
-    _writeIndex(storage, index);
-  }
-
-  void _removeFromIndex(web.Storage storage, String credentialId) {
-    final index = List<String>.from(_readIndex(storage));
-    index.remove(credentialId);
-    _writeIndex(storage, index);
   }
 
   // ---------------------------------------------------------------------------

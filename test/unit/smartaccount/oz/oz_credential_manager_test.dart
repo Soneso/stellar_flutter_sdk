@@ -12,14 +12,7 @@ import '../../soroban/contract_address_guard_fixtures.dart';
 import 'mock_dio_adapter.dart';
 import 'oz_pipeline_fixtures.dart';
 
-Uint8List _testPublicKey() {
-  final out = Uint8List(SmartAccountConstants.secp256r1PublicKeySize);
-  out[0] = SmartAccountConstants.uncompressedPubkeyPrefix;
-  for (var i = 1; i < out.length; i++) {
-    out[i] = i & 0xFF;
-  }
-  return out;
-}
+Uint8List _testPublicKey() => p256GeneratorPublicKey();
 
 const String _contractA =
     'CDCYWK73YTYFJZZSJ5V7EDFNHYBG4QN3VUNG2IGD27KJDDPNCZKBCBXK';
@@ -54,12 +47,12 @@ void main() {
       final ctx = _newKitWithManager();
 
       await ctx.manager.createPendingCredential(
-        credentialId: 'cred-1',
+        credentialId: 'cred-100',
         publicKey: _testPublicKey(),
         contractId: _contractA,
       );
       await ctx.manager.createPendingCredential(
-        credentialId: 'cred-2',
+        credentialId: 'cred-200',
         publicKey: _testPublicKey(),
         contractId: _contractA,
       );
@@ -67,11 +60,32 @@ void main() {
       final all = await ctx.manager.getAllCredentials();
       expect(all.length, 2);
       final ids = all.map((c) => c.credentialId).toSet();
-      expect(ids, containsAll(<String>['cred-1', 'cred-2']));
+      expect(ids, containsAll(<String>['cred-100', 'cred-200']));
     });
   });
 
   group('OZCredentialManager.getPendingCredentials', () {
+    test('returns occupied credentials and leaves out deployed ones', () async {
+      final ctx = _newKitWithManager();
+      final storage = ctx.kit.getStorage();
+      for (final (id, status) in [
+        ('AQID', OZCredentialDeploymentStatus.occupied),
+        ('BAUG', OZCredentialDeploymentStatus.deployed),
+      ]) {
+        await storage.save(
+          OZStoredCredential(
+            credentialId: id,
+            publicKey: _testPublicKey(),
+            deploymentStatus: status,
+          ),
+        );
+      }
+
+      final pending = await ctx.manager.getPendingCredentials();
+
+      expect(pending.map((c) => c.credentialId), ['AQID']);
+    });
+
     test('returns both pending and failed credentials', () async {
       final ctx = _newKitWithManager();
 
@@ -81,13 +95,13 @@ void main() {
         contractId: _contractA,
       );
       await ctx.manager.createPendingCredential(
-        credentialId: 'cred-failed',
+        credentialId: 'cred-failed0',
         publicKey: _testPublicKey(),
         contractId: _contractB,
       );
       await ctx.manager.recordDeploymentOutcome(
         status: OZCredentialDeploymentStatus.failed,
-        credentialId: 'cred-failed',
+        credentialId: 'cred-failed0',
         error: 'Insufficient balance',
       );
       await ctx.manager.recordDeploymentOutcome(
@@ -97,23 +111,25 @@ void main() {
         transactionHash: 'pending-hash',
       );
       await ctx.manager.recordDeploymentOutcome(
-        credentialId: 'cred-failed',
+        credentialId: 'cred-failed0',
         error: 'Failed on-chain',
         status: OZCredentialDeploymentStatus.failed,
         transactionHash: 'failed-hash',
       );
       await ctx.manager.recordDeploymentOutcome(
         status: OZCredentialDeploymentStatus.failed,
-        credentialId: 'cred-failed',
+        credentialId: 'cred-failed0',
         error: 'Retry rejected',
       );
 
       final pending = await ctx.manager.getPendingCredentials();
       expect(pending.length, 2);
       final ids = pending.map((c) => c.credentialId).toSet();
-      expect(ids, containsAll(<String>['cred-pending', 'cred-failed']));
+      expect(ids, containsAll(<String>['cred-pending', 'cred-failed0']));
 
-      final failed = pending.firstWhere((c) => c.credentialId == 'cred-failed');
+      final failed = pending.firstWhere(
+        (c) => c.credentialId == 'cred-failed0',
+      );
       expect(failed.deploymentStatus, OZCredentialDeploymentStatus.failed);
       expect(failed.deploymentTransactionHash, 'failed-hash');
       expect(failed.deploymentError, 'Retry rejected');
@@ -137,17 +153,17 @@ void main() {
       final ctx = _newKitWithManager();
 
       final saved = await ctx.manager.saveCredential(
-        credentialId: 'saved-cred',
+        credentialId: 'saved-cred00',
         publicKey: _testPublicKey(),
         nickname: 'My MacBook',
         contractId: _contractA,
       );
 
-      expect(saved.credentialId, 'saved-cred');
+      expect(saved.credentialId, 'saved-cred00');
       expect(saved.nickname, 'My MacBook');
       expect(saved.deploymentStatus, OZCredentialDeploymentStatus.pending);
 
-      final retrieved = await ctx.manager.getCredential('saved-cred');
+      final retrieved = await ctx.manager.getCredential('saved-cred00');
       expect(retrieved, isNotNull);
       expect(retrieved!.nickname, 'My MacBook');
     });
@@ -173,6 +189,200 @@ void main() {
         throwsA(isA<SmartAccountInvalidInput>()),
       );
     });
+
+    test('both writers refuse a public key off the P-256 curve', () async {
+      final ctx = _newKitWithManager();
+      final offCurve = Uint8List(65)..[0] = 0x04;
+      offCurve[32] = 1;
+      offCurve[64] = 1;
+      final notOnCurve = throwsA(
+        isA<SmartAccountInvalidInput>().having(
+          (e) => e.message,
+          'message',
+          contains('not on the P-256 curve'),
+        ),
+      );
+      await expectLater(
+        ctx.manager.saveCredential(credentialId: 'AQID', publicKey: offCurve),
+        notOnCurve,
+      );
+      await expectLater(
+        ctx.manager.createPendingCredential(
+          credentialId: 'AQID',
+          publicKey: offCurve,
+          contractId: _contractA,
+        ),
+        notOnCurve,
+      );
+      expect(await ctx.manager.getAllCredentials(), isEmpty);
+    });
+
+    test('never overwrites a record this device verified', () async {
+      final ctx = _newKitWithManager();
+      final approved = OZStoredCredential(
+        credentialId: 'AQID',
+        publicKey: _testPublicKey(),
+        contractId: _contractA,
+        deploymentStatus: OZCredentialDeploymentStatus.deployed,
+        birthWasmHash: 'ab' * 32,
+      );
+      await ctx.kit.getStorage().save(approved);
+
+      await expectLater(
+        ctx.manager.saveCredential(
+          credentialId: 'AQID',
+          publicKey: _testPublicKey(),
+          contractId: _contractB,
+        ),
+        throwsA(
+          isA<SmartAccountCredentialAlreadyExists>().having(
+            (e) => e.code.code,
+            'code',
+            3002,
+          ),
+        ),
+      );
+      expect(await ctx.manager.getCredential('AQID'), approved);
+    });
+
+    test('overwrites an unapproved record as a pending one', () async {
+      final ctx = _newKitWithManager();
+      await ctx.kit.getStorage().save(
+        OZStoredCredential(
+          credentialId: 'AQID',
+          publicKey: _testPublicKey(),
+          contractId: _contractA,
+          deploymentStatus: OZCredentialDeploymentStatus.occupied,
+          deploymentError: 'profile mismatch',
+          contextRuleId: 2,
+        ),
+      );
+
+      final saved = await ctx.manager.saveCredential(
+        credentialId: 'AQID',
+        publicKey: _testPublicKey(),
+        contractId: _contractB,
+      );
+
+      expect(saved.deploymentStatus, OZCredentialDeploymentStatus.pending);
+      expect(saved.contextRuleId, isNull);
+      expect(saved.birthWasmHash, isNull);
+      expect(saved.deploymentError, isNull);
+      expect(await ctx.manager.getCredential('AQID'), saved);
+    });
+  });
+
+  group('OZCredentialManager credential ID spelling', () {
+    test('writers store the unpadded Base64URL spelling', () async {
+      final ctx = _newKitWithManager();
+      // Standard alphabet with padding for the bytes 0xfb 0xff.
+      final saved = await ctx.manager.saveCredential(
+        credentialId: '+/8=',
+        publicKey: _testPublicKey(),
+      );
+      expect(saved.credentialId, '-_8');
+      expect(await ctx.kit.getStorage().get('-_8'), isNotNull);
+      expect(await ctx.manager.getCredential('-_8='), saved);
+    });
+
+    test('a non-Base64 ID throws SmartAccountInvalidInput', () async {
+      final ctx = _newKitWithManager();
+      await expectLater(
+        ctx.manager.getCredential('not base64!'),
+        throwsA(
+          isA<SmartAccountInvalidInput>().having(
+            (e) => e.message,
+            'message',
+            contains('Credential ID is not Base64URL'),
+          ),
+        ),
+      );
+    });
+
+    test('the error of a malformed secret seed does not carry it', () async {
+      final ctx = _newKitWithManager();
+      // 57 characters cannot be Base64, so decoding fails on the seed text.
+      final malformed = '${KeyPair.random().secretSeed}A';
+      Object? failure;
+      try {
+        await ctx.manager.getCredential(malformed);
+      } catch (e) {
+        failure = e;
+      }
+      expect(failure, isA<SmartAccountInvalidInput>());
+      expect(failure.toString(), isNot(contains(malformed.substring(1, 56))));
+    });
+
+    test('a record under the padded spelling is found and moved on its next '
+        'write', () async {
+      final ctx = _newKitWithManager();
+      final storage = ctx.kit.getStorage();
+      // The bytes 0xfb 0xff: the spelling holds both URL-safe characters.
+      final legacy = OZStoredCredential(
+        credentialId: '-_8=',
+        publicKey: _testPublicKey(),
+        contractId: _contractA,
+        nickname: 'old',
+        transports: const ['internal'],
+        createdAt: 1700000000000,
+      );
+      await storage.save(legacy);
+
+      expect(await ctx.manager.getCredential('-_8'), legacy);
+
+      await ctx.manager.updateNickname('-_8', 'new');
+
+      expect(await storage.get('-_8='), isNull);
+      final moved = await storage.get('-_8');
+      expect(
+        moved,
+        legacy.copyWith(credentialId: '-_8', nickname: 'new'),
+        reason: 'the move keeps every other field',
+      );
+    });
+
+    test('of two spellings the verified record wins, otherwise the unpadded '
+        'one', () async {
+      final ctx = _newKitWithManager();
+      final storage = ctx.kit.getStorage();
+      final canonical = OZStoredCredential(
+        credentialId: 'AQI',
+        publicKey: _testPublicKey(),
+        contractId: _contractA,
+      );
+      final paddedApproved = OZStoredCredential(
+        credentialId: 'AQI=',
+        publicKey: _testPublicKey(),
+        contractId: _contractB,
+        deploymentStatus: OZCredentialDeploymentStatus.deployed,
+        birthWasmHash: 'cd' * 32,
+      );
+      await storage.save(canonical);
+      await storage.save(paddedApproved);
+      expect(await ctx.manager.getCredential('AQI'), paddedApproved);
+
+      await storage.save(
+        paddedApproved.copyWith(
+          deploymentStatus: OZCredentialDeploymentStatus.pending,
+          setBirthWasmHash: true,
+        ),
+      );
+      expect(await ctx.manager.getCredential('AQI'), canonical);
+    });
+
+    test('delete removes the record under both spellings', () async {
+      final ctx = _newKitWithManager();
+      final storage = ctx.kit.getStorage();
+      for (final id in ['AQI', 'AQI=']) {
+        await storage.save(
+          OZStoredCredential(credentialId: id, publicKey: _testPublicKey()),
+        );
+      }
+
+      await ctx.manager.deleteCredential(credentialId: 'AQI=');
+
+      expect(await storage.getAll(), isEmpty);
+    });
   });
 
   group('OZCredentialManager.updateNickname', () {
@@ -180,14 +390,14 @@ void main() {
       final ctx = _newKitWithManager();
 
       await ctx.manager.createPendingCredential(
-        credentialId: 'nick-cred',
+        credentialId: 'nick-cred000',
         publicKey: _testPublicKey(),
         contractId: _contractA,
       );
 
-      await ctx.manager.updateNickname('nick-cred', 'YubiKey 5');
+      await ctx.manager.updateNickname('nick-cred000', 'YubiKey 5');
 
-      final updated = await ctx.manager.getCredential('nick-cred');
+      final updated = await ctx.manager.getCredential('nick-cred000');
       expect(updated, isNotNull);
       expect(updated!.nickname, 'YubiKey 5');
     });
@@ -197,7 +407,7 @@ void main() {
       () async {
         final ctx = _newKitWithManager();
         await expectLater(
-          ctx.manager.updateNickname('nonexistent', 'Name'),
+          ctx.manager.updateNickname('nonexistent0', 'Name'),
           throwsA(isA<SmartAccountCredentialNotFound>()),
         );
       },
@@ -209,20 +419,20 @@ void main() {
       final ctx = _newKitWithManager();
 
       await ctx.manager.createPendingCredential(
-        credentialId: 'update-cred',
+        credentialId: 'update-cred0',
         publicKey: _testPublicKey(),
         contractId: _contractA,
       );
 
       await ctx.manager.updateCredential(
-        'update-cred',
+        'update-cred0',
         const OZStoredCredentialUpdate(
           nickname: 'Updated Name',
           isPrimary: false,
         ),
       );
 
-      final updated = await ctx.manager.getCredential('update-cred');
+      final updated = await ctx.manager.getCredential('update-cred0');
       expect(updated, isNotNull);
       expect(updated!.nickname, 'Updated Name');
       expect(updated.isPrimary, false);
@@ -236,7 +446,7 @@ void main() {
         final ctx = _newKitWithManager();
         await expectLater(
           ctx.manager.updateCredential(
-            'nonexistent',
+            'nonexistent0',
             const OZStoredCredentialUpdate(nickname: 'Fail'),
           ),
           throwsA(isA<SmartAccountCredentialNotFound>()),
@@ -284,7 +494,7 @@ void main() {
       final ctx = _newKitWithManager();
 
       final credential = await ctx.manager.createPendingCredential(
-        credentialId: 'full-cred',
+        credentialId: 'full-cred000',
         publicKey: _testPublicKey(),
         contractId: _contractA,
         transports: const <String>['internal', 'usb'],
@@ -303,12 +513,12 @@ void main() {
       final ctx = _newKitWithManager();
 
       await ctx.manager.createPendingCredential(
-        credentialId: 'clear-1',
+        credentialId: 'clear-10',
         publicKey: _testPublicKey(),
         contractId: _contractA,
       );
       await ctx.manager.createPendingCredential(
-        credentialId: 'clear-2',
+        credentialId: 'clear-20',
         publicKey: _testPublicKey(),
         contractId: _contractB,
       );
@@ -333,17 +543,17 @@ void main() {
       final ctx = _newKitWithManager();
 
       await ctx.manager.createPendingCredential(
-        credentialId: 'cred-a1',
+        credentialId: 'cred-a10',
         publicKey: _testPublicKey(),
         contractId: _contractA,
       );
       await ctx.manager.createPendingCredential(
-        credentialId: 'cred-a2',
+        credentialId: 'cred-a20',
         publicKey: _testPublicKey(),
         contractId: _contractA,
       );
       await ctx.manager.createPendingCredential(
-        credentialId: 'cred-b1',
+        credentialId: 'cred-b10',
         publicKey: _testPublicKey(),
         contractId: _contractB,
       );
@@ -353,14 +563,14 @@ void main() {
 
       final bCreds = await ctx.manager.getCredentialsByContract(_contractB);
       expect(bCreds.length, 1);
-      expect(bCreds[0].credentialId, 'cred-b1');
+      expect(bCreds[0].credentialId, 'cred-b10');
     });
 
     test('no match returns an empty list', () async {
       final ctx = _newKitWithManager();
 
       await ctx.manager.createPendingCredential(
-        credentialId: 'cred-1',
+        credentialId: 'cred-100',
         publicKey: _testPublicKey(),
         contractId: _contractA,
       );
@@ -377,7 +587,7 @@ void main() {
       final ctx = _newKitWithManager();
 
       await ctx.manager.createPendingCredential(
-        credentialId: 'cred-1',
+        credentialId: 'cred-100',
         publicKey: _testPublicKey(),
         contractId: _contractA,
       );
@@ -392,21 +602,24 @@ void main() {
       final ctx = _newKitWithManager();
 
       await ctx.manager.createPendingCredential(
-        credentialId: 'cred-1',
+        credentialId: 'cred-100',
         publicKey: _testPublicKey(),
         contractId: _contractA,
       );
       await ctx.manager.createPendingCredential(
-        credentialId: 'cred-other',
+        credentialId: 'cred-other00',
         publicKey: _testPublicKey(),
         contractId: _contractB,
       );
 
-      ctx.kit.setConnectedState(credentialId: 'cred-1', contractId: _contractA);
+      ctx.kit.setConnectedState(
+        credentialId: 'cred-100',
+        contractId: _contractA,
+      );
 
       final result = await ctx.manager.getForConnectedWallet();
       expect(result.length, 1);
-      expect(result[0].credentialId, 'cred-1');
+      expect(result[0].credentialId, 'cred-100');
     });
   });
 
@@ -415,14 +628,14 @@ void main() {
       final ctx = _newKitWithManager();
 
       await ctx.manager.createPendingCredential(
-        credentialId: 'used-cred',
+        credentialId: 'used-cred000',
         publicKey: _testPublicKey(),
         contractId: _contractA,
       );
 
-      await ctx.manager.updateLastUsed('used-cred');
+      await ctx.manager.updateLastUsed('used-cred000');
 
-      final updated = await ctx.manager.getCredential('used-cred');
+      final updated = await ctx.manager.getCredential('used-cred000');
       expect(updated, isNotNull);
       expect(updated!.lastUsedAt, isNotNull);
       expect(updated.lastUsedAt!, greaterThan(0));
@@ -437,27 +650,27 @@ void main() {
       // update below; createPendingCredential always writes isPrimary=false
       // so cred-a is promoted directly through updateCredential.
       await ctx.manager.createPendingCredential(
-        credentialId: 'cred-a',
+        credentialId: 'cred-a00',
         publicKey: _testPublicKey(),
         contractId: _contractA,
       );
       await ctx.manager.updateCredential(
-        'cred-a',
+        'cred-a00',
         const OZStoredCredentialUpdate(isPrimary: true),
       );
 
       // saveCredential overwrites without duplicate check; the second
       // credential starts as a non-primary entry on the same contract.
       await ctx.manager.saveCredential(
-        credentialId: 'cred-b',
+        credentialId: 'cred-b00',
         publicKey: _testPublicKey(),
         contractId: _contractA,
       );
 
-      await ctx.manager.setPrimary('cred-b');
+      await ctx.manager.setPrimary('cred-b00');
 
-      final credA = await ctx.manager.getCredential('cred-a');
-      final credB = await ctx.manager.getCredential('cred-b');
+      final credA = await ctx.manager.getCredential('cred-a00');
+      final credB = await ctx.manager.getCredential('cred-b00');
 
       expect(credA, isNotNull);
       expect(credB, isNotNull);
@@ -470,7 +683,7 @@ void main() {
       () async {
         final ctx = _newKitWithManager();
         await expectLater(
-          ctx.manager.setPrimary('nonexistent'),
+          ctx.manager.setPrimary('nonexistent0'),
           throwsA(isA<SmartAccountCredentialNotFound>()),
         );
       },
@@ -489,7 +702,7 @@ void main() {
           ),
         );
         await ctx.manager.createPendingCredential(
-          credentialId: 'sync-cred-muxed',
+          credentialId: 'sync-cred-muxed0',
           publicKey: _testPublicKey(),
           contractId: sep23MuxedContract,
         );
@@ -498,7 +711,7 @@ void main() {
           received.add,
         );
 
-        expect(await ctx.manager.sync('sync-cred-muxed'), isFalse);
+        expect(await ctx.manager.sync('sync-cred-muxed0'), isFalse);
         expect(received.single.error, isA<FormatException>());
         expect(adapter.capturedUrl, isNull);
       },
@@ -518,7 +731,7 @@ void main() {
         final ctx = _newKitWithManager(sorobanServer: server);
 
         await ctx.manager.createPendingCredential(
-          credentialId: 'sync-cred',
+          credentialId: 'sync-cred000',
           publicKey: _testPublicKey(),
           contractId: _contractA,
         );
@@ -528,11 +741,11 @@ void main() {
           received.add,
         );
 
-        final isDeployed = await ctx.manager.sync('sync-cred');
+        final isDeployed = await ctx.manager.sync('sync-cred000');
         expect(isDeployed, isFalse);
 
         expect(received, hasLength(1));
-        expect(received.single.credentialId, 'sync-cred');
+        expect(received.single.credentialId, 'sync-cred000');
         expect(received.single.error, isA<Exception>());
         expect(
           received.single.error.toString(),
@@ -610,14 +823,16 @@ void main() {
       'storage save throws rethrows SmartAccountStorageWriteFailed',
       () async {
         final faulting = _FaultingStorageAdapter(
-          saveError: SmartAccountStorageException.writeFailed('cred-save-fail'),
+          saveError: SmartAccountStorageException.writeFailed(
+            'cred-save-fail00',
+          ),
         );
         final kit = FakePipelineKit(storage: faulting);
         final manager = OZCredentialManager(kit);
 
         await expectLater(
           manager.createPendingCredential(
-            credentialId: 'cred-save-fail',
+            credentialId: 'cred-save-fail00',
             publicKey: _testPublicKey(),
             contractId: _contractA,
           ),
@@ -652,14 +867,14 @@ void main() {
   group('OZCredentialManager.saveCredential fault injection', () {
     test('storage throws rethrows SmartAccountStorageWriteFailed', () async {
       final faulting = _FaultingStorageAdapter(
-        saveError: SmartAccountStorageException.writeFailed('save-fault'),
+        saveError: SmartAccountStorageException.writeFailed('save-fault00'),
       );
       final kit = FakePipelineKit(storage: faulting);
       final manager = OZCredentialManager(kit);
 
       await expectLater(
         manager.saveCredential(
-          credentialId: 'save-fault',
+          credentialId: 'save-fault00',
           publicKey: _testPublicKey(),
         ),
         throwsA(isA<SmartAccountStorageWriteFailed>()),
@@ -707,12 +922,12 @@ void main() {
       () async {
         final faulting = _FaultingStorageAdapter(
           getResult: OZStoredCredential(
-            credentialId: 'fault-cred',
+            credentialId: 'fault-cred00',
             publicKey: _testPublicKey(),
             contractId: _contractA,
             createdAt: 1700000000000,
           ),
-          updateError: SmartAccountStorageException.writeFailed('fault-cred'),
+          updateError: SmartAccountStorageException.writeFailed('fault-cred00'),
         );
         final kit = FakePipelineKit(storage: faulting);
         final manager = OZCredentialManager(kit);
@@ -720,7 +935,7 @@ void main() {
         await expectLater(
           manager.recordDeploymentOutcome(
             status: OZCredentialDeploymentStatus.failed,
-            credentialId: 'fault-cred',
+            credentialId: 'fault-cred00',
             error: 'deploy failed',
           ),
           throwsA(isA<SmartAccountStorageWriteFailed>()),
@@ -733,7 +948,7 @@ void main() {
       () async {
         final faulting = _FaultingStorageAdapter(
           getResult: OZStoredCredential(
-            credentialId: 'fault-generic',
+            credentialId: 'fault-generic000',
             publicKey: _testPublicKey(),
             contractId: _contractA,
             createdAt: 1700000000000,
@@ -746,7 +961,7 @@ void main() {
         await expectLater(
           manager.recordDeploymentOutcome(
             status: OZCredentialDeploymentStatus.failed,
-            credentialId: 'fault-generic',
+            credentialId: 'fault-generic000',
             error: 'deploy failed',
           ),
           throwsA(isA<SmartAccountStorageWriteFailed>()),
@@ -758,13 +973,13 @@ void main() {
   group('OZCredentialManager.sync fault injection', () {
     test('storage get throws SmartAccountStorageException rethrows', () async {
       final faulting = _FaultingStorageAdapter(
-        getError: SmartAccountStorageException.readFailed('cred-sync-fault'),
+        getError: SmartAccountStorageException.readFailed('cred-sync-fault0'),
       );
       final kit = FakePipelineKit(storage: faulting);
       final manager = OZCredentialManager(kit);
 
       await expectLater(
-        manager.sync('cred-sync-fault'),
+        manager.sync('cred-sync-fault0'),
         throwsA(isA<SmartAccountStorageReadFailed>()),
       );
     });
@@ -808,7 +1023,7 @@ void main() {
       () async {
         final ctx = _newKitWithManager();
         await expectLater(
-          ctx.manager.deleteCredential(credentialId: 'ghost-cred'),
+          ctx.manager.deleteCredential(credentialId: 'ghost-cred00'),
           throwsA(isA<SmartAccountCredentialNotFound>()),
         );
       },
@@ -823,26 +1038,26 @@ void main() {
 
       final ctx = _newKitWithManager(sorobanServer: mock);
       await ctx.manager.createPendingCredential(
-        credentialId: 'deployed-cred',
+        credentialId: 'deployed-cred000',
         publicKey: _testPublicKey(),
         contractId: _contractA,
       );
 
       await expectLater(
-        ctx.manager.deleteCredential(credentialId: 'deployed-cred'),
+        ctx.manager.deleteCredential(credentialId: 'deployed-cred000'),
         throwsA(isA<SmartAccountCredentialInvalid>()),
       );
     });
 
     test('storage get throws SmartAccountStorageException rethrows', () async {
       final faulting = _FaultingStorageAdapter(
-        getError: SmartAccountStorageException.readFailed('del-get-fault'),
+        getError: SmartAccountStorageException.readFailed('del-get-fault000'),
       );
       final kit = FakePipelineKit(storage: faulting);
       final manager = OZCredentialManager(kit);
 
       await expectLater(
-        manager.deleteCredential(credentialId: 'del-get-fault'),
+        manager.deleteCredential(credentialId: 'del-get-fault000'),
         throwsA(isA<SmartAccountStorageReadFailed>()),
       );
     });
@@ -857,7 +1072,7 @@ void main() {
         final manager = OZCredentialManager(kit);
 
         await expectLater(
-          manager.deleteCredential(credentialId: 'del-generic-err'),
+          manager.deleteCredential(credentialId: 'del-generic-err0'),
           throwsA(isA<SmartAccountStorageReadFailed>()),
         );
       },
@@ -870,13 +1085,13 @@ void main() {
       mock.getContractDataResponses.add(null);
 
       final faulting = _FaultingStorageAdapter(
-        deleteError: SmartAccountStorageException.writeFailed('del-fault'),
+        deleteError: SmartAccountStorageException.writeFailed('del-fault000'),
       );
       // Pre-populate so get() returns the credential and delete() faults.
       // saveError is not set on this adapter instance so save() delegates cleanly.
       await faulting.save(
         OZStoredCredential(
-          credentialId: 'del-fault',
+          credentialId: 'del-fault000',
           publicKey: _testPublicKey(),
           contractId: _contractA,
           createdAt: 1700000000000,
@@ -887,7 +1102,7 @@ void main() {
       final manager = OZCredentialManager(kit);
 
       await expectLater(
-        manager.deleteCredential(credentialId: 'del-fault'),
+        manager.deleteCredential(credentialId: 'del-fault000'),
         throwsA(isA<SmartAccountStorageWriteFailed>()),
       );
     });
@@ -903,7 +1118,7 @@ void main() {
         );
         await faulting.save(
           OZStoredCredential(
-            credentialId: 'del-generic-fault',
+            credentialId: 'del-generic-fault000',
             publicKey: _testPublicKey(),
             contractId: _contractA,
             createdAt: 1700000000000,
@@ -914,7 +1129,7 @@ void main() {
         final manager = OZCredentialManager(kit);
 
         await expectLater(
-          manager.deleteCredential(credentialId: 'del-generic-fault'),
+          manager.deleteCredential(credentialId: 'del-generic-fault000'),
           throwsA(isA<SmartAccountStorageWriteFailed>()),
         );
       },
@@ -938,7 +1153,7 @@ void main() {
       final ctx = _newKitWithManager(sorobanServer: mock);
 
       await ctx.manager.createPendingCredential(
-        credentialId: 'cred-sync-1',
+        credentialId: 'cred-sync-10',
         publicKey: _testPublicKey(),
         contractId: _contractA,
       );
@@ -1066,7 +1281,7 @@ void main() {
       final faulting = _FaultingStorageAdapter(
         updateError: Exception('generic setPrimary update error'),
         getResult: OZStoredCredential(
-          credentialId: 'primary-fault',
+          credentialId: 'primary-fault000',
           publicKey: _testPublicKey(),
           contractId: _contractA,
           createdAt: 1700000000000,
@@ -1076,7 +1291,7 @@ void main() {
       final manager = OZCredentialManager(kit);
 
       await expectLater(
-        manager.setPrimary('primary-fault'),
+        manager.setPrimary('primary-fault000'),
         throwsA(isA<SmartAccountStorageWriteFailed>()),
       );
     });
@@ -1101,7 +1316,7 @@ void main() {
     test('clearAll_removesAllCredentials', () async {
       final ctx = _newKitWithManager();
       await ctx.manager.createPendingCredential(
-        credentialId: 'c1',
+        credentialId: 'c100',
         publicKey: _testPublicKey(),
         contractId: _contractA,
       );
@@ -1115,19 +1330,19 @@ void main() {
     test('updateLastUsed_existingCredential_updatesTimestamp', () async {
       final ctx = _newKitWithManager();
       await ctx.manager.createPendingCredential(
-        credentialId: 'last-used-cred',
+        credentialId: 'last-used-cred00',
         publicKey: _testPublicKey(),
         contractId: _contractA,
       );
-      await ctx.manager.updateLastUsed('last-used-cred');
-      final cred = await ctx.manager.getCredential('last-used-cred');
+      await ctx.manager.updateLastUsed('last-used-cred00');
+      final cred = await ctx.manager.getCredential('last-used-cred00');
       expect(cred!.lastUsedAt, isNotNull);
     });
 
     test('updateLastUsed_nonExistent_throwsCredentialNotFound', () async {
       final ctx = _newKitWithManager();
       await expectLater(
-        ctx.manager.updateLastUsed('ghost-cred'),
+        ctx.manager.updateLastUsed('ghost-cred00'),
         throwsA(isA<SmartAccountCredentialNotFound>()),
       );
     });
@@ -1138,13 +1353,13 @@ void main() {
       'getCredential storage throws rethrows SmartAccountStorageReadFailed',
       () async {
         final faulting = _FaultingStorageAdapter(
-          getError: SmartAccountStorageException.readFailed('read-fault'),
+          getError: SmartAccountStorageException.readFailed('read-fault00'),
         );
         final kit = FakePipelineKit(storage: faulting);
         final manager = OZCredentialManager(kit);
 
         await expectLater(
-          manager.getCredential('read-fault'),
+          manager.getCredential('read-fault00'),
           throwsA(isA<SmartAccountStorageReadFailed>()),
         );
       },
@@ -1158,7 +1373,7 @@ void main() {
       final manager = OZCredentialManager(kit);
 
       await expectLater(
-        manager.getCredential('read-fault'),
+        manager.getCredential('read-fault00'),
         throwsA(isA<SmartAccountStorageReadFailed>()),
       );
     });

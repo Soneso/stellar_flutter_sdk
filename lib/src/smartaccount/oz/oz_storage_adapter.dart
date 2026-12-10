@@ -9,18 +9,23 @@ import '../../util.dart';
 import '../core/smart_account_errors.dart';
 
 /// Deployment status of a smart account credential.
-///
-/// On a successful deployment the credential is removed from storage rather
-/// than transitioned to a terminal "success" state, so the only persisted
-/// states are [pending] and [failed]. A credential whose status was
-/// [pending] disappears from storage once its smart-account contract has
-/// been deployed.
 enum OZCredentialDeploymentStatus {
-  /// Credential created but smart account deployment not yet confirmed.
+  /// Not verified on this device: the wallet creation or the passkey addition
+  /// is not confirmed, or an app saved the record.
   pending,
 
-  /// Deployment transaction failed.
+  /// The wallet creation or the passkey addition failed;
+  /// [OZStoredCredential.deploymentError] holds the reason.
   failed,
+
+  /// This device verified the passkey's wallet; the record holds
+  /// [OZStoredCredential.birthWasmHash].
+  deployed,
+
+  /// A wallet exists at the passkey's address, but its creation contradicts
+  /// the configured birth profile; [OZStoredCredential.deploymentError] holds
+  /// the reason. A sync or connect checks the wallet again.
+  occupied,
 }
 
 /// Stored smart account credential with deployment and usage metadata.
@@ -43,6 +48,8 @@ class OZStoredCredential {
     this.deploymentStatus = OZCredentialDeploymentStatus.pending,
     this.deploymentError,
     this.deploymentTransactionHash,
+    this.contextRuleId,
+    this.birthWasmHash,
     int? createdAt,
     this.lastUsedAt,
     this.nickname,
@@ -73,6 +80,15 @@ class OZStoredCredential {
 
   /// Transaction hash recorded at the deployment outcome, when known.
   final String? deploymentTransactionHash;
+
+  /// ID of the context rule that holds this passkey as a signer. Set for a
+  /// passkey added to an existing wallet; `null` for the passkey the wallet
+  /// was created with.
+  final int? contextRuleId;
+
+  /// WASM hash (lowercase hex) the wallet was created with, set once this
+  /// device verified the wallet's creation.
+  final String? birthWasmHash;
 
   /// Timestamp (milliseconds since epoch) when this credential was created.
   final int createdAt;
@@ -106,11 +122,12 @@ class OZStoredCredential {
 
   /// Returns a copy of this credential with the supplied fields replaced.
   ///
-  /// Pass [setContractId] / [setDeploymentError] / [setLastUsedAt] /
-  /// [setNickname] / [setTransports] / [setDeviceType] / [setBackedUp] as
-  /// `true` together with the corresponding `null` argument to clear an
-  /// optional field. Without these flags a `null` argument means
-  /// "no change" — the existing value is retained.
+  /// Pass [setContractId] / [setDeploymentError] /
+  /// [setDeploymentTransactionHash] / [setContextRuleId] /
+  /// [setBirthWasmHash] / [setLastUsedAt] / [setNickname] / [setTransports] /
+  /// [setDeviceType] / [setBackedUp] as `true` together with the
+  /// corresponding `null` argument to clear an optional field. Without these
+  /// flags a `null` argument keeps the existing value.
   OZStoredCredential copyWith({
     String? credentialId,
     Uint8List? publicKey,
@@ -120,6 +137,11 @@ class OZStoredCredential {
     String? deploymentError,
     String? deploymentTransactionHash,
     bool setDeploymentError = false,
+    bool setDeploymentTransactionHash = false,
+    int? contextRuleId,
+    bool setContextRuleId = false,
+    String? birthWasmHash,
+    bool setBirthWasmHash = false,
     int? createdAt,
     int? lastUsedAt,
     bool setLastUsedAt = false,
@@ -138,11 +160,18 @@ class OZStoredCredential {
       publicKey: publicKey ?? this.publicKey,
       contractId: setContractId ? contractId : (contractId ?? this.contractId),
       deploymentStatus: deploymentStatus ?? this.deploymentStatus,
-      deploymentTransactionHash:
-          deploymentTransactionHash ?? this.deploymentTransactionHash,
+      deploymentTransactionHash: setDeploymentTransactionHash
+          ? deploymentTransactionHash
+          : (deploymentTransactionHash ?? this.deploymentTransactionHash),
       deploymentError: setDeploymentError
           ? deploymentError
           : (deploymentError ?? this.deploymentError),
+      contextRuleId: setContextRuleId
+          ? contextRuleId
+          : (contextRuleId ?? this.contextRuleId),
+      birthWasmHash: setBirthWasmHash
+          ? birthWasmHash
+          : (birthWasmHash ?? this.birthWasmHash),
       createdAt: createdAt ?? this.createdAt,
       lastUsedAt: setLastUsedAt ? lastUsedAt : (lastUsedAt ?? this.lastUsedAt),
       nickname: setNickname ? nickname : (nickname ?? this.nickname),
@@ -182,6 +211,8 @@ class OZStoredCredential {
     if (deploymentError != other.deploymentError) return false;
     if (deploymentTransactionHash != other.deploymentTransactionHash)
       return false;
+    if (contextRuleId != other.contextRuleId) return false;
+    if (birthWasmHash != other.birthWasmHash) return false;
     if (createdAt != other.createdAt) return false;
     if (lastUsedAt != other.lastUsedAt) return false;
     if (nickname != other.nickname) return false;
@@ -200,6 +231,8 @@ class OZStoredCredential {
     result = 31 * result + deploymentStatus.hashCode;
     result = 31 * result + (deploymentError?.hashCode ?? 0);
     result = 31 * result + (deploymentTransactionHash?.hashCode ?? 0);
+    result = 31 * result + (contextRuleId?.hashCode ?? 0);
+    result = 31 * result + (birthWasmHash?.hashCode ?? 0);
     result = 31 * result + createdAt.hashCode;
     result = 31 * result + (lastUsedAt?.hashCode ?? 0);
     result = 31 * result + (nickname?.hashCode ?? 0);
@@ -329,40 +362,61 @@ class OZStoredCredentialUpdate {
 ///
 /// The default implementation is [OZInMemoryStorageAdapter] (memory only).
 /// Platform-specific implementations can provide persistent storage.
+///
+/// An implementation persists every field of [OZStoredCredential], because
+/// the kit decides from [OZStoredCredential.deploymentStatus],
+/// [OZStoredCredential.contextRuleId] and [OZStoredCredential.birthWasmHash]
+/// whether this device verified a wallet. A stored entry that cannot be
+/// decoded fails the read with [SmartAccountStorageReadFailed], in list reads
+/// too, so that no record is hidden.
 abstract class OZStorageAdapter {
-  /// Throws [SmartAccountStorageWriteFailed] if persistence fails.
+  /// Throws [SmartAccountStorageWriteFailed] if persistence fails, and
+  /// [SmartAccountStorageReadFailed] if a credential index the adapter keeps
+  /// cannot be decoded.
   Future<void> save(OZStoredCredential credential);
 
-  /// Returns `null` if not found. Throws [SmartAccountStorageReadFailed] if reading fails.
+  /// Returns `null` if not found. Throws [SmartAccountStorageReadFailed] if
+  /// reading or decoding fails.
   Future<OZStoredCredential?> get(String credentialId);
 
   /// Returns an empty list when no credentials match.
   ///
-  /// Throws [SmartAccountStorageReadFailed] if reading fails.
+  /// Throws [SmartAccountStorageReadFailed] if reading or decoding any entry
+  /// fails.
   Future<List<OZStoredCredential>> getByContract(String contractId);
 
-  /// Throws [SmartAccountStorageReadFailed] if reading fails.
+  /// Throws [SmartAccountStorageReadFailed] if reading or decoding any entry
+  /// fails.
   Future<List<OZStoredCredential>> getAll();
 
   /// Silently no-ops if no credential with [credentialId] exists.
   ///
-  /// Throws [SmartAccountStorageWriteFailed] if deletion fails.
+  /// Throws [SmartAccountStorageWriteFailed] if deletion fails, and
+  /// [SmartAccountStorageReadFailed] if a credential index the adapter keeps
+  /// cannot be decoded.
   Future<void> delete(String credentialId);
 
   /// Throws [SmartAccountCredentialNotFound] if no credential with [credentialId] exists.
+  /// Throws [SmartAccountStorageReadFailed] if the stored entry cannot be
+  /// decoded.
   /// Throws [SmartAccountStorageWriteFailed] if persistence fails.
   Future<void> update(String credentialId, OZStoredCredentialUpdate updates);
 
+  /// Removes every stored credential. The built-in adapters also remove the
+  /// session, and remove entries by key without decoding them, so clearing
+  /// works on storage that holds undecodable entries.
+  ///
   /// Throws [SmartAccountStorageWriteFailed] if clearing fails.
   Future<void> clear();
 
   /// Throws [SmartAccountStorageWriteFailed] if saving fails.
   Future<void> saveSession(OZStoredSession session);
 
-  /// Returns `null` when no session exists or when the saved session has
-  /// already expired; an expired session is auto-cleared so callers always
-  /// observe "valid session or none". Throws [SmartAccountStorageReadFailed] if reading
-  /// fails.
+  /// Returns the saved session, an expired one included, or `null` when no
+  /// session exists. The kit clears an expired session and emits
+  /// `OZSmartAccountEventSessionExpired`; an adapter that returns `null` for
+  /// an expired session works without that event. Throws
+  /// [SmartAccountStorageReadFailed] if reading or decoding fails.
   Future<OZStoredSession?> getSession();
 
   /// Throws [SmartAccountStorageWriteFailed] if clearing fails.
@@ -463,6 +517,7 @@ class OZInMemoryStorageAdapter implements OZStorageAdapter {
   Future<void> clear() {
     return _withLock<void>(() {
       _credentials.clear();
+      _session = null;
     });
   }
 
@@ -475,15 +530,7 @@ class OZInMemoryStorageAdapter implements OZStorageAdapter {
 
   @override
   Future<OZStoredSession?> getSession() {
-    return _withLock<OZStoredSession?>(() {
-      final current = _session;
-      if (current == null) return null;
-      if (current.isExpired) {
-        _session = null;
-        return null;
-      }
-      return current;
-    });
+    return _withLock<OZStoredSession?>(() => _session);
   }
 
   @override

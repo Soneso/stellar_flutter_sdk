@@ -7,6 +7,8 @@ import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
 
+import '../../util.dart';
+
 /// Parsed authenticator flags from WebAuthn authenticator data.
 ///
 /// `deviceType` is `"singleDevice"` if the credential is device-bound or
@@ -51,8 +53,8 @@ class AuthenticatorFlags {
 /// build target supported by the SDK.
 ///
 /// All methods are designed to be resilient to malformed or truncated input.
-/// They return `null` instead of throwing when data cannot be parsed, allowing
-/// callers to implement graceful fallback strategies.
+/// They return `null` instead of throwing when data cannot be parsed; the
+/// caller reports the error.
 ///
 /// Authenticator data structure (WebAuthn specification):
 /// ```
@@ -116,25 +118,13 @@ class WebAuthnCborParser {
   /// that would exhaust the call stack.
   static const int _maxCborDepth = 64;
 
-  /// 10-byte CBOR map prefix that begins an ES256 COSE key for secp256r1.
-  ///
-  /// Encodes the first four CBOR map entries:
-  /// - `1` (kty): `2` (EC2)
-  /// - `3` (alg): `-7` (ES256)
-  /// - `-1` (crv): `1` (P-256)
-  /// - `-2` (x): bstr of length 32 (header only)
-  static final Uint8List _coseEs256KeyPrefix = Uint8List.fromList(<int>[
-    0xA5,
-    0x01,
-    0x02,
-    0x03,
-    0x26,
-    0x20,
-    0x01,
-    0x21,
-    0x58,
-    0x20,
-  ]);
+  /// DER header of a P-256 SubjectPublicKeyInfo (RFC 5480) with an
+  /// uncompressed point: `SEQUENCE { SEQUENCE { id-ecPublicKey,
+  /// secp256r1 }, BIT STRING (66 bytes, no unused bits) }`. The 65-byte point
+  /// follows it.
+  static final Uint8List _p256SpkiHeader = Util.hexToBytes(
+    '3059301306072a8648ce3d020106082a8648ce3d030107034200',
+  );
 
   // Attestation object parsing
 
@@ -224,40 +214,17 @@ class WebAuthnCborParser {
   /// type 1 with additional info 1 (byte `0x21`), and `-3` as major type 1
   /// with additional info 2 (byte `0x22`).
   ///
-  /// If the data does not begin with a CBOR map header, or if either
-  /// coordinate cannot be found via map iteration, this method falls back to
-  /// pattern matching using the well-known ES256 COSE key prefix to locate
-  /// the key structure directly.
-  ///
   /// - [coseKeyData] Raw CBOR-encoded COSE key bytes, starting at the first
   ///   byte of the COSE map.
   ///
   /// Returns the uncompressed secp256r1 public key (65 bytes,
-  /// `0x04 || X || Y`), or `null` if neither map iteration nor the
-  /// pattern-matching fallback can locate valid 32-byte X and Y coordinates.
+  /// `0x04 || X || Y`), or `null` if the data is not a CBOR map or the map
+  /// holds no 32-byte X and Y coordinates.
   static Uint8List? extractPublicKeyFromCoseKey(Uint8List coseKeyData) {
     if (coseKeyData.isEmpty) return null;
 
     final firstByte = coseKeyData[0] & 0xFF;
-    final majorType = firstByte >> 5;
-
-    if (majorType == 5) {
-      // Full CBOR map iteration.
-      final result = _extractCoseKeyByMapIteration(coseKeyData);
-      if (result != null) return result;
-    }
-
-    // Fallback: pattern matching for the well-known ES256 key prefix.
-    return _extractPublicKeyByPattern(coseKeyData);
-  }
-
-  /// Iterates the CBOR map in the given data to find key labels `-2` (X) and
-  /// `-3` (Y).
-  ///
-  /// Returns the uncompressed 65-byte public key, or `null` if X or Y are
-  /// not found or the map header is malformed.
-  static Uint8List? _extractCoseKeyByMapIteration(Uint8List coseKeyData) {
-    final firstByte = coseKeyData[0] & 0xFF;
+    if (firstByte >> 5 != 5) return null;
     final additionalInfo = firstByte & 0x1F;
 
     final int mapSize;
@@ -325,48 +292,6 @@ class WebAuthnCborParser {
     return _buildUncompressedKey(x, y);
   }
 
-  /// Pattern-matching fallback that searches for the ES256 COSE key prefix
-  /// and extracts X and Y coordinates from the fixed offsets that follow
-  /// the prefix.
-  ///
-  /// Searches for the 10-byte ES256 COSE key prefix anywhere in [data]. If
-  /// found:
-  /// - X is the 32 bytes immediately after the prefix.
-  /// - Y is the 32 bytes starting 3 bytes after X (the 3 bytes are the
-  ///   CBOR-encoded map key `-3` followed by a 32-byte bstr header:
-  ///   `0x22 0x58 0x20`).
-  ///
-  /// Returns the uncompressed 65-byte public key, or `null` if the prefix
-  /// is not found or there is insufficient data following it.
-  static Uint8List? _extractPublicKeyByPattern(Uint8List data) {
-    final prefixIndex = _findSubarray(data, _coseEs256KeyPrefix);
-    if (prefixIndex < 0) return null;
-
-    final xStart = prefixIndex + _coseEs256KeyPrefix.length;
-    final separatorStart = xStart + 32;
-    // 3 bytes: CBOR key -3 (0x22) + bstr header (0x58 0x20).
-    final yStart = separatorStart + 3;
-    final requiredLength = yStart + 32;
-
-    if (data.length < requiredLength) return null;
-
-    // Validate the 3-byte Y-coordinate separator [0x22, 0x58, 0x20] at the fixed
-    // offset. This confirms the X coordinate occupies exactly the 32 bytes
-    // preceding it and that the surrounding structure is a valid ES256 COSE key,
-    // not a coincidental prefix match. A mismatch means the key data is
-    // structurally malformed.
-    if (data[separatorStart] != 0x22 ||
-        data[separatorStart + 1] != 0x58 ||
-        data[separatorStart + 2] != 0x20) {
-      return null;
-    }
-
-    final x = Uint8List.fromList(data.sublist(xStart, xStart + 32));
-    final y = Uint8List.fromList(data.sublist(yStart, yStart + 32));
-
-    return _buildUncompressedKey(x, y);
-  }
-
   // SPKI key extraction
 
   /// Extracts an uncompressed secp256r1 public key from SubjectPublicKeyInfo
@@ -383,30 +308,23 @@ class WebAuthnCborParser {
   /// }
   /// ```
   ///
-  /// The total SPKI encoding is typically 91 bytes. The uncompressed public
-  /// key (65 bytes) occupies the last 65 bytes of the structure and always
-  /// starts with the `0x04` uncompressed point prefix.
-  ///
-  /// This method uses pure byte slicing: if [spkiBytes] is at least 65 bytes
-  /// long and the byte at `length - 65` equals `0x04`, the last 65 bytes are
-  /// returned.
+  /// The encoding of such a key is exactly 91 bytes: a fixed 26-byte header
+  /// followed by the 65-byte uncompressed point.
   ///
   /// - [spkiBytes] Raw SPKI/DER-encoded public key bytes.
   ///
   /// Returns the uncompressed 65-byte secp256r1 public key
-  /// (`0x04 || X || Y`), or `null` if the input is shorter than 65 bytes or
-  /// does not have the expected `0x04` prefix at the computed offset.
+  /// (`0x04 || X || Y`), or `null` when [spkiBytes] is not exactly that
+  /// encoding, for example a key of another curve or algorithm. The caller
+  /// validates the point.
   static Uint8List? extractPublicKeyFromSpki(Uint8List spkiBytes) {
-    if (spkiBytes.length < uncompressedKeySize) return null;
-
-    final candidateStart = spkiBytes.length - uncompressedKeySize;
-    if ((spkiBytes[candidateStart] & 0xFF) != uncompressedKeyPrefix) {
-      return null;
+    final headerLength = _p256SpkiHeader.length;
+    if (spkiBytes.length != headerLength + uncompressedKeySize) return null;
+    for (var i = 0; i < headerLength; i++) {
+      if (spkiBytes[i] != _p256SpkiHeader[i]) return null;
     }
-
-    return Uint8List.fromList(
-      spkiBytes.sublist(candidateStart, spkiBytes.length),
-    );
+    if (spkiBytes[headerLength] != uncompressedKeyPrefix) return null;
+    return Uint8List.fromList(spkiBytes.sublist(headerLength));
   }
 
   // Authenticator flags parsing
@@ -754,26 +672,5 @@ class WebAuthnCborParser {
     publicKey.setRange(1, 33, x);
     publicKey.setRange(33, 65, y);
     return publicKey;
-  }
-
-  /// Searches for the first occurrence of [needle] within [haystack].
-  ///
-  /// Uses a naive linear scan. WebAuthn attestation objects are small
-  /// (typically a few hundred bytes), so the performance of a naive scan is
-  /// acceptable.
-  ///
-  /// Returns the index of the first occurrence, or `-1` if [needle] is not
-  /// found or is longer than [haystack].
-  static int _findSubarray(Uint8List haystack, Uint8List needle) {
-    if (needle.isEmpty || needle.length > haystack.length) return -1;
-    final lastStart = haystack.length - needle.length;
-    outer:
-    for (var i = 0; i <= lastStart; i++) {
-      for (var j = 0; j < needle.length; j++) {
-        if (haystack[i + j] != needle[j]) continue outer;
-      }
-      return i;
-    }
-    return -1;
   }
 }

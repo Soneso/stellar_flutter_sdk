@@ -158,14 +158,52 @@ void main() {
       expect(built.defaultPolicies, equals(p));
     });
 
-    test('testConfig_defaultPolicies_notValidatedAtConstructionTime', () {
-      // Constructing a config with an over-limit default map succeeds; the
-      // map is validated when a wallet operation resolves it.
+    test('testConfig_defaultPolicies_validatedAtConstruction', () {
+      for (final invalid in <Map<String, OZPolicyInstallParams>>[
+        _policies(OZConstants.maxPolicies + 1),
+        <String, OZPolicyInstallParams>{'not-a-contract': _installParams()},
+        <String, OZPolicyInstallParams>{
+          _policyAddress(0): const OZSimpleThresholdPolicyParams(threshold: 0),
+        },
+        // Fails in the i128 encoding, not in the validation.
+        <String, OZPolicyInstallParams>{
+          _policyAddress(0): OZSpendingLimitPolicyParams(
+            spendingLimit: BigInt.one << 127,
+            periodLedgers: 1,
+          ),
+        },
+      ]) {
+        expect(
+          () => _config(defaultPolicies: invalid),
+          throwsA(
+            isA<SmartAccountInvalidConfig>().having(
+              (e) => e.message,
+              'message',
+              contains('defaultPolicies: '),
+            ),
+          ),
+        );
+      }
+    });
+
+    test('testConfig_defaultPolicies_encodedAtConstruction', () {
+      final p = _policies(2);
       expect(
-        _config(
-          defaultPolicies: _policies(OZConstants.maxPolicies + 1),
-        ).defaultPolicies,
-        hasLength(OZConstants.maxPolicies + 1),
+        OZPolicyManager.scValToXdrBytes(
+          _config(defaultPolicies: p).encodedDefaultPolicies,
+        ),
+        _expectedPoliciesBytes(p),
+      );
+    });
+
+    test('testConfig_defaultPolicies_keepsTheMapItWasBuiltWith', () {
+      final p = _policies(1);
+      final config = _config(defaultPolicies: p);
+      p[_policyAddress(1)] = _installParams();
+      expect(config.defaultPolicies, hasLength(1));
+      expect(
+        () => config.defaultPolicies[_policyAddress(1)] = _installParams(),
+        throwsUnsupportedError,
       );
     });
 
@@ -261,28 +299,9 @@ void main() {
       },
     );
 
-    test('testCreateWallet_usesConfigDefaultWhenNoOverride', () async {
-      // No per-call policies -> the invalid config default is used ->
-      // throws before the ceremony.
-      final provider = RecordingWebAuthnProvider();
-      final kit = FakePipelineKit(
-        config: _config(
-          provider: provider,
-          defaultPolicies: _policies(OZConstants.maxPolicies + 1),
-        ),
-      );
-      final ops = OZWalletOperations(kit);
-
-      await expectLater(
-        () => ops.createWallet(),
-        throwsA(isA<SmartAccountInvalidInput>()),
-      );
-      expect(provider.registerCalls, isEmpty);
-    });
-
-    test('testCreateWallet_perCallOverridesInvalidConfigDefault', () async {
-      // A valid per-call override supersedes an invalid config default:
-      // validation passes and the ceremony proceeds to a successful build.
+    test('testCreateWallet_perCallOverridesConfigDefault', () async {
+      // A per-call override supersedes the config default in the
+      // constructor of the deploy transaction.
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
       final provider = RecordingWebAuthnProvider();
@@ -291,10 +310,7 @@ void main() {
       mock.simulateResponses.add(_simResponseEmpty(minResourceFee: 500));
 
       final kit = FakePipelineKit(
-        config: _config(
-          provider: provider,
-          defaultPolicies: _policies(OZConstants.maxPolicies + 1),
-        ),
+        config: _config(provider: provider, defaultPolicies: _policies(1)),
         sorobanServer: mock,
         deployer: deployer,
       );
@@ -305,12 +321,7 @@ void main() {
         autoSubmit: false,
       );
 
-      expect(
-        provider.registerCalls,
-        hasLength(1),
-        reason:
-            'a valid per-call override must supersede the invalid config default',
-      );
+      expect(provider.registerCalls, hasLength(1));
       // The explicit empty override encodes the empty ScMap.
       final args = _constructorArgs(result.signedTransactionXdr!);
       expect(args, hasLength(2));
