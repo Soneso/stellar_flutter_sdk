@@ -309,6 +309,8 @@ void main() {
       test('returns a page of assets', () async {
         final page = {
           '_links': {
+            'next': {'href': '/page/next'},
+            'prev': {'href': '/page/prev'},
             'self': {'href': 'x'},
           },
           '_embedded': {

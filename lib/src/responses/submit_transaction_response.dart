@@ -18,6 +18,10 @@ import 'transaction_response.dart';
 /// - [ledger] Ledger sequence number where the transaction was included (if successful)
 /// - [extras] Additional information including result codes and XDR data (mainly for failures)
 /// - [successfulTransaction] Full transaction details (if successful)
+/// - [type] Problem type URI for a rejected submission, or null when absent
+/// - [title] Problem summary for a rejected submission, or null when absent
+/// - [status] HTTP problem status, or null when absent
+/// - [detail] Problem explanation, or null when absent
 ///
 /// Use the [success] getter to check if the transaction was successful.
 ///
@@ -54,6 +58,18 @@ class SubmitTransactionResponse extends Response {
   /// Full transaction details (if successful)
   TransactionResponse? successfulTransaction;
 
+  /// Problem type URI, sent by Horizon for a rejected submission.
+  String? type;
+
+  /// Problem summary, sent by Horizon for a rejected submission.
+  String? title;
+
+  /// HTTP problem status, sent by Horizon for a rejected submission.
+  int? status;
+
+  /// Problem explanation, sent when Horizon provides detail for a rejection.
+  String? detail;
+
   /// Creates a SubmitTransactionResponse from Horizon API data.
   ///
   /// This constructor is typically called internally when deserializing JSON responses
@@ -68,6 +84,10 @@ class SubmitTransactionResponse extends Response {
   /// - [_strMetaXdr] Base64-encoded transaction metadata XDR
   /// - [_strFeeMetaXdr] Base64-encoded fee metadata XDR
   /// - [successfulTransaction] Full transaction details if successful
+  /// - [type] Problem type for a rejected submission, or null when absent
+  /// - [title] Problem summary for a rejected submission, or null when absent
+  /// - [status] HTTP problem status, or null when absent
+  /// - [detail] Problem explanation, or null when absent
   SubmitTransactionResponse(
     this.extras,
     this.ledger,
@@ -76,8 +96,12 @@ class SubmitTransactionResponse extends Response {
     this._strResultXdr,
     this._strMetaXdr,
     this._strFeeMetaXdr,
-    this.successfulTransaction,
-  );
+    this.successfulTransaction, {
+    this.type,
+    this.title,
+    this.status,
+    this.detail,
+  });
 
   /// Returns true if the transaction was successfully included in a ledger.
   ///
@@ -328,6 +352,10 @@ class SubmitTransactionResponse extends Response {
           json['successful'] == true
               ? TransactionResponse.fromJson(json)
               : null,
+          type: json['type'],
+          title: json['title'],
+          status: convertInt(json['status']),
+          detail: json['detail'],
         )
         ..rateLimitLimit = convertInt(json['rateLimitLimit'])
         ..rateLimitRemaining = convertInt(json['rateLimitRemaining'])
@@ -351,8 +379,12 @@ class SubmitTransactionResponse extends Response {
 /// - [SubmitTransactionResponseExtras] for the parent extras container
 /// - [Stellar developer docs](https://developers.stellar.org)
 class ExtrasResultCodes {
-  String? transactionResultCode;
+  /// Overall transaction result code supplied by Horizon.
+  String transactionResultCode;
   List<String?>? operationsResultCodes;
+
+  /// Inner result code, sent for fee-bump failures carrying an inner result.
+  String? innerTransactionResultCode;
 
   /// Creates an ExtrasResultCodes with transaction and operation result codes.
   ///
@@ -362,7 +394,12 @@ class ExtrasResultCodes {
   /// Parameters:
   /// - [transactionResultCode] Overall transaction failure reason (e.g., "tx_failed", "tx_bad_seq")
   /// - [operationsResultCodes] Result codes for each operation in the transaction (e.g., "op_underfunded")
-  ExtrasResultCodes(this.transactionResultCode, this.operationsResultCodes);
+  /// - [innerTransactionResultCode] Inner result code for a fee-bump failure
+  ExtrasResultCodes(
+    this.transactionResultCode,
+    this.operationsResultCodes, [
+    this.innerTransactionResultCode,
+  ]);
 
   /// Constructs ExtrasResultCodes from JSON error response.
   factory ExtrasResultCodes.fromJson(Map<String, dynamic> json) =>
@@ -371,6 +408,7 @@ class ExtrasResultCodes {
         json['operations'] != null
             ? List<String>.from(json['operations'].map((e) => e))
             : null,
+        json['inner_transaction'],
       );
 }
 
@@ -384,24 +422,36 @@ class ExtrasResultCodes {
 /// - Examining the exact transaction envelope submitted
 ///
 /// Fields include:
-/// - envelopeXdr: The base64-encoded transaction envelope that was submitted
-/// - resultXdr: The base64-encoded transaction result from Stellar Core
+/// - envelopeXdr: Base64-encoded envelope, or null when rejected before decoding
+/// - resultXdr: Base64-encoded result, or null for malformed or invalid requests
 /// - strMetaXdr: Transaction metadata including ledger state changes
 /// - strFeeMetaXdr: Fee-related metadata
 /// - resultCodes: Human-readable result codes for failures
+/// - diagnosticEvents: Diagnostic event XDR supplied with a failure, or null when absent
+/// - invalidField: Rejected submission parameter, or null when absent
+/// - reason: Parameter validation reason, or null when absent
 ///
 /// See also:
 /// - [SubmitTransactionResponse] for the main submission response
 /// - [ExtrasResultCodes] for detailed error codes
 class SubmitTransactionResponseExtras {
-  /// Base64-encoded transaction envelope XDR.
-  String envelopeXdr;
+  /// Envelope XDR, absent when Horizon rejects the request before decoding it.
+  String? envelopeXdr;
 
-  /// Base64-encoded transaction result XDR.
-  String resultXdr;
+  /// Result XDR, absent for malformed envelopes and invalid submission requests.
+  String? resultXdr;
   String? strMetaXdr;
   String? strFeeMetaXdr;
   ExtrasResultCodes? resultCodes;
+
+  /// Base64-encoded diagnostic events, sent when a failure supplies diagnostics.
+  List<String>? diagnosticEvents;
+
+  /// Invalid request field, sent when Horizon rejects a submission parameter.
+  String? invalidField;
+
+  /// Parameter validation reason, sent together with [invalidField].
+  String? reason;
 
   /// Creates a SubmitTransactionResponseExtras from Horizon API error data.
   ///
@@ -409,18 +459,24 @@ class SubmitTransactionResponseExtras {
   /// from Horizon API endpoints.
   ///
   /// Parameters:
-  /// - [envelopeXdr] Base64-encoded transaction envelope XDR
-  /// - [resultXdr] Base64-encoded transaction result XDR
+  /// - [envelopeXdr] Base64-encoded envelope, or null when rejected before decoding
+  /// - [resultXdr] Base64-encoded result, or null for malformed or invalid requests
   /// - [strMetaXdr] Base64-encoded transaction metadata XDR
   /// - [strFeeMetaXdr] Base64-encoded fee metadata XDR
   /// - [resultCodes] Human-readable result codes for failures
+  /// - [diagnosticEvents] Diagnostic event XDR supplied with a failure, or null when absent
+  /// - [invalidField] Parameter rejected during request validation, or null when absent
+  /// - [reason] Reason the parameter is invalid, or null when absent
   SubmitTransactionResponseExtras(
     this.envelopeXdr,
     this.resultXdr,
     this.strMetaXdr,
     this.strFeeMetaXdr,
-    this.resultCodes,
-  );
+    this.resultCodes, {
+    this.diagnosticEvents,
+    this.invalidField,
+    this.reason,
+  });
 
   /// Constructs SubmitTransactionResponseExtras from JSON error response.
   factory SubmitTransactionResponseExtras.fromJson(Map<String, dynamic> json) =>
@@ -432,6 +488,11 @@ class SubmitTransactionResponseExtras {
         json['result_codes'] == null
             ? null
             : ExtrasResultCodes.fromJson(json['result_codes']),
+        diagnosticEvents: json['diagnostic_events'] == null
+            ? null
+            : List<String>.from(json['diagnostic_events']),
+        invalidField: json['invalid_field'],
+        reason: json['reason'],
       );
 }
 
@@ -579,6 +640,9 @@ class SubmitAsyncTransactionResponse {
   /// The HTTP status code of the response obtained from Horizon.
   int httpStatusCode;
 
+  /// Rejection result XDR, sent for ERROR status when Stellar Core supplies it.
+  String? errorResultXdr;
+
   /// Creates a SubmitAsyncTransactionResponse from Horizon API data.
   ///
   /// This constructor is typically called internally when deserializing JSON responses
@@ -588,10 +652,12 @@ class SubmitAsyncTransactionResponse {
   /// - [txStatus] Status of the transaction submission (ERROR, PENDING, DUPLICATE, TRY_AGAIN_LATER)
   /// - [hash] Hash of the transaction
   /// - [httpStatusCode] HTTP status code of the response from Horizon
+  /// - [errorResultXdr] Rejection result for ERROR status when supplied
   SubmitAsyncTransactionResponse({
     required this.txStatus,
     required this.hash,
     required this.httpStatusCode,
+    this.errorResultXdr,
   });
 
   /// Constructs a SubmitAsyncTransactionResponse from JSON returned by Horizon API.
@@ -602,6 +668,7 @@ class SubmitAsyncTransactionResponse {
     txStatus: json['tx_status'],
     hash: json['hash'],
     httpStatusCode: httpResponseStatusCode,
+    errorResultXdr: json['error_result_xdr'],
   );
 }
 

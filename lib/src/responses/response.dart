@@ -122,8 +122,8 @@ abstract class Response {
 /// Example:
 /// ```dart
 /// var page = await sdk.payments.execute();
-/// if (page.links?.next != null) {
-///   print('Next page URL: ${page.links!.next!.href}');
+/// if (page.links != null) {
+///   print('Next page URL: ${page.links!.next.href}');
 /// }
 /// ```
 ///
@@ -162,15 +162,15 @@ class Link {
 /// Navigation links for paginated responses.
 ///
 /// PageLinks provides hypermedia links for navigating through paginated
-/// result sets. The next and prev links may be null when at the boundaries
-/// of the result set.
+/// result sets. Horizon sends both links even at the boundaries of a result set.
+/// Trade aggregation pages have an empty previous-page href.
 ///
 /// Example:
 /// ```dart
 /// var page = await sdk.payments.limit(10).execute();
 ///
 /// // Navigate to next page
-/// if (page.links?.next != null) {
+/// if (page.links != null) {
 ///   var nextPage = await page.getNextPage(httpClient);
 /// }
 ///
@@ -182,11 +182,11 @@ class Link {
 /// - [Page] for paginated responses
 /// - [Link] for individual link details
 class PageLinks {
-  /// Link to the next page of results, or null if on the last page.
-  Link? next;
+  /// Link to the next page of results, which may contain no records.
+  Link next;
 
-  /// Link to the previous page of results, or null if on the first page.
-  Link? prev;
+  /// Link to the previous page, with an empty href for trade aggregations.
+  Link prev;
 
   /// Link to the current page.
   Link self;
@@ -198,14 +198,14 @@ class PageLinks {
   ///
   /// Parameters:
   /// - [next] Link to the next page of results
-  /// - [prev] Link to the previous page of results
+  /// - [prev] Link to the previous page of results, with an empty href for trade aggregations
   /// - [self] Link to the current page
   PageLinks(this.next, this.prev, this.self);
 
   /// Constructs PageLinks from JSON returned by Horizon API.
   factory PageLinks.fromJson(Map<String, dynamic> json) => PageLinks(
-    json['next'] == null ? null : Link.fromJson(json['next']),
-    json['prev'] == null ? null : Link.fromJson(json['prev']),
+    Link.fromJson(json['next']),
+    Link.fromJson(json['prev']),
     Link.fromJson(json['self']),
   );
 }
@@ -285,7 +285,7 @@ abstract class TypedResponse<T> {
 /// }
 ///
 /// // Get next page
-/// if (page.links?.next != null) {
+/// if (page.links != null) {
 ///   Page<TransactionResponse>? nextPage = await page.getNextPage(httpClient);
 /// }
 /// ```
@@ -317,17 +317,17 @@ class Page<T> extends Response implements TypedResponse<Page<T>> {
   /// Fetches the next page of results.
   ///
   /// Automatically follows the 'next' link to retrieve the next page.
-  /// Returns null if there is no next page available.
+  /// Returns null if this page has no links. A next page can have no records.
   ///
   /// Parameters:
   /// - httpClient: HTTP client to use for the request
   ///
-  /// Returns: Next page of results, or null if at the end
+  /// Returns: Next page of results, or null if this page has no links
   ///
   /// Example:
   /// ```dart
   /// var page = await sdk.payments.limit(20).execute();
-  /// while (page != null) {
+  /// while (page != null && page.records.isNotEmpty) {
   ///   for (var payment in page.records) {
   ///     print('Payment: ${payment.id}');
   ///   }
@@ -335,7 +335,7 @@ class Page<T> extends Response implements TypedResponse<Page<T>> {
   /// }
   /// ```
   Future<Page<T>?> getNextPage(http.Client httpClient) async {
-    if (this.links?.next == null) {
+    if (this.links == null) {
       return null;
     }
 
@@ -343,7 +343,7 @@ class Page<T> extends Response implements TypedResponse<Page<T>> {
       this.type,
     );
 
-    String url = this.links!.next!.href;
+    String url = this.links!.next.href;
 
     return await httpClient
         .get(Uri.parse(url), headers: RequestBuilder.headers)

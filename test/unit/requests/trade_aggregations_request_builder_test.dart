@@ -750,6 +750,8 @@ void main() {
       test('returns a page of trade aggregations', () async {
         final page = {
           '_links': {
+            'next': {'href': '/page/next'},
+            'prev': {'href': ''},
             'self': {'href': 'x'},
           },
           '_embedded': {
@@ -790,6 +792,8 @@ void main() {
         );
         final result = await builder.execute();
 
+        expect(result.links!.prev.href, '');
+        expect(result.links!.next.href, '/page/next');
         expect(result.records.length, equals(1));
         expect(result.records.first, isA<TradeAggregationResponse>());
         expect(result.records.first.timestamp, equals('1633024800000'));

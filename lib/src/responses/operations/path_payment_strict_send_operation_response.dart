@@ -80,7 +80,7 @@ class PathPaymentStrictSendOperationResponse extends OperationResponse {
   String? toMuxedId;
 
   /// Type of destination asset ('native', 'credit_alphanum4', or 'credit_alphanum12')
-  String? assetType;
+  String assetType;
 
   /// Destination asset code (null for native XLM)
   String? assetCode;

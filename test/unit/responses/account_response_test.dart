@@ -659,8 +659,9 @@ void main() {
               'abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890',
           'balance': '500.0000000',
           'limit': '10000.0000000',
-          'buying_liabilities': '0.0000000',
-          'selling_liabilities': '0.0000000',
+          'last_modified_ledger': 123,
+          'is_authorized': true,
+          'is_authorized_to_maintain_liabilities': true,
         };
 
         final balance = Balance.fromJson(json);
@@ -673,6 +674,18 @@ void main() {
           ),
         );
         expect(balance.balance, equals('500.0000000'));
+        expect(balance.asset, isNull);
+        expect(balance.assetCode, isNull);
+        expect(balance.assetIssuer, isNull);
+        expect(balance.limit, '10000.0000000');
+        expect(balance.buyingLiabilities, isNull);
+        expect(balance.sellingLiabilities, isNull);
+        expect(balance.isAuthorized, isTrue);
+        expect(balance.isAuthorizedToMaintainLiabilities, isTrue);
+        expect(balance.isClawbackEnabled, isNull);
+        expect(balance.lastModifiedLedger, 123);
+        expect(balance.lastModifiedTime, isNull);
+        expect(balance.sponsor, isNull);
       });
 
       test('returns correct Asset for native balance', () {
@@ -682,7 +695,7 @@ void main() {
         final asset = balance.asset;
 
         expect(asset, isA<AssetTypeNative>());
-        expect(asset.type, equals('native'));
+        expect(asset!.type, equals('native'));
       });
 
       test('returns correct Asset for credit asset balance', () {
@@ -698,7 +711,7 @@ void main() {
         final balance = Balance.fromJson(json);
         final asset = balance.asset;
 
-        expect(asset.type, equals('credit_alphanum4'));
+        expect(asset!.type, equals('credit_alphanum4'));
       });
     });
 
@@ -711,6 +724,8 @@ void main() {
         };
 
         final signer = Signer.fromJson(json);
+        final String accountId = signer.accountId;
+        expect(accountId, json['key']);
 
         expect(
           signer.key,
@@ -734,6 +749,8 @@ void main() {
         };
 
         final signer = Signer.fromJson(json);
+        final String accountId = signer.accountId;
+        expect(accountId, json['key']);
 
         expect(signer.weight, equals(2));
         expect(
@@ -750,6 +767,8 @@ void main() {
         };
 
         final signer = Signer.fromJson(json);
+        final String accountId = signer.accountId;
+        expect(accountId, json['key']);
 
         expect(signer.type, equals('preauth_tx'));
         expect(signer.weight, equals(1));
@@ -763,6 +782,8 @@ void main() {
         };
 
         final signer = Signer.fromJson(json);
+        final String accountId = signer.accountId;
+        expect(accountId, json['key']);
 
         expect(signer.type, equals('sha256_hash'));
         expect(signer.weight, equals(1));

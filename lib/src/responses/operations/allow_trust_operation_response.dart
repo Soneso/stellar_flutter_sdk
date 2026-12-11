@@ -23,7 +23,7 @@ import '../transaction_response.dart';
 /// - [assetCode]: Code of the asset being authorized
 /// - [assetIssuer]: Issuer account ID of the asset
 /// - [authorize]: Whether the trustline is fully authorized
-/// - [authorizeToMaintainLiabilities]: Whether the trustline can maintain but not increase liabilities
+/// - [authorizeToMaintainLiabilities]: Whether the trustline can maintain liabilities, including when fully authorized
 ///
 /// Example:
 /// ```dart
@@ -67,10 +67,10 @@ class AllowTrustOperationResponse extends OperationResponse {
   String assetIssuer;
 
   /// Whether the trustline is fully authorized
-  bool? authorize;
+  bool authorize;
 
-  /// Whether the trustline can maintain but not increase liabilities
-  bool? authorizeToMaintainLiabilities;
+  /// Whether the trustline can maintain liabilities, including when fully authorized
+  bool authorizeToMaintainLiabilities;
 
   /// Creates an AllowTrustOperationResponse from Horizon API operation data.
   ///
@@ -79,7 +79,7 @@ class AllowTrustOperationResponse extends OperationResponse {
   ///
   /// Parameters:
   /// - [authorize] Whether the trustline is fully authorized
-  /// - [authorizeToMaintainLiabilities] Whether the trustline can maintain but not increase liabilities
+  /// - [authorizeToMaintainLiabilities] Whether the trustline can maintain liabilities, including when fully authorized
   /// - [assetIssuer] Issuer account ID of the asset
   /// - [assetCode] Code of the asset being authorized
   /// - [assetType] Type of asset
