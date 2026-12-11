@@ -1,7 +1,7 @@
 # SEP-0038 (Anchor RFQ API) Compatibility Matrix
 
-**Generated:** 2026-11-27 13:15:31  
-**SDK Version:** 3.13.0  
+**Generated:** 2026-12-10 19:22:21  
+**SDK Version:** 3.14.0  
 **SEP Version:** 2.5.1  
 **SEP Status:** Draft  
 **SEP URL:** https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0038.md
