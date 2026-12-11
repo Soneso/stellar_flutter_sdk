@@ -413,10 +413,14 @@ abstract class OZStorageAdapter {
   Future<void> saveSession(OZStoredSession session);
 
   /// Returns the saved session, an expired one included, or `null` when no
-  /// session exists. The kit clears an expired session and emits
-  /// `OZSmartAccountEventSessionExpired`; an adapter that returns `null` for
-  /// an expired session works without that event. Throws
-  /// [SmartAccountStorageReadFailed] if reading or decoding fails.
+  /// session exists. A session restore clears an expired session, ends a
+  /// connection made with it, and emits `OZSmartAccountEventSessionExpired`,
+  /// then `OZSmartAccountEventWalletDisconnected` when it ended a connection.
+  /// An adapter therefore returns the stored session, an expired one
+  /// included, and never clears it on read. Returning `null` for an expired
+  /// session hides the expiry: a connection made with that session stays and
+  /// the kit emits no event. Throws [SmartAccountStorageReadFailed] if
+  /// reading or decoding fails.
   Future<OZStoredSession?> getSession();
 
   /// Throws [SmartAccountStorageWriteFailed] if clearing fails.

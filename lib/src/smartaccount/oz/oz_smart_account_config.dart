@@ -533,10 +533,14 @@ class OZSmartAccountConfig {
   /// fee-bump relayer. Allows users with empty wallets to transact.
   final String? relayerUrl;
 
-  /// Optional indexer endpoint URL for credential-to-contract mapping.
+  /// Optional indexer endpoint URL for the creation claims of wallets.
   ///
-  /// The indexer maps WebAuthn credential IDs to deployed smart account
-  /// contract addresses, enabling "Connect Wallet" functionality.
+  /// A passkey connect and a credential sync read the indexer only for the
+  /// creation claim of a wallet that this device has not confirmed. Such a
+  /// wallet has neither this device's approval nor an addition marker, and
+  /// its record holds no confirmed creation transaction. Without an indexer,
+  /// its connect throws [SmartAccountWalletProvenanceUnverified]. `null` uses
+  /// the default indexer of testnet and mainnet.
   final String? indexerUrl;
 
   /// Optional WebAuthn provider for passkey authentication.
@@ -1055,7 +1059,8 @@ class OZSmartAccountConfigBuilder {
     return this;
   }
 
-  /// Sets the indexer URL. Pass `null` to disable.
+  /// Sets the indexer URL. Pass `null` for the default indexer of testnet and
+  /// mainnet.
   OZSmartAccountConfigBuilder indexerUrl(String? value) {
     _indexerUrl = value;
     return this;
