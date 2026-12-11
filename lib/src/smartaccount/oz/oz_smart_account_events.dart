@@ -91,9 +91,15 @@ final class OZSmartAccountEventHeadlessConnected extends OZSmartAccountEvent {
 }
 
 /// Emitted when the kit's connection to a wallet ends: by `disconnect()`,
-/// which clears the session and keeps the stored credentials, by
-/// `OZCredentialManager.clearAll()`, which clears both, and by a connect or
-/// session restore that refuses the wallet.
+/// which clears the session and keeps the stored credentials, and by
+/// `OZCredentialManager.clearAll()`, which clears both. A connect that
+/// refuses the wallet emits it too. A session restore that ends the stored
+/// session also ends a connection made with that session's credential and
+/// contract, then emits this event. When that connection changed after the
+/// restore began, the restore ends nothing and emits no event. A restore
+/// ends the stored session when the session is expired or lacks this
+/// device's approval or addition marker. It also ends it when the kit
+/// refuses the session's wallet or finds no wallet.
 final class OZSmartAccountEventWalletDisconnected extends OZSmartAccountEvent {
   const OZSmartAccountEventWalletDisconnected({required this.contractId});
 

@@ -219,7 +219,8 @@ class OZDeployPendingResult {
 ///
 /// - [OZConnectWalletConnected]: a single contract was resolved for the
 ///   credential. The kit's connection state has been set and a session has
-///   been saved.
+///   been saved. When the passkey's approved record belongs to another
+///   wallet, the kit clears the stored session and connects without one.
 /// - [OZConnectWalletAmbiguous]: contracts exist at more than one address
 ///   derived from the passkey for the configured deployer and
 ///   `acceptedDeployers`. The kit's connection state has NOT been set: the
@@ -340,8 +341,7 @@ class OZConnectToContractResult {
 /// WebAuthn authentication ceremony without connecting to a specific
 /// wallet contract.
 ///
-/// Use this with indexer lookups, manual contract connection, or
-/// multi-signer flows that need pre-authenticated signatures.
+/// Use this with multi-signer flows that need pre-authenticated signatures.
 class OZAuthenticatePasskeyResult {
   /// Constructs an authentication-result record.
   const OZAuthenticatePasskeyResult({
@@ -440,7 +440,7 @@ class OZConnectWalletOptions {
 /// - Contract deployment with deterministic address derivation.
 /// - Wallet connection via session restoration or a passkey, verified
 ///   against the wallet's birth or this device's approval.
-/// - Standalone passkey authentication for pre-connection flows.
+/// - Standalone passkey authentication for multi-signer flows.
 /// - Retrying failed deployments via deploy-pending-credential.
 ///
 /// Methods taking a `cancelToken` end a cancelled call with
@@ -929,12 +929,8 @@ class OZWalletOperations {
   /// ID, normalised signature, and public key (when available locally)
   /// without modifying the kit's connection state.
   ///
-  /// Typical usage patterns:
-  ///
-  /// 1. Authenticate, then discover contracts via the indexer.
-  /// 2. Pre-authenticate before contract selection.
-  /// 3. Authenticate for multi-signer operations that need a signature but
-  ///    not a connected wallet state.
+  /// Use it for multi-signer operations that need a signature but not a
+  /// connected wallet state.
   ///
   /// The result is no proof for a connect, which runs its own ceremony.
   ///

@@ -871,8 +871,8 @@ const Map<String, String> _defaultIndexerUrls = <String, String>{
 /// Client for interacting with the OpenZeppelin Smart Account indexer service.
 ///
 /// The indexer maps WebAuthn credential IDs and signer addresses to deployed
-/// smart account contract addresses, enabling "Connect Wallet" discovery and
-/// contract exploration.
+/// smart account contract addresses. The contracts a lookup returns stay
+/// unverified until a connect to one of them succeeds.
 ///
 /// Example:
 ///

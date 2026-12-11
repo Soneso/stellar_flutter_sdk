@@ -130,8 +130,8 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
   @override
   final StellarSDK? horizon;
 
-  /// Optional credential-to-contract indexer client. `null` when the
-  /// configuration has no explicit [OZSmartAccountConfig.indexerUrl] and
+  /// Optional indexer client for the creation claims of wallets. `null` when
+  /// the configuration has no explicit [OZSmartAccountConfig.indexerUrl] and
   /// no network-default URL exists for the configured passphrase.
   @override
   final OZIndexerClient? indexerClient;
