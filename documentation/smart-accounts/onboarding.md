@@ -209,7 +209,7 @@ await kit.policyManager.addPolicy(
 
 The install parameters are policy-specific. Your custom policy contract defines what parameters it expects during installation.
 
-Policies can also be installed at deploy time on the wallet's default rule, instead of being added afterward. Set `OZSmartAccountConfig.defaultPolicies`, or pass a per-call `policies` map to `createWallet` / `deployPendingCredential`, keyed by policy contract address with the policy's install parameters (an `OZPolicyInstallParams`) as the value. The kit passes them through the contract constructor, so the new wallet starts with those policies already enforced; a per-call argument overrides the config default. Because the default rule starts with a single signer and the spending-limit policy only installs on call-contract rules, this is primarily useful for a threshold of 1 (which keeps the rule at 1-of-N as more signers are added) or custom policies.
+Policies can also be installed at deploy time on the wallet's default rule, instead of being added afterward. Set `OZSmartAccountConfig.defaultPolicies`, or pass a per-call `policies` map to `createWallet` / `deployPendingCredential`, keyed by policy contract address with the policy's install parameters (an `OZPolicyInstallParams`) as the value. The kit passes them through the contract constructor, so the new wallet starts with those policies already enforced. A per-call map must equal `defaultPolicies` or an entry of `acceptedPolicySets`: a connect verifies the wallet's creation against these sets, so a wallet created with another map could not connect. Other maps throw `SmartAccountInvalidInput` (7003) before the passkey prompt and any storage write. The configuration validates `defaultPolicies` when you construct it. When you change `defaultPolicies`, list the earlier map in `acceptedPolicySets`, so wallets created with it still connect. Because the default rule starts with a single signer and the spending-limit policy only installs on call-contract rules, this is primarily useful for a threshold of 1 (which keeps the rule at 1-of-N as more signers are added) or custom policies.
 
 A typical setup involves 3-5 deployed contracts: the smart account (one per user), a WebAuthn verifier (shared across all accounts on the network), and 1-3 policy contracts (also shared).
 
@@ -228,7 +228,7 @@ The SDK provides a default deployer derived from `SHA-256("openzeppelin-smart-ac
 
 Every deployer must exist as an account on the network, and the deployer key's weight must meet the account's medium threshold. The default deployer's account exists on testnet and mainnet; a deployer of your own needs its own account. Routes and fees: [`OZSubmissionMethod`](api-reference.md#ozsubmissionmethod).
 
-If you use a custom deployer, an indexer is recommended for wallet discovery, since clients that do not know the deployer public key cannot derive the contract address independently.
+A connect derives a passkey's addresses for the configured deployer and for `acceptedDeployers`. When you change the deployer, list the earlier one in `acceptedDeployers`, so its wallets still connect.
 
 #### Keeping the deployer key on your backend
 
@@ -417,11 +417,11 @@ final config = OZSmartAccountConfig(
 
 ### Indexer
 
-An indexer is an optional service that maps credential IDs to contract addresses. It solves a simple lookup problem: given a passkey credential, which smart-account contract does it belong to?
+An indexer is a service that records which smart-account contracts hold a passkey as a signer and the transactions that created them.
 
-Without an indexer, the SDK derives the contract address from the credential ID and the deployer's public key. This works when the deployer public key is known (including the default deployer). But if a custom deployer was used and the client does not have its public key, it cannot derive the address.
+`connectWallet()` finds a passkey's wallet at the addresses derived from the credential ID for the configured deployer and `acceptedDeployers`. When several of them hold a contract, it returns `OZConnectWalletAmbiguous(candidates: ..., credentialId: ...)` with these unverified addresses, so the app can let the user pick.
 
-With an indexer, `connectWallet()` falls back to it when derivation under the configured deployer does not find an on-chain contract -- typically because the passkey was added as a signer to an existing wallet rather than deploying its own. If the indexer reports the passkey on more than one contract that is on-chain, `connectWallet()` returns `OZConnectWalletAmbiguous(candidates: ..., credentialId: ...)` so the app can let the user pick.
+This device approved a wallet for a passkey when the passkey's stored credential records that this device verified that wallet's creation and the passkey. A passkey added on this device is one whose stored credential records that this device added it to the wallet. For any other wallet, a connect verifies the wallet's creation transaction. It finds that transaction by the hash this device stored when it created the wallet, else through the indexer; without an indexer, such wallets are refused. The kit reads that transaction through the RPC, and from the `horizonUrl` server when the RPC no longer holds it. Testnet and mainnet have a default indexer.
 
 SDK configuration:
 ```dart
@@ -442,7 +442,7 @@ User (biometric) --> Passkey --> SDK --> Smart Account Contract --> Verifier Con
                                                |
                              Deployer -----> (deploys)
                              Relayer ------> (pays fees)
-                             Indexer ------> (credential lookup)
+                             Indexer ------> (creation lookup)
 ```
 
 ---
@@ -490,9 +490,9 @@ App builds tx --> SDK simulates --> Passkey signs auth entry --> SDK assembles t
 ### Reconnecting
 
 1. On app relaunch, the app calls `connectWallet()` with default options. The SDK checks for a saved session in the `OZStorageAdapter` (a platform-specific interface for persisting credentials and session data, covered in the [SDK guide](README.md)).
-2. If a valid (non-expired) session exists, the SDK verifies the wallet on-chain and silently reconnects it. No biometric prompt is shown. The SDK loads the credential ID and contract ID from the session and returns `OZConnectWalletConnected`. Sessions last 7 days by default, configurable via `sessionExpiryMs` in `OZSmartAccountConfig`. When the wallet runs code that is not in [`acceptedWasmHashes`](README.md#accepted-account-builds), the SDK clears the session and continues with step 3.
+2. A valid (non-expired) session reconnects when this device approved the session's wallet or added the session's passkey to it. The SDK checks the wallet's code and the passkey's context rule on-chain and silently reconnects it. No biometric prompt is shown. The SDK loads the credential ID and contract ID from the session and returns `OZConnectWalletConnected`. Sessions last 7 days by default, configurable via `sessionExpiryMs` in `OZSmartAccountConfig`. The SDK ends the session when it has expired, when this device neither approved the wallet nor added the passkey (before any network read), when the wallet is refused, or when the wallet is gone. It then continues with step 3; [`connectWallet`](api-reference.md#connectwallet) lists what ending a session clears and emits.
 3. If no session exists or it has expired, `connectWallet()` returns `null`. The app can then show a "Connect" button and call `connectWallet(options: OZConnectWalletOptions(prompt: true))` when the user taps it, which triggers a WebAuthn biometric prompt.
-4. After authentication, the SDK runs a storage → derivation → indexer cascade to resolve the contract address and verifies it exists on-chain. The contract must run code listed in `acceptedWasmHashes`; other code throws `SmartAccountWalletCodeNotAccepted`. If the indexer reports the passkey on multiple contracts, the SDK returns `OZConnectWalletAmbiguous(candidates, credentialId)` so the app can let the user pick (see the [SDK guide](README.md#reconnecting-to-an-existing-wallet) for the picker pattern).
+4. After authentication, the SDK takes the wallet of the passkey's stored credential, or reads the addresses derived from the passkey for the configured deployer and `acceptedDeployers` through the RPC. None on-chain throws `SmartAccountWalletNotFound`. If several hold a contract, the SDK returns `OZConnectWalletAmbiguous(candidates, credentialId)` with these unverified addresses so the app can let the user pick (see the [SDK guide](README.md#reconnecting-to-an-existing-wallet) for the picker pattern). The contract must run code listed in [`acceptedWasmHashes`](README.md#accepted-account-builds); other code throws `SmartAccountWalletCodeNotAccepted`. Unless this device approved the wallet or added the passkey to it, the SDK checks the wallet's creation transaction against the accepted deployers, builds and constructor policies. It finds that transaction by the stored hash, else through the indexer. For a wallet this device approved, or a passkey it added, it checks that the wallet's stored creation build is still accepted. It verifies the signature the passkey made in step 3, so no second prompt appears, and it reads the passkey's live context rule. It then records in the stored credential that this device approved the wallet, and saves the session.
 
 ---
 
@@ -502,7 +502,7 @@ App builds tx --> SDK simulates --> Passkey signs auth entry --> SDK assembles t
 
 Testnet contract hashes can change when contracts are upgraded or testnet is reset. WASM entries may also expire if their TTL is not extended, though they can be restored. See [Testnet contract addresses](README.md#testnet-contract-addresses) for upload instructions.
 
-**Optional infrastructure**: A relayer server if you want to sponsor transaction fees for users; required for submissions with the default deployer or a `deployerSigner`. An indexer server if you want credential-to-contract lookup beyond the default deployer derivation.
+**Optional infrastructure**: A relayer server if you want to sponsor transaction fees for users; required for submissions with the default deployer or a `deployerSigner`. An indexer, which a device's first connect to a wallet needs when this device has not stored the wallet's creation transaction. Testnet and mainnet have a default indexer.
 
 **Platform-specific WebAuthn setup**: Each platform requires configuration for passkey support. See the platform guides:
 - [Android](webauthn-android.md) -- Credential Manager, Digital Asset Links

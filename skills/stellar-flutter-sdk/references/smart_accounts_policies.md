@@ -75,7 +75,13 @@ Context-rule IDs and on-chain signer/policy IDs are plain Dart `int` (the contra
 
 ### addNewPasskeySigner — register and add in one step
 
-Runs a WebAuthn registration ceremony, persists the credential locally, emits a `CredentialCreated` event, then submits the on-chain `add_signer` call. Requires `webauthnProvider` in config (throws `WebAuthnNotSupported` otherwise).
+Runs a WebAuthn registration ceremony, stores the new passkey's credential, emits a `CredentialCreated` event, then submits the on-chain `add_signer` call. Requires `webauthnProvider` in config (throws `WebAuthnNotSupported` otherwise).
+
+It needs a wallet connected with a passkey for which this device approved the wallet: its stored credential records that this device verified the wallet's creation and the passkey. It also needs a `contextRuleId` that exists; both are checked before the registration prompt. A connection made with `connectToContract` throws `SmartAccountInvalidInput` (7003), so use `addPasskey` there. A connected passkey without that approval throws `SmartAccountWalletOwnershipUnverified` (2007), and a missing rule `SmartAccountInvalidInput` (7003). The registered key is read as `createWallet` reads it.
+
+The credential is saved `pending` with the rule ID and the wallet's birth WASM hash, then the transaction hash once known. After a known outcome the kit reads the rule, because a repeated addition of a signer that is already in the rule fails on chain. A rule that holds the passkey approves the credential, also after a failed transaction. Otherwise a failed transaction marks it `failed` and a successful one leaves it `pending`. A refused or unsent transaction marks it `failed`. An unknown outcome leaves it `pending`: a polling timeout returns `success: false` with the hash, and a thrown send or failed polling throws. `sync` or a connect approves it once the rule holds the passkey.
+
+A passkey added on another device connects here only after `confirmPasskeySigner(credentialId: ...)` from a connection made with a passkey this device approved; until then its connect throws `SmartAccountWalletNotFound` (2003), whose message names that method.
 
 Provider `WebAuthnException`s pass through unchanged, including `WebAuthnCancelled` when the user dismisses the registration prompt. Other registration failures throw `WebAuthnRegistrationFailed`.
 
@@ -98,7 +104,7 @@ class OZAddPasskeySignerResult {
 ```
 
 ```dart
-// From your app: kit (OZSmartAccountKit)
+// From your app: kit (OZSmartAccountKit, connected with a passkey this device approved)
 final result = await kit.signerManager.addNewPasskeySigner(
   contextRuleId: 0, // Default rule
   userName: 'Alice second device',
@@ -456,7 +462,7 @@ for (final rule in rules) {
 }
 ```
 
-IDs are monotonically increasing and never reused, so removed rules leave gaps. `listContextRules` scans IDs `0` up to `maxScanId` (default `config.maxContextRuleScanId`, which is `50`) and skips gaps. Raise the cap if the account has accumulated more than 50 rules over its lifetime.
+IDs are monotonically increasing and never reused, so removed rules leave gaps. `listContextRules` scans IDs `0` up to `maxScanId` (default `config.maxContextRuleScanId`, which is `50`) and skips only a rule the contract reports missing; every other simulation failure throws `SmartAccountTransactionSimulationFailed` (5001). Raise the cap if the account has accumulated more than 50 rules over its lifetime.
 
 `getContextRule(id)` returns the **raw** rule `XdrSCVal` (the contract's `get_context_rule` struct). You need this raw form for the `set_threshold` fast-path below.
 
@@ -546,12 +552,14 @@ You need a deployed policy contract C-address before installing it. Sources: pub
 Policies can be installed on the Default rule when the wallet is created, via the
 contract constructor: pass `policies` to `createWallet` or
 `deployPendingCredential`, or set `OZSmartAccountConfig.defaultPolicies` as a
-kit-wide default (a per-call `policies` value overrides it; an explicit empty
-map suppresses it). The map is validated before the passkey ceremony starts, so
-an invalid configuration never orphans a fresh credential.
+kit-wide default. A per-call `policies` map must equal `defaultPolicies` or an
+entry of `OZSmartAccountConfig.acceptedPolicySets`, because every device checks
+a wallet's constructor policies against these sets; other maps throw
+`SmartAccountInvalidInput` (7003). The map is validated before the passkey
+ceremony starts, so an invalid configuration never orphans a fresh credential.
 
 ```dart
-// From your app: kit (OZSmartAccountKit), thresholdPolicyAddress (String)
+// From your app: kit (OZSmartAccountKit, whose config lists this policies map in acceptedPolicySets), thresholdPolicyAddress (String)
 final result = await kit.walletOperations.createWallet(
   policies: {
     thresholdPolicyAddress: OZSimpleThresholdPolicyParams(threshold: 1),
@@ -1208,14 +1216,13 @@ A second-device passkey or an Ed25519 key works as the backup signer the same wa
 
 ### Passkey recovery via backup signer (lost device)
 
-**Preconditions.** The [backup rule](#backup-rule-for-recovery) holds a backup `OZDelegatedSigner(G-address)`, and the user still controls that Stellar account through an `OZExternalWalletAdapter` configured on `config.externalWallet`. The original passkey is gone. The smart account's contract ID is known (server-side record, indexer, or backup).
+**Preconditions.** The [backup rule](#backup-rule-for-recovery) holds a backup `OZDelegatedSigner(G-address)`, and the user still controls that Stellar account through an `OZExternalWalletAdapter` configured on `config.externalWallet`. The original passkey is gone. The smart account's contract ID is known (server-side record or backup); indexer results are unverified candidates.
 
-**Flow.** Register a fresh passkey, connect directly using the new credential + known contract ID, then add the new passkey on-chain authorized by the backup signer, and finally remove the old passkey.
+**Flow.** Register a fresh passkey, connect to the known contract ID with `connectToContract`, then add the new passkey on-chain authorized by the backup signer, and finally remove the old passkey. On such a connection the new passkey signs only through `selectedSigners`. `connectWallet` refuses it, and `confirmPasskeySigner` needs a connection made with a passkey this device approved.
 
 ```dart
 import 'dart:math';
 import 'dart:typed_data';
-import 'dart:convert';
 
 // From your app: kit (OZSmartAccountKit)
 final oldPasskeyCredentialIdBase64Url = /* fetched from your backup */ '';
@@ -1234,28 +1241,17 @@ final reg = await webauthn.register(
 );
 final newCredBytes = reg.credentialId;
 
-// 2. Direct connect using the known (credentialId, contractId) pair. The new
-//    passkey is not yet on-chain, which is fine: signing is routed to the backup.
-//    connectWallet returns a tri-state (OZConnectWalletConnected |
-//    OZConnectWalletAmbiguous when several contracts match the credential | null).
-//    The supplied contractId makes the match unique, so the connected arm holds.
-final connected = await kit.walletOperations.connectWallet(
-  options: OZConnectWalletOptions(
-    credentialId: base64Url.encode(newCredBytes),
-    contractId: knownContractId,
-  ),
-);
-if (connected is! OZConnectWalletConnected) {
-  throw StateError('Unable to reconnect to $knownContractId');
-}
+// 2. Connect to the known wallet without a passkey. connectWallet with the new
+//    passkey throws SmartAccountWalletProvenanceUnverified (2006,
+//    notDerivedAddress): the wallet is at no address derived from it.
+await kit.walletOperations.connectToContract(knownContractId);
 
 // 3. The backup signer; it alone satisfies the backup rule.
 final backup = OZSelectedSignerWallet('GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ');
 
 // 4. Add the new passkey on-chain, authorized by the backup signer. The
-//    non-empty selectedSigners list is load-bearing: an empty list would sign
-//    with the new passkey, which no rule holds yet, and the SDK would throw
-//    SmartAccountCredentialNotFound before submitting.
+//    selectedSigners list must not be empty: the connection holds no
+//    passkey, so an empty list throws SmartAccountValidationException.
 final addResult = await kit.signerManager.addPasskey(
   contextRuleId: 0,
   publicKey: reg.publicKey,

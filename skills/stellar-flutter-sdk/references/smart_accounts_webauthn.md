@@ -164,7 +164,7 @@ abstract class OZStorageAdapter {
   Future<void> clear();
   // Sessions
   Future<void> saveSession(OZStoredSession session);
-  Future<OZStoredSession?> getSession();                         // null if absent OR expired
+  Future<OZStoredSession?> getSession();                         // null if absent; returns an expired session too
   Future<void> clearSession();
 }
 ```
@@ -181,6 +181,9 @@ class OZStoredCredential {
     this.contractId,              // String?  smart-account C-address once derived
     this.deploymentStatus = OZCredentialDeploymentStatus.pending,
     this.deploymentError,
+    this.deploymentTransactionHash, // String?  hash of the deployment, when known
+    this.contextRuleId,           // int?  rule of a passkey added to a wallet
+    this.birthWasmHash,           // String?  set once this device verified the wallet
     int? createdAt,               // ms since epoch; defaults to now
     this.lastUsedAt,
     this.nickname,
@@ -192,7 +195,9 @@ class OZStoredCredential {
   OZStoredCredential applyUpdate(OZStoredCredentialUpdate updates); // per-field null means no change
 }
 
-enum OZCredentialDeploymentStatus { pending, failed }  // no deployed status; see Lifecycle in smart_accounts.md
+// deployed: this device verified the wallet; occupied: the wallet's creation
+// contradicts the birth profile. See Lifecycle in smart_accounts.md.
+enum OZCredentialDeploymentStatus { pending, failed, deployed, occupied }
 ```
 
 ```dart
@@ -830,15 +835,8 @@ class MyDatabaseStorageAdapter implements OZStorageAdapter {
       _withLock(() => _write('saveSession', () => _db.saveSession(session)));
 
   @override
-  Future<OZStoredSession?> getSession() => _withLock(() async {
-        final s = await _read('getSession', () => _db.loadSession());
-        if (s == null) return null;
-        if (s.isExpired) {
-          await _write('getSession', () => _db.deleteSession());
-          return null;
-        }
-        return s;
-      });
+  Future<OZStoredSession?> getSession() =>
+      _withLock(() => _read('getSession', () => _db.loadSession()));
 
   @override
   Future<void> clearSession() =>
@@ -850,8 +848,17 @@ Contracts to satisfy:
 
 - **Concurrency safety** — multiple calls may arrive before earlier ones
   complete; serialise read-modify-write sequences.
-- **Expired-session read** — `getSession()` returns null and clears the row
-  when `OZStoredSession.isExpired` is true.
+- **Expired-session read**: `getSession()` returns the stored session, an
+  expired one included, and never clears it on read. A session restore clears
+  an expired session, ends a connection made with it and emits the events; an
+  adapter that returns null for an expired session leaves that connection in
+  place and emits no event.
+- **Every field persisted**: store every field of `OZStoredCredential`,
+  `contextRuleId`, `birthWasmHash` and the statuses `deployed` and `occupied`
+  included. These fields record whether this device verified the wallet's
+  creation and the passkey, or added the passkey to the wallet.
+- **Undecodable entries**: a stored entry that cannot be decoded fails the
+  read with `SmartAccountStorageException.readFailed` (8001), in list reads too.
 - **`update` partial semantics** — apply non-null fields only via
   `OZStoredCredential.applyUpdate(updates)`; never overwrite with null.
 - **Exceptions** — wrap underlying errors in `SmartAccountStorageException.readFailed` /
@@ -871,7 +878,7 @@ non-obvious requirements are:
 
 | Field | Requirement |
 |-------|-------------|
-| `WebAuthnRegistrationResult.publicKey` | The 65-byte uncompressed P-256 point (`0x04` + X + Y). Convert COSE or SPKI output to this form in the provider: `createWallet` recovers the point from other formats, but `addNewPasskeySigner` passes the bytes unchanged and rejects anything else. |
+| `WebAuthnRegistrationResult.publicKey` | The 65-byte uncompressed P-256 point (`0x04` + X + Y) or a P-256 SubjectPublicKeyInfo; a non-empty value decides alone. When it is empty, `createWallet` and `addNewPasskeySigner` read the COSE key of the attestation's `authData`. Every key is checked on the curve; a failed check throws `SmartAccountInvalidInput` (7003). |
 | `WebAuthnRegistrationResult.credentialId` | The SDK Base64URL-encodes the raw bytes for storage. |
 | `WebAuthnRegistrationResult.attestationObject` | Raw CBOR as delivered by the authenticator; used by SDK fallback extraction. |
 | `WebAuthnAuthenticationResult.signature` | DER-encoded ECDSA P-256. The SDK normalises to compact 64-byte low-S `r \|\| s`. Do **not** pre-normalise. |

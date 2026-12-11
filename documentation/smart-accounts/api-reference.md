@@ -299,6 +299,10 @@ OZSmartAccountConfig({
   bool useUpgradedAuthForWalletSigners = true,
   Map<String, OZAuthDigestScheme> authDigestSchemes = const {},
   List<String>? acceptedWasmHashes,
+  List<String>? acceptedBirthWasmHashes,
+  List<String> acceptedDeployers = const [],
+  List<Map<String, OZPolicyInstallParams>> acceptedPolicySets = const [],
+  OZHorizonUrl horizonUrl = const OZHorizonUrlNetworkDefault(),
 })
 ```
 
@@ -323,14 +327,18 @@ OZSmartAccountConfig({
 - `externalWallet`: Optional adapter for out-of-process wallet signing (for example WalletConnect). The kit injects this into the internally-constructed `OZExternalSignerManager`. In-memory G-address keypairs can also be registered at runtime via `kit.externalSigners.addFromSecret(secretKey)` without an adapter.
 - `externalEd25519Adapter`: Optional adapter for out-of-process Ed25519 signing (for example hardware wallets and remote signing services). The kit injects this into the internally-constructed `OZExternalSignerManager`. In-memory Ed25519 keys can also be registered at runtime via `kit.externalSigners.addEd25519FromRawKey(...)` without an adapter.
 - `maxContextRuleScanId`: Upper bound on rule IDs to scan when iterating context rules. Default `50`. Increase if the account has had many add / remove cycles. Must be non-negative.
-- `defaultPolicies`: Policies installed on a new wallet's default context rule at deploy time, keyed by policy contract address (`C…`) with the policy's install parameters (an [OZPolicyInstallParams](#ozpolicyinstallparams-sealed)) as the value. Applied through the account constructor by `createWallet` and `deployPendingCredential`; a per-call `policies` argument overrides this default. Defaults to no policies. Maximum 5 (`OZConstants.maxPolicies`); validated when a wallet operation resolves the map, not at configuration time. See the `createWallet` `policies` parameter for the built-in policies' install constraints at deploy time.
+- `defaultPolicies`: Policies installed on a new wallet's default context rule at deploy time, keyed by policy contract address (`C…`) with the policy's install parameters (an [OZPolicyInstallParams](#ozpolicyinstallparams-sealed)) as the value. Applied through the account constructor by `createWallet` and `deployPendingCredential`. A per-call `policies` argument must equal this map or an entry of `acceptedPolicySets`; other maps throw `SmartAccountInvalidInput` (7003) before the passkey prompt and any storage access. Defaults to no policies. Maximum 5 (`OZConstants.maxPolicies`); validated and encoded at construction. See the `createWallet` `policies` parameter for the built-in policies' install constraints at deploy time.
 - `sorobanServer`: Optional preconfigured `SorobanServer` used by the kit, for example one created with a custom Dio `httpClient` for proxies or interceptors. When omitted, the kit creates a server from `rpcUrl`.
 - `useUpgradedAuth`: Governs the credential arm of the kit's internal simulations and of the `fundWallet` source-account conversion. When `true` (the default), simulations request `ADDRESS_V2` entries and the conversion writes `ADDRESS_V2` credentials signed over the address-bound preimage (`ENVELOPE_TYPE_SOROBAN_AUTHORIZATION_WITH_ADDRESS`). When `false`, simulations request legacy `ADDRESS` entries and the conversion writes legacy `ADDRESS` credentials signed over `ENVELOPE_TYPE_SOROBAN_AUTHORIZATION`, so the submitted authorization XDR stays within the pre-protocol-27 schema that relayer services parse. Separate from `useUpgradedAuthForWalletSigners`, which governs only the entries a delegated external wallet signs.
 - `useUpgradedAuthForWalletSigners`: Governs the credential arm of delegated external-wallet auth entries. When `true` (the default), delegated entries built for `OZSelectedSignerWallet` signers carry `ADDRESS_V2` credentials, whose signed preimage carries the wallet address. When `false`, they carry the legacy `ADDRESS` arm with its non-address-bound preimage, for wallet software that cannot sign the address-bound preimage type.
 - `authDigestSchemes`: Maps account WASM hashes (64 hex characters, any case) to the `OZAuthDigestScheme` their `__check_auth` checks. An entry here takes precedence over the built-in table of three builds, and every hash in `acceptedWasmHashes` needs a scheme from one of the two: see [Accepted account builds](README.md#accepted-account-builds). Defaults to empty.
 - `acceptedWasmHashes`: The account builds the kit connects to, as WASM hashes (64 hex characters, any case). `null` accepts `accountWasmHash` alone. It is the default of the constructor and of a builder that does not call `acceptedWasmHashes(...)`; that builder method takes a list or an explicit `null`. A list must contain `accountWasmHash`, and every hash in it needs a digest scheme ([Accepted account builds](README.md#accepted-account-builds)). The getter `acceptedWasmHashes` returns the list as the kit applies it, a `List<String>` in lowercase without duplicates. Two configs whose applied lists differ are not equal.
+- `acceptedBirthWasmHashes`: The account builds a wallet may have been created with, as WASM hashes. A connect refuses a wallet whose creation deployed another build. `null` accepts `accountWasmHash` alone; a list must contain it.
+- `acceptedDeployers`: Deployer accounts (`G…`) accepted beside the configured deployer. A connect looks for a passkey's wallet at the addresses derived for each of them. List a deployer your app used before. Defaults to empty.
+- `acceptedPolicySets`: Constructor policy sets a wallet may have been created with, beside `defaultPolicies`. List the earlier set when you change `defaultPolicies`, and every per-call `policies` map your app passes. Defaults to empty.
+- `horizonUrl`: The Horizon server from which a connect reads a wallet's creation transaction when the RPC no longer holds it. `OZHorizonUrlNetworkDefault()` (the default) selects SDF's Horizon on testnet and mainnet and none elsewhere, `OZHorizonUrlDisabled()` selects none, and `OZHorizonUrlCustom(url)` names a server.
 
-Throws `SmartAccountConfigurationException.missingConfig` when a required parameter is blank, and `SmartAccountConfigurationException.invalidConfig` when `accountWasmHash`, `webauthnVerifierAddress`, `signatureExpirationLedgers`, `timeoutInSeconds`, or `maxContextRuleScanId` fails validation. It also throws `invalidConfig` when an `authDigestSchemes` key is not 64 hex characters, or when two keys that differ only in case map to different schemes. A `deployerSigner` set together with `deployerKeypair`, or a signer `address` that is not a `G…` address, throws `SmartAccountInvalidConfig` (1001).
+Throws `SmartAccountConfigurationException.missingConfig` when a required parameter is blank, and `SmartAccountConfigurationException.invalidConfig` when `accountWasmHash`, `webauthnVerifierAddress`, `signatureExpirationLedgers`, `timeoutInSeconds`, or `maxContextRuleScanId` fails validation. It also throws `invalidConfig` when an `authDigestSchemes` key is not 64 hex characters, or when two keys that differ only in case map to different schemes. A `deployerSigner` set together with `deployerKeypair`, or a signer `address` that is not a `G…` address, throws `SmartAccountInvalidConfig` (1001). So does an empty `acceptedBirthWasmHashes`, an entry of it that is not 64 hex characters, or a list without `accountWasmHash`. The same error covers an `acceptedDeployers` entry that is not a `G…` address, and a `defaultPolicies` map or `acceptedPolicySets` entry that fails validation. It also covers an `OZHorizonUrlCustom` URL without a host, or one that uses neither HTTPS nor `http://` on a loopback host without user info.
 
 It throws `SmartAccountInvalidConfig` for an empty `acceptedWasmHashes`, an entry that is not 64 hex characters, a list without `accountWasmHash`, and an accepted hash without a digest scheme. The last case also covers an `accountWasmHash` without a scheme when the config omits `acceptedWasmHashes`. The messages, in this order:
 
@@ -341,7 +349,7 @@ Invalid configuration: acceptedWasmHashes must contain accountWasmHash (<account
 Invalid configuration: acceptedWasmHashes entry <hash in lowercase> has no digest scheme; add it to authDigestSchemes
 ```
 
-Every constructor parameter except `acceptedWasmHashes` is also exposed as a public `final` field with the same name. Each field has the type of its parameter, except `storage`: the field is a non-nullable `OZStorageAdapter`, an `OZInMemoryStorageAdapter` when the call omits `storage`.
+Every constructor parameter except `acceptedWasmHashes` and `acceptedBirthWasmHashes` is also exposed as a public `final` field with the same name. Each field has the type of its parameter, except `storage`: the field is a non-nullable `OZStorageAdapter`, an `OZInMemoryStorageAdapter` when the call omits `storage`. The getter `acceptedBirthWasmHashes` returns a `List<String>`: the applied list in lowercase, `[accountWasmHash]` when the parameter is `null`.
 
 ### Platform-specific provider integration
 
@@ -444,6 +452,10 @@ Setter methods (each returns the builder for chaining):
 - `useUpgradedAuthForWalletSigners(bool value)`
 - `authDigestSchemes(Map<String, OZAuthDigestScheme> value)`
 - `acceptedWasmHashes(List<String>? value)`
+- `acceptedBirthWasmHashes(List<String>? value)`
+- `acceptedDeployers(List<String> value)`
+- `acceptedPolicySets(List<Map<String, OZPolicyInstallParams>> value)`
+- `horizonUrl(OZHorizonUrl value)`
 
 #### build
 
@@ -459,7 +471,7 @@ Constructs the `OZSmartAccountConfig`, applying constructor validation. Throws `
 
 ### OZWalletOperations
 
-Manages the wallet lifecycle: passkey registration, contract derivation, deployment, session restoration, indexer-driven discovery, and standalone authentication. Accessed via `kit.walletOperations`.
+Manages the wallet lifecycle: passkey registration, contract derivation, deployment, session restoration, connection to the wallet at a passkey's derived addresses, and standalone authentication. Accessed via `kit.walletOperations`.
 
 ```dart
 final walletOps = kit.walletOperations;
@@ -492,7 +504,8 @@ Flow:
 7. When `autoSubmit` is `true`, submit the deployment, poll until the network confirms it, and check the confirmed transaction against step 6 (see **Throws**). The shared default deployer and a `deployerSigner` submit only through the relayer (`send`); a `deployerKeypair` submits through the relayer (`sendXdr`) or the RPC.
 8. After the confirmation, set the kit's connected state and emit `OZSmartAccountEventWalletConnected`; save the session.
 9. When `autoFund` is also `true`, wait briefly for RPC visibility and then fund the wallet through [`fundWallet`](#fundwallet) (testnet only). The outcome is in `fundResult`.
-10. With `autoSubmit: true`, delete the stored credential after step 9, whatever the funding outcome; see the [credential state machine](#ozcredentialmanager).
+
+After the confirmation check of step 7, and before the kit connects in step 8, the stored credential records that this device approved the wallet: status `deployed` with the wallet's birth WASM hash. This device approved a wallet for a passkey when the passkey's stored credential records that this device verified that wallet's creation and the passkey; see the [credential state machine](#ozcredentialmanager).
 
 **Parameters:**
 
@@ -501,12 +514,12 @@ Flow:
 - `autoFund`: When `true`, poll the RPC every `OZConstants.rpcVisibilityPollIntervalMs` milliseconds until it returns the deployed contract instance, then fund the wallet through Friendbot. When the RPC does not return the instance within `OZConstants.rpcVisibilityTimeoutSeconds` seconds, `fundResult` holds `SmartAccountTransactionTimeout`. Requires `nativeTokenContract != null` and runs only with `autoSubmit: true`. Off testnet, `fundResult` holds the 5003 of [`fundWallet`](#fundwallet).
 - `nativeTokenContract`: Native-token Soroban contract address required when `autoFund` is `true`.
 - `forceMethod`: Optional submission-method override for the deployment and the funding; see [`OZSubmissionMethod`](#ozsubmissionmethod).
-- `policies`: Policies to install on the new wallet's default context rule at deploy time (through the account constructor), keyed by policy contract address (`C…`) with the policy's install parameters as the value. When `null` (default), `OZSmartAccountConfig.defaultPolicies` is used; pass a map (including an empty one) to override that default. Validated and encoded before the passkey ceremony, so an invalid policy configuration (including structurally invalid install parameters) fails without creating an orphaned credential. Maximum 5 policies. Note the built-in policies' own install rules apply against this default rule and its single initial signer: a spending-limit policy installs only on call-contract rules and cannot be installed here, and a threshold must not exceed the signer count. A threshold of 1 installs and keeps the rule at 1-of-N as more signers are added; beyond that, constructor policies are primarily useful for custom policies.
-- `cancelToken`: Optional Dio cancel token. When the app cancels it before the call returns, the call throws `SmartAccountTransactionSubmissionFailed` (5003), even when it already has its result. The message is `Transaction submission failed: Operation cancelled`, and `cause` holds the token's `DioException`. A catch for `SmartAccountTransactionSubmissionFailed` receives it; `cancelToken.isCancelled` tells it apart from a failed submission. A canceled call does not mark the stored credential `failed`, start connecting the kit, or delete the stored credential. A connection or a credential update that has already started may complete, and a submitted transaction stays submitted.
+- `policies`: Policies to install on the new wallet's default context rule at deploy time (through the account constructor), keyed by policy contract address (`C…`) with the policy's install parameters as the value. When `null` (default), `OZSmartAccountConfig.defaultPolicies` is used. A map must equal `defaultPolicies` or an entry of `OZSmartAccountConfig.acceptedPolicySets`: a connect verifies the wallet's creation against these sets, so a wallet created with another map could not connect. Validated and encoded before the passkey ceremony and any storage access, so a refused or invalid policy configuration (including structurally invalid install parameters) fails without creating an orphaned credential. Maximum 5 policies. The built-in policies' own install rules apply against this default rule and its single initial signer. A spending-limit policy installs only on call-contract rules and cannot be installed here, and a threshold must not exceed the signer count. A threshold of 1 installs and keeps the rule at 1-of-N as more signers are added; beyond that, constructor policies are primarily useful for custom policies.
+- `cancelToken`: Optional Dio cancel token. When the app cancels it before the call returns, the call throws `SmartAccountTransactionSubmissionFailed` (5003), even when it already has its result. The message is `Transaction submission failed: Operation cancelled`, and `cause` holds the token's `DioException`. A catch for `SmartAccountTransactionSubmissionFailed` receives it; `cancelToken.isCancelled` tells it apart from a failed submission. A canceled call does not mark the stored credential `failed` or approved, or start connecting the kit. A connection or a credential update that has already started may complete, and a submitted transaction stays submitted.
 
 **Returns:** An `OZCreateWalletResult` carrying the credential ID, contract address, 65-byte public key, the deployment of step 6, the optional transaction hash and funding outcome, and the nickname used for the credential.
 
-**Throws:** `WebAuthnException.notSupported` when no provider is configured; `SmartAccountValidationException.invalidInput` for missing auto-fund prerequisites, an over-limit `policies` map, or structurally invalid policy install parameters (thrown before the passkey ceremony); `SmartAccountInvalidAddress` for an invalid policy contract address; `SmartAccountCredentialException.alreadyExists` when a duplicate credential ID is encountered; `SmartAccountStorageException.writeFailed` on persistence failures; `SmartAccountTransactionException` for build, sign, simulation, or submission failures. With `autoSubmit: true` and the shared default deployer or a `deployerSigner`, it throws `SmartAccountTransactionSubmissionFailed` (5003) before the passkey prompt when no `relayerUrl` is configured or `forceMethod` is `OZSubmissionMethod.rpc`. A failed passkey ceremony throws the provider's `WebAuthnException` as it is, such as `WebAuthnCancelled` when the user dismisses the prompt, or `WebAuthnException.registrationFailed` for any other failure. When the app cancels `cancelToken`, the call throws `SmartAccountTransactionSubmissionFailed` (5003) in place of any other exception. The relayer or the RPC must return the hash of the transaction it submits; for a fee bump, that is the fee-bump hash, not the inner one. When the network does not confirm a transaction under the returned hash within the polling time, the call throws `SmartAccountTransactionTimeout` (5004). The confirmed transaction must have the returned hash and contain the wallet creation of step 6, exactly once. Otherwise the call throws `SmartAccountTransactionSubmissionFailed` (5003), as it does at once for a missing or empty hash. The credential's status after these errors follows the [credential state machine](#ozcredentialmanager). An error before step 8, including a failed check in step 7, leaves the kit's previous connection and session as they were. A failed session save in step 8, or a failed funding in step 9, keeps the kit connected to the new wallet. The exception is a wallet whose code is not in [`acceptedWasmHashes`](README.md#accepted-account-builds): step 9 then throws `SmartAccountWalletCodeNotAccepted`, disconnects the kit from the new wallet, and removes its stored session. When the app cancels the call before this code check, the check does not run and a connection from step 8 stays. With both flags, `fundResult` holds `SmartAccountInvalidInput` (7003) when the simulated funding transfer through `nativeTokenContract` holds a wallet change; see [`adminContractCall`](#admincontractcall).
+**Throws:** `WebAuthnException.notSupported` when no provider is configured; `SmartAccountValidationException.invalidInput` (7003) for missing auto-fund prerequisites, an over-limit `policies` map, structurally invalid policy install parameters, or a `policies` map that is neither `defaultPolicies` nor in `acceptedPolicySets` (thrown before the passkey ceremony); `SmartAccountInvalidAddress` for an invalid policy contract address; `SmartAccountCredentialException.alreadyExists` when a duplicate credential ID is encountered; `SmartAccountStorageException.writeFailed` on persistence failures; `SmartAccountTransactionException` for build, sign, simulation, or submission failures. With `autoSubmit: true` and the shared default deployer or a `deployerSigner`, it throws `SmartAccountTransactionSubmissionFailed` (5003) before the passkey prompt when no `relayerUrl` is configured or `forceMethod` is `OZSubmissionMethod.rpc`. A failed passkey ceremony throws the provider's `WebAuthnException` as it is, such as `WebAuthnCancelled` when the user dismisses the prompt, or `WebAuthnException.registrationFailed` for any other failure. When the app cancels `cancelToken`, the call throws `SmartAccountTransactionSubmissionFailed` (5003) in place of any other exception. The relayer or the RPC must return the hash of the transaction it submits; for a fee bump, that is the fee-bump hash, not the inner one. When the network does not confirm a transaction under the returned hash within the polling time, the call throws `SmartAccountTransactionTimeout` (5004). The confirmed transaction must have the returned hash and contain the wallet creation of step 6, exactly once. Otherwise the call throws `SmartAccountTransactionSubmissionFailed` (5003), as it does at once for a missing or empty hash. The credential's status after these errors follows the [credential state machine](#ozcredentialmanager). An error before step 8, including a failed check in step 7, leaves the kit's previous connection and session as they were. A failed session save in step 8, or a failed funding in step 9, keeps the kit connected to the new wallet. The exception is a wallet whose code is not in [`acceptedWasmHashes`](README.md#accepted-account-builds): step 9 then throws `SmartAccountWalletCodeNotAccepted`, disconnects the kit from the new wallet, and removes its stored session. When the app cancels the call before this code check, the check does not run and a connection from step 8 stays. With both flags, `fundResult` holds `SmartAccountInvalidInput` (7003) when the simulated funding transfer through `nativeTokenContract` holds a wallet change; see [`adminContractCall`](#admincontractcall).
 
 #### connectWallet
 
@@ -524,24 +537,26 @@ Options decision matrix:
 | Options | Behaviour |
 | --- | --- |
 | Default (`prompt: false`, `fresh: false`) | Silent session restore. Returns `null` when no valid session exists. |
-| `credentialId` and / or `contractId` set | Direct connection via the credentials cascade. |
+| `credentialId` set, alone or with `contractId` | Direct connection; skips the session. Prompts for the passkey unless this device approved the wallet or added the passkey to it, and always when `fresh: true` is set. A passkey added on this device is one whose stored credential records that this device added it to the wallet. A `contractId` must be an address derived from the passkey or the wallet of its stored credential, else `SmartAccountWalletProvenanceUnverified` (2006, `notDerivedAddress`) before any request. |
 | `fresh: true` | Skip the session and always trigger WebAuthn. |
 | `prompt: true` | Session restore with WebAuthn fallback when no session exists. |
 | `fresh: true, prompt: true` | `fresh` takes priority and always triggers WebAuthn. |
 
-Connection cascade (when a credential ID is available, either supplied or freshly obtained from WebAuthn):
+Connection (when a credential ID is available, either supplied or obtained from the passkey prompt):
 
-1. Storage: a `pending` or `failed` entry supplies its stored contract address, and the kit connects when that contract is on-chain. A `failed` entry without an address, or whose contract is not on-chain, throws `SmartAccountWalletException.notFound` with a hint to retry with `deployPendingCredential` or to call `deleteCredential`.
-2. Deterministic derivation under the configured deployer, with on-chain verification.
-3. Indexer lookup: zero results throw `SmartAccountWalletException.notFound`; one result is verified and returned as `OZConnectWalletConnected`; of multiple results, the kit keeps those whose contract is on-chain: none throws `SmartAccountWalletException.notFound`, one is returned as `OZConnectWalletConnected`, two or more are returned as `OZConnectWalletAmbiguous` without setting the connected state.
+1. Wallet: the named `contractId`, else the contract of the stored credential. Without either, the kit reads the addresses derived from the passkey for the configured deployer and `acceptedDeployers` through the RPC. None on chain throws `SmartAccountWalletNotFound` (2003), one connects, and several return `OZConnectWalletAmbiguous` with these unverified addresses, without setting the connected state. A stored credential whose wallet is not on chain throws `SmartAccountWalletNotFound` with a hint to retry with `deployPendingCredential` or to call `deleteCredential`.
+2. Checks: the wallet's code first. For a wallet this device approved, or a passkey it added, the kit checks that the stored birth build is still in `acceptedBirthWasmHashes`. For any other wallet it verifies the wallet's creation transaction: an accepted deployer and birth build, the passkey as the one WebAuthn signer of the configured verifier, and accepted constructor policies. It finds that transaction by the stored hash, else through the indexer, and reads it through the RPC or the `horizonUrl` server. Then the kit reads the passkey's live context rule: the rule stored with the credential when one is stored (a passkey confirmed or added on this device), otherwise rule 0. It verifies a passkey assertion: the one from the prompt, or a new one when this device neither approved the wallet nor added the passkey, or when `fresh: true` is set.
+3. The stored credential then records that this device approved the wallet; it is saved before the session. When the passkey's stored credential holds this device's approval of another wallet, that credential stays, the stored session is cleared, and no session is saved.
 
-Every connect checks the code of the wallet in the instance entry it reads to verify the contract, so the check adds no request ([Accepted account builds](README.md#accepted-account-builds)). A session restore does not throw for a refused wallet: it clears the stored session and continues as for a wallet that is not on-chain. It then returns `null` with `prompt: false` and goes on to WebAuthn with `prompt: true`.
+Every connect checks the code of the wallet in the instance entry it reads to verify the contract, so the check adds no request ([Accepted account builds](README.md#accepted-account-builds)).
+
+A session restore (`connectWallet()` without `credentialId` and `fresh`) connects only when this device approved the session's wallet or added the session's passkey to it, and it still checks code and context rule. The restore ends the session when the session has expired or neither holds, before any network read. It also ends it when the wallet is refused with 2005, 2006 or 2007, or is gone (2003). Ending the session clears the stored session and ends a connection made with the session's credential and contract. It emits `OZSmartAccountEventSessionExpired` for an expired session, then `OZSmartAccountEventWalletDisconnected` when the connection ended. Nothing is cleared or emitted when the connection changed after the restore began, or when the stored session was replaced before the restore read it a second time. The restore then returns `null`, or prompts with `prompt: true`. A failed clear throws the storage error; the connection stays and no event is emitted.
 
 An RPC lookup failure propagates unchanged and keeps the stored session for retry, including when the server returns a JSON-RPC error response.
 
 **Returns:** `null` when no session exists and `prompt` is `false`; otherwise an `OZConnectWalletConnected` (single-contract success, state set and session saved) or `OZConnectWalletAmbiguous` (caller must let the user pick a contract and reconnect with `credentialId` + the chosen `contractId`).
 
-**Throws:** `SmartAccountValidationException.invalidInput` when `contractId` is supplied without `credentialId`; `WebAuthnException` family on WebAuthn failures; `SmartAccountWalletException.notFound` when no on-chain contract is resolved or a resolved contract address is invalid; `SmartAccountTransactionSubmissionFailed` when the instance entry cannot be decoded. It throws `SmartAccountWalletCodeNotAccepted` when the wallet runs code that is not in `acceptedWasmHashes`, before the kit connects and before it deletes a stored credential. Token cancellation follows [Cancellation semantics](#cancellation-semantics).
+**Throws:** `SmartAccountValidationException.invalidInput` when `contractId` is supplied without `credentialId`; `WebAuthnException` family on WebAuthn failures; `SmartAccountInvalidAddress` (7001) when `contractId` is not a contract address; `SmartAccountWalletException.notFound` when no on-chain contract is resolved; `SmartAccountTransactionSubmissionFailed` when the instance entry cannot be decoded. It throws `SmartAccountWalletCodeNotAccepted` (2005) when the wallet runs code that is not in `acceptedWasmHashes`, and `SmartAccountWalletProvenanceUnverified` (2006) when the wallet's creation cannot be verified. It throws `SmartAccountWalletOwnershipUnverified` (2007) when the passkey does not prove that it is the wallet's signer, and `SmartAccountWalletIndexerBehind` (2008) when the indexer has not caught up with the wallet. 2005, 2006 and 2007 end the kit's connection to that wallet and remove its stored session; 2008 is thrown without that cleanup. A failed request or storage read throws and keeps the session. A failed session write throws the storage error; the kit keeps its previous connection and emits no `OZSmartAccountEventWalletConnected`. No stored credential is deleted. Token cancellation follows [Cancellation semantics](#cancellation-semantics).
 
 #### connectToContract
 
@@ -570,7 +585,7 @@ Future<OZAuthenticatePasskeyResult> authenticatePasskey({
 }) async
 ```
 
-Triggers a WebAuthn authentication ceremony without modifying the kit's connection state. Useful for indexer-driven discovery, pre-authentication, or multi-signer flows that need a fresh signature before a wallet is selected.
+Triggers a WebAuthn authentication ceremony without modifying the kit's connection state. Useful for pre-authentication or multi-signer flows that need a fresh signature before a wallet is selected. The result is no proof for a connect, which runs its own ceremony.
 
 **Parameters:**
 
@@ -579,7 +594,7 @@ Triggers a WebAuthn authentication ceremony without modifying the kit's connecti
 
 **Returns:** An `OZAuthenticatePasskeyResult` carrying the credential ID, the normalised (64-byte compact, low-S) `OZWebAuthnSignature`, and the 65-byte public key when the credential is in local storage (empty otherwise).
 
-**Throws:** `WebAuthnException.notSupported` when no provider is configured; the provider's `WebAuthnException` on ceremony failure, including `WebAuthnCancelled` on dismissal; `WebAuthnAuthenticationFailed` for other ceremony failures; `SmartAccountCredentialException.invalid` when the provider returns a signature for a credential outside the requested allow-list; `SmartAccountValidationException.invalidInput` when signature normalisation fails. Token cancellation follows [Cancellation semantics](#cancellation-semantics).
+**Throws:** `WebAuthnException.notSupported` when no provider is configured; the provider's `WebAuthnException` on ceremony failure, including `WebAuthnCancelled` on dismissal; `WebAuthnAuthenticationFailed` for other ceremony failures; `SmartAccountCredentialException.invalid` when the provider returns a signature for a credential outside the requested allow-list; `SmartAccountValidationException.invalidInput` when signature normalisation fails; `SmartAccountStorageReadFailed` (8001) when reading the stored transport hints or the public key fails. Token cancellation follows [Cancellation semantics](#cancellation-semantics).
 
 #### deployPendingCredential
 
@@ -595,7 +610,7 @@ Future<OZDeployPendingResult> deployPendingCredential({
 }) async
 ```
 
-Deploys a wallet from a previously-created pending credential. Use this to retry a failed deployment, or to submit a wallet that was created with `autoSubmit: false`. The call builds a new deployment, as in step 6 of [`createWallet`](#createwallet); pass the `policies` that `createWallet` received. The credential must exist in local storage with a non-empty `publicKey` and `contractId`. The stored `contractId` must equal the address the kit derives from the credential ID, the configured deployer, and the network passphrase. When `deployerKeypair` changed after `createWallet`, configure the earlier deployer again, or delete the credential and create a new wallet.
+Deploys a wallet from a previously-created pending credential. Use this to retry a failed deployment, or to submit a wallet that was created with `autoSubmit: false`. The call builds a new deployment, as in step 6 of [`createWallet`](#createwallet); pass the `policies` that `createWallet` received. The credential must exist in local storage with a `publicKey` that is a P-256 point. Its stored `contractId` must be empty or the address the kit derives from the credential ID, the configured deployer, and the network passphrase; an empty one deploys to the derived address. A credential this device approved for a wallet, and one with a context rule ID, cannot be deployed. When `deployerKeypair` changed after `createWallet`, configure the earlier deployer again, or delete the credential and create a new wallet.
 
 With `autoSubmit: true`, the kit connects to the wallet once the network confirms its creation, as in steps 7 and 8 of [`createWallet`](#createwallet). With `autoSubmit: false`, the kit keeps its previous connection and session; once the network confirms the transaction you submitted, connect with `connectWallet(options: OZConnectWalletOptions(credentialId: credentialId))`. Always returns the deployment, in `signedTransactionXdr` or `relayerPayload` as for [`createWallet`](#createwallet), regardless of `autoSubmit`.
 
@@ -606,11 +621,11 @@ With `autoSubmit: true`, the kit connects to the wallet once the network confirm
 - `autoFund`: When `true`, fund the wallet via Friendbot after submission and return the outcome in `fundResult`, as for [`createWallet`](#createwallet). Requires `nativeTokenContract != null`.
 - `nativeTokenContract`: Native-token Soroban contract address required when `autoFund` is `true`.
 - `forceMethod`: Optional submission-method override.
-- `policies`: Policies to install on the wallet's default context rule at deploy time (through the account constructor), keyed by policy contract address (`C…`). When `null` (default), `OZSmartAccountConfig.defaultPolicies` is used; pass a map (including an empty one) to override it. Maximum 5 policies. Constructor arguments are not part of the contract-address preimage, so the derived address is unchanged. See the `createWallet` `policies` parameter for the built-in policies' install constraints at deploy time.
+- `policies`: Policies to install on the wallet's default context rule at deploy time (through the account constructor), keyed by policy contract address (`C…`). When `null` (default), `OZSmartAccountConfig.defaultPolicies` is used. A map must equal `defaultPolicies` or an entry of `OZSmartAccountConfig.acceptedPolicySets`. Maximum 5 policies. Constructor arguments are not part of the contract-address preimage, so the derived address is unchanged. See the `createWallet` `policies` parameter for the built-in policies' install constraints at deploy time.
 
 **Returns:** An `OZDeployPendingResult` carrying the contract address, the deployment, the optional transaction hash when submitted, and the funding outcome.
 
-**Throws:** `SmartAccountValidationException.invalidInput` when the auto-fund prerequisites are unmet, the `policies` map is over the limit, or a policy install parameter is structurally invalid (thrown before any storage or network access); `SmartAccountInvalidAddress` for an invalid policy contract address; `SmartAccountCredentialException.notFound` when the credential is missing from storage; `SmartAccountCredentialException.invalid` when required fields are absent; `SmartAccountTransactionException` on build, sign, simulation, or submission failure. With `autoSubmit: true` and the shared default deployer or a `deployerSigner`, it throws `SmartAccountTransactionSubmissionFailed` (5003) before it builds the transaction, and keeps the stored credential as it was, when no `relayerUrl` is configured or `forceMethod` is `OZSubmissionMethod.rpc`. It throws `SmartAccountCredentialException.invalid` (3003) before it builds the transaction when the stored `contractId` differs from the derived address. The rules for the returned hash, with their `SmartAccountTransactionTimeout` (5004) and `SmartAccountTransactionSubmissionFailed` (5003) cases, and the kit's connection after an error, are those of [`createWallet`](#createwallet). When the app cancels `cancelToken`, the call throws `SmartAccountTransactionSubmissionFailed` (5003) in place of any other exception, as described for the `cancelToken` of [`createWallet`](#createwallet). With `autoSubmit` and `autoFund`, it throws `SmartAccountWalletCodeNotAccepted` when the deployed wallet runs code that is not in [`acceptedWasmHashes`](README.md#accepted-account-builds), and disconnects the kit from that wallet and removes its stored session, unless the app canceled the call before that check. With both flags, `fundResult` holds `SmartAccountInvalidInput` (7003) when the simulated funding transfer through `nativeTokenContract` holds a wallet change; see [`adminContractCall`](#admincontractcall).
+**Throws:** `SmartAccountValidationException.invalidInput` (7003) when the auto-fund prerequisites are unmet, the `policies` map is over the limit or neither `defaultPolicies` nor in `acceptedPolicySets`, or a policy install parameter is structurally invalid (thrown before any storage or network access); `SmartAccountInvalidAddress` for an invalid policy contract address; `SmartAccountCredentialException.notFound` when the credential is missing from storage; `SmartAccountCredentialException.invalid` when required fields are absent; `SmartAccountTransactionException` on build, sign, simulation, or submission failure. With `autoSubmit: true` and the shared default deployer or a `deployerSigner`, it throws `SmartAccountTransactionSubmissionFailed` (5003) before it builds the transaction, and keeps the stored credential as it was, when no `relayerUrl` is configured or `forceMethod` is `OZSubmissionMethod.rpc`. It throws `SmartAccountCredentialException.invalid` (3003) before it builds the transaction for a credential this device approved, one with a context rule ID, and one whose stored `contractId` is neither empty nor the derived address. A stored public key that is no P-256 point throws `SmartAccountInvalidInput` (7003). The rules for the returned hash, with their `SmartAccountTransactionTimeout` (5004) and `SmartAccountTransactionSubmissionFailed` (5003) cases, and the kit's connection after an error, are those of [`createWallet`](#createwallet). When the app cancels `cancelToken`, the call throws `SmartAccountTransactionSubmissionFailed` (5003) in place of any other exception, as described for the `cancelToken` of [`createWallet`](#createwallet). With `autoSubmit` and `autoFund`, it throws `SmartAccountWalletCodeNotAccepted` when the deployed wallet runs code that is not in [`acceptedWasmHashes`](README.md#accepted-account-builds), and disconnects the kit from that wallet and removes its stored session, unless the app canceled the call before that check. With both flags, `fundResult` holds `SmartAccountInvalidInput` (7003) when the simulated funding transfer through `nativeTokenContract` holds a wallet change; see [`adminContractCall`](#admincontractcall).
 
 ### Result Types
 
@@ -698,8 +713,8 @@ final class OZConnectWalletAmbiguous extends OZConnectWalletResult {
 }
 ```
 
-- `credentialId`: Base64URL-encoded credential ID. Reuse for the disambiguation reconnect to avoid a second WebAuthn ceremony.
-- `candidates`: Contract addresses returned by the indexer. Let the user pick one and call `connectWallet` again with `OZConnectWalletOptions(credentialId: …, contractId: chosen)`.
+- `credentialId`: Base64URL-encoded credential ID. Reuse it for the disambiguation reconnect, which prompts for the passkey again unless this device holds its approval of the chosen wallet.
+- `candidates`: The addresses derived from the passkey that hold a contract; they are not verified. Let the user pick one and call `connectWallet` again with `OZConnectWalletOptions(credentialId: …, contractId: chosen)`.
 
 #### OZDeployPendingResult
 
@@ -1122,15 +1137,15 @@ Manages the lifecycle of stored smart-account credentials (WebAuthn passkeys). A
 
 Credential state machine:
 
-- `pending` → `createWallet` with `autoSubmit: true` succeeds → credential **deleted from storage**.
-- `pending` or `failed` → `deployPendingCredential` with `autoSubmit: true` succeeds → credential **deleted from storage**.
+- `pending` or `failed` → `createWallet` or `deployPendingCredential` with `autoSubmit: true`, and the network confirms the wallet creation → `deployed` with the wallet's birth WASM hash in `birthWasmHash`, which records that this device approved the wallet.
 - `pending` or `failed` → building or submitting the deployment fails, or it fails on chain → `failed` (with `deploymentError`, and `deploymentTransactionHash` after an on-chain failure).
 - `pending` or `failed` → the confirmation times out or the check of the confirmed transaction fails → `pending` (with `deploymentError` and `deploymentTransactionHash`), because the network may still create the wallet.
-- `pending` or `failed` → `connectWallet` with this credential ID or its passkey finds the contract on-chain with code in [`acceptedWasmHashes`](README.md#accepted-account-builds) → credential **deleted from storage**.
-- `pending` or `failed` → sync discovers contract on-chain → credential **deleted from storage**.
-- `failed` → `deleteCredential` → credential **deleted from storage**.
+- `pending`, `failed` or `occupied` → a verified `connectWallet` with this credential ID or its passkey → `deployed` with `birthWasmHash`.
+- [`sync`](#sync), for a credential of the passkey a wallet was created with that this device has not approved: a creation that verifies returns a `failed` or `occupied` credential to `pending`. A creation that fails the check → `occupied`. It fails when it used a deployer or build outside the accepted lists, or a constructor other than one WebAuthn signer of the configured verifier with accepted policies. It also fails when it names another passkey as signer.
+- [`sync`](#sync), for a passkey added on this device whose credential holds the wallet's birth build: a rule that holds the passkey → `deployed`. When the wallet exists, the rule does not hold the passkey, and the stored addition transaction failed, a credential that is neither approved nor already `failed` → `failed`.
+- [`deleteCredential`](#deletecredential) runs `sync` first and removes the credential only when that check allows it.
 
-After the removal, the kit reconnects through sessions or the indexer. A deployment that the app submits itself and a successful `deployPendingCredential` call with `autoSubmit: false` keep the credential and its status. A call canceled through `cancelToken` keeps them too, apart from a status update or deletion that had already started. In `createWallet`, `deployPendingCredential`, and `connectWallet`, marking and deleting are best effort: a failed storage write leaves the stored entry as it was and does not change the result of the call. A canceled `createWallet` or `deployPendingCredential` call still ends with the cancellation error described under the `cancelToken` of [`createWallet`](#createwallet). To remove a credential that stayed although its contract is on-chain, call [`sync`](#sync).
+The credential of a wallet this device approved lets later connects on this device skip the creation check. A deployment that the app submits itself and a successful `deployPendingCredential` call with `autoSubmit: false` keep the credential and its status. A call canceled through `cancelToken` keeps them too, apart from a status update that had already started. In `createWallet` and `deployPendingCredential`, marking a credential `failed` or `pending` is best effort: a failed storage write leaves the stored entry as it was and does not change the result of the call. A canceled `createWallet` or `deployPendingCredential` call still ends with the cancellation error described under the `cancelToken` of [`createWallet`](#createwallet).
 
 #### createPendingCredential
 
@@ -1146,7 +1161,7 @@ Future<OZStoredCredential> createPendingCredential({
 }) async
 ```
 
-Creates a credential with `deploymentStatus = pending` and `isPrimary = false`. Validates that `publicKey` is exactly 65 bytes, that `credentialId` is non-empty, and that no credential with the same ID already exists.
+Creates a credential with `deploymentStatus = pending` and `isPrimary = false`. Validates that `publicKey` is an uncompressed point (65 bytes, `0x04` prefix) on the P-256 curve, that `credentialId` is Base64URL, and that no credential with the same ID exists, padded or unpadded. The ID is stored unpadded.
 
 Throws `SmartAccountValidationException.invalidInput`, `SmartAccountCredentialException.alreadyExists`, `SmartAccountStorageException.writeFailed`.
 
@@ -1161,7 +1176,7 @@ Future<OZStoredCredential> saveCredential({
 }) async
 ```
 
-Persists a credential with `deploymentStatus = pending` and `isPrimary = false` using upsert semantics. Unlike `createPendingCredential`, no duplicate check is performed; any existing credential with the same ID is silently overwritten, and deployment metadata (`transports`, `deviceType`, `backedUp`) is not retained. A `null` `contractId` is stored as the empty string.
+Persists a credential with `deploymentStatus = pending` and `isPrimary = false`, replacing an existing credential with the same ID. A stored credential with status `deployed` and a `birthWasmHash` is kept: the call throws `SmartAccountCredentialAlreadyExists` (3002). A public key off the P-256 curve or a credential ID that is not Base64 throws `SmartAccountInvalidInput` (7003). Deployment metadata (`transports`, `deviceType`, `backedUp`) is not retained. A `null` `contractId` is stored as the empty string.
 
 #### sync
 
@@ -1169,9 +1184,9 @@ Persists a credential with `deploymentStatus = pending` and `isPrimary = false` 
 Future<bool> sync(String credentialId) async
 ```
 
-Checks whether the smart-account contract for this credential exists on-chain. When found, deletes the credential from storage and returns `true`. When not found or on transient RPC failure, returns `false`; swallowed exceptions are emitted as `OZSmartAccountEventCredentialSyncFailed` so consumers can observe them without losing the stable-return contract.
+Returns whether the credential's passkey is a signer of its wallet, checked by the credential's kind, and keeps the credential (status changes: [credential state machine](#ozcredentialmanager)). For the wallet's birth signer it verifies the wallet's creation, or reads rule 0 when this device approved the wallet. For a passkey added to a wallet it reads the stored context rule. Any other credential gives `false`. A check that cannot finish emits `OZSmartAccountEventCredentialSyncFailed`, then throws and leaves the credential unchanged.
 
-Throws `SmartAccountCredentialException.notFound` when the credential is absent from storage; `SmartAccountStorageException.readFailed` on storage failure.
+Throws `SmartAccountCredentialException.notFound` when the credential is absent from storage; `SmartAccountStorageException.readFailed` on storage failure; `SmartAccountWalletProvenanceUnverified` (2006) when the wallet's creation cannot be verified; `SmartAccountWalletIndexerBehind` (2008) when the indexer has not caught up; the error of a failed request.
 
 #### syncAll
 
@@ -1179,7 +1194,7 @@ Throws `SmartAccountCredentialException.notFound` when the credential is absent 
 Future<OZSyncResult> syncAll() async
 ```
 
-Runs `sync` against every stored credential and returns an `OZSyncResult` carrying the counts of credentials confirmed as deployed (and removed), credentials still pending, and credentials marked failed.
+Runs `sync` against every stored credential and returns an `OZSyncResult` with the outcome of each credential, the errors of the syncs that threw, and the counts per outcome. It continues past a credential whose sync throws.
 
 #### deleteCredential
 
@@ -1187,9 +1202,9 @@ Runs `sync` against every stored credential and returns an `OZSyncResult` carryi
 Future<void> deleteCredential({required String credentialId}) async
 ```
 
-Deletes the credential after verifying via `sync` that the corresponding contract is not on-chain. Refusing to delete a deployed credential prevents the user from removing a wallet that still exists on-chain. Emits `OZSmartAccountEventCredentialDeleted` on success.
+Runs `sync` first and deletes the credential only when `sync` returns `false`. When `sync` throws, the call throws that error and keeps the credential. The exception is `SmartAccountWalletProvenanceUnverified` with a permanent reason (`reason.isPermanent`): the call then deletes the credential, because that wallet's creation can never be verified. Emits `OZSmartAccountEventCredentialDeleted` on success.
 
-Throws `SmartAccountCredentialException.notFound`, `SmartAccountCredentialException.invalid` (when the credential is on-chain), `SmartAccountStorageException`.
+Throws `SmartAccountCredentialException.notFound`, `SmartAccountCredentialException.invalid` (3003, when `sync` returns `true`), the error of a `sync` that throws, `SmartAccountStorageReadFailed` (8001) when the credential cannot be read, with a message that names `clearAll` as the remedy, and `SmartAccountStorageException` when the deletion fails.
 
 #### getCredential
 
@@ -1221,7 +1236,7 @@ Returns every stored credential.
 Future<List<OZStoredCredential>> getForConnectedWallet() async
 ```
 
-Returns all credentials whose `contractId` matches `kit.contractId`. Returns an empty list when no wallet is connected. `createWallet` and `deployPendingCredential` with `autoSubmit: false` leave the kit's connection as it is. Read the new wallet's credential with [`getCredential`](#getcredential) instead, before you connect to the new wallet: the connect removes it from storage (see the [credential state machine](#ozcredentialmanager)).
+Returns all credentials whose `contractId` matches `kit.contractId`. Returns an empty list when no wallet is connected. `createWallet` and `deployPendingCredential` with `autoSubmit: false` leave the kit's connection as it is. Read the new wallet's credential with [`getCredential`](#getcredential) instead. The connect to the new wallet keeps the credential and approves it (see the [credential state machine](#ozcredentialmanager)).
 
 #### getPendingCredentials
 
@@ -1229,7 +1244,7 @@ Returns all credentials whose `contractId` matches `kit.contractId`. Returns an 
 Future<List<OZStoredCredential>> getPendingCredentials() async
 ```
 
-Returns every stored credential whose `deploymentStatus` is `pending` or `failed`. Useful for surfacing wallets that still need attention (retry, sync, or delete).
+Returns every stored credential whose `deploymentStatus` is `pending`, `failed` or `occupied`. Useful for surfacing wallets that still need attention (retry, sync, or delete).
 
 #### updateNickname
 
@@ -1245,7 +1260,7 @@ Updates the credential's nickname. Throws `SmartAccountCredentialException.notFo
 Future<void> clearAll() async
 ```
 
-Removes every credential from storage. Irreversible; intended for account-deletion or reset flows.
+Removes every credential and the session from storage and ends the kit's connection, emitting `OZSmartAccountEventWalletDisconnected` when a wallet was connected. It clears the session and ends the connection also when clearing the credentials fails, then throws. Irreversible; intended for account-deletion or reset flows.
 
 ### OZSyncResult
 
@@ -1255,17 +1270,40 @@ class OZSyncResult {
     required int deployed,
     required int pending,
     required int failed,
+    int occupied = 0,
+    int signerAbsent = 0,
+    int notApplicable = 0,
+    Map<String, OZCredentialSyncOutcome> outcomes = const {},
+    Map<String, Object> errors = const {},
   });
 
   final int deployed;
   final int pending;
   final int failed;
+  final int occupied;
+  final int signerAbsent;
+  final int notApplicable;
+  final Map<String, OZCredentialSyncOutcome> outcomes;
+  final Map<String, Object> errors;
+}
+
+enum OZCredentialSyncOutcome {
+  deployed,
+  pending,
+  failed,
+  occupied,
+  signerAbsent,
+  notApplicable,
+  error,
 }
 ```
 
-- `deployed`: Number of credentials confirmed deployed and removed from storage.
-- `pending`: Number still pending deployment.
-- `failed`: Number marked as failed.
+- `deployed`: Number of credentials whose passkey is a signer of their wallet.
+- `pending`, `failed`, `occupied`: Number of credentials with that status after the sync.
+- `signerAbsent`: Number of credentials with status `deployed` whose passkey the sync did not find as a signer of their wallet.
+- `notApplicable`: Number of credentials of neither kind, which the sync does not check.
+- `outcomes`: The outcome per credential ID; `error` marks a sync that threw.
+- `errors`: The error per credential ID whose sync threw.
 
 ---
 
@@ -1369,11 +1407,26 @@ Future<OZAddPasskeySignerResult> addNewPasskeySigner({
 }) async
 ```
 
-Registers a new WebAuthn passkey and adds it as a signer to `contextRuleId` in one flow. Triggers a WebAuthn registration ceremony, stores the credential locally as pending, emits `OZSmartAccountEventCredentialCreated`, then delegates to `addPasskey` for the on-chain signer addition. With the shared default deployer, the [`OZSubmissionMethod`](#ozsubmissionmethod) refusal comes before the registration on the RPC route and after it for `sendXdr`.
+Registers a new WebAuthn passkey and adds it as a signer to `contextRuleId` in one flow. It needs a wallet connected with a passkey for which this device approved that wallet, and a `contextRuleId` that exists; both are checked before the registration prompt. On a connection made with `connectToContract` it throws `SmartAccountInvalidInput` (7003); [`addPasskey`](#addpasskey) adds a passkey there. When this device did not approve the wallet for the connected passkey, it throws `SmartAccountWalletOwnershipUnverified` (2007), and for a missing rule `SmartAccountInvalidInput` (7003). The registered key is read as `SmartAccountUtils.extractPublicKeyFromRegistration` reads it.
+
+The call saves the new passkey's credential as `pending` with the rule ID and the wallet's birth WASM hash, emits `OZSmartAccountEventCredentialCreated`, and adds the transaction hash once known. When the transaction's outcome is known, the kit reads the rule, because a repeated addition of a signer that is already in the rule fails on chain. A rule that holds the passkey approves the credential, also after a failed transaction. Otherwise a failed transaction marks it `failed` and a successful one leaves it `pending`. A refused or unsent transaction marks it `failed`. An unknown outcome leaves it `pending`: a polling timeout returns `success: false` with the hash, and a thrown send or failed polling throws. [`sync`](#sync) or a connect approves the credential once the rule holds the passkey. With the shared default deployer, the [`OZSubmissionMethod`](#ozsubmissionmethod) refusal comes before the registration on the RPC route and after it for `sendXdr`.
 
 Provider `WebAuthnException`s pass through unchanged, including `WebAuthnCancelled` when the user dismisses the registration prompt. Other registration failures throw `WebAuthnRegistrationFailed`.
 
 Returns an `OZAddPasskeySignerResult` carrying the new credential ID, the 65-byte uncompressed public key, and the on-chain `OZTransactionResult`.
+
+#### confirmPasskeySigner
+
+```dart
+Future<OZStoredCredential> confirmPasskeySigner({
+  required String credentialId,
+  int? contextRuleId,
+});
+```
+
+Approves on this device a passkey that is already a signer of the connected wallet, such as one added on another device, and returns its approved credential. It needs a wallet connected with a passkey for which this device approved that wallet. It reads rule `contextRuleId`, or every rule below `maxContextRuleScanId`, verifies a fresh assertion of the passkey, and sends no transaction. Until then, `connectWallet` with such a passkey on this device throws `SmartAccountWalletNotFound` (2003), whose message names this method.
+
+Throws `SmartAccountWalletNotConnected`; `SmartAccountInvalidInput` (7003) for an invalid `credentialId`, on a connection without passkey, for the wallet's birth signer, for several signers with this credential ID, and for a signer of another verifier; `SmartAccountWalletOwnershipUnverified` (2007) when this device did not approve the wallet for the connected passkey or the verifier refuses the assertion; `WebAuthnNotSupported` without a WebAuthn provider; `SmartAccountSignerNotFound` when no unexpired rule holds the passkey.
 
 #### addPasskey
 
@@ -1973,7 +2026,7 @@ Returns the number of context rules on the connected smart account.
 Future<List<XdrSCVal>> getAllContextRules({int? maxScanId}) async
 ```
 
-Returns the raw `XdrSCVal` representation of the stored context rules with an ID lower than `maxScanId` (defaulting to `config.maxContextRuleScanId`), expired rules included. Iterates monotonic IDs from 0, skipping gaps from removed rules, and stops once the resolved count equals the on-chain reported rule count.
+Returns the raw `XdrSCVal` representation of the stored context rules with an ID lower than `maxScanId` (defaulting to `config.maxContextRuleScanId`), expired rules included. Iterates monotonic IDs from 0 and stops once the resolved count equals the on-chain reported rule count. It skips only a rule the contract reports missing, as for a removed rule; every other simulation failure throws `SmartAccountTransactionSimulationFailed` (5001).
 
 #### listContextRules
 
@@ -2312,7 +2365,7 @@ final class OZSmartAccountEventWalletDisconnected extends OZSmartAccountEvent {
 }
 ```
 
-Emitted by `kit.disconnect()` when the kit holds a wallet connection at the time of the call. Also emitted when a connect or a funded deployment refuses the code of the connected wallet.
+Emitted by `kit.disconnect()` and `credentialManager.clearAll()` when the kit holds a wallet connection at the time of the call. Also emitted when a funded deployment or `connectToContract` refuses the code of the connected wallet, and when a connect with a prompt or a credential ID refuses the connected wallet with 2005, 2006 or 2007. A session restore emits it when it ends a connection ([`connectWallet`](#connectwallet)).
 
 #### OZSmartAccountEventCredentialCreated
 
@@ -2352,7 +2405,7 @@ final class OZSmartAccountEventSessionExpired extends OZSmartAccountEvent {
 }
 ```
 
-Emitted by `connectWallet` when an expired session is found and auto-cleared.
+Emitted by a session restore of `connectWallet` that ends an expired session, before `OZSmartAccountEventWalletDisconnected` when the restore also ends a connection ([`connectWallet`](#connectwallet)). The event needs a storage adapter whose `getSession` returns expired sessions, as the built-in adapters do ([Storage Adapter](#storage-adapter)).
 
 #### OZSmartAccountEventCredentialSyncFailed
 
@@ -2370,7 +2423,7 @@ final class OZSmartAccountEventCredentialSyncFailed extends OZSmartAccountEvent 
 }
 ```
 
-Emitted by `credentialManager.sync` when a non-fatal exception is swallowed. Programmer errors (`Error` subclasses such as `StateError`, `ArgumentError`) are not routed through this event and continue to propagate.
+Emitted by `credentialManager.sync` when it cannot finish the check of a credential, for example on a failed request. `sync` then throws `error` and leaves the stored credential unchanged. Programmer errors (`Error` subclasses such as `StateError`, `ArgumentError`) are not routed through this event and continue to propagate.
 
 #### OZSmartAccountEventTransactionSigned
 
@@ -2456,6 +2509,9 @@ enum SmartAccountErrorCode {
   walletAlreadyExists(2002),
   walletNotFound(2003),
   walletCodeNotAccepted(2005),
+  walletProvenanceUnverified(2006),
+  walletOwnershipUnverified(2007),
+  walletIndexerBehind(2008),
   credentialNotFound(3001),
   credentialAlreadyExists(3002),
   credentialInvalid(3003),
@@ -2535,6 +2591,23 @@ sealed class SmartAccountWalletException extends SmartAccountException {
     required String? actualWasmHash,
     required List<String> acceptedWasmHashes,
   });
+  static SmartAccountWalletProvenanceUnverified provenanceUnverified({
+    required String contractId,
+    required SmartAccountWalletProvenanceReason reason,
+    required String details,
+    Object? cause,
+  });
+  static SmartAccountWalletOwnershipUnverified ownershipUnverified({
+    required String contractId,
+    required String? credentialId,
+    required String details,
+    Object? cause,
+  });
+  static SmartAccountWalletIndexerBehind indexerBehind({
+    required String contractId,
+    required int indexedThroughLedger,
+    required int latestLedger,
+  });
 }
 
 final class SmartAccountWalletNotConnected extends SmartAccountWalletException { }
@@ -2546,9 +2619,27 @@ final class SmartAccountWalletCodeNotAccepted extends SmartAccountWalletExceptio
   final String? actualWasmHash;
   final List<String> acceptedWasmHashes;
 }
+final class SmartAccountWalletProvenanceUnverified extends SmartAccountWalletException {
+  const SmartAccountWalletProvenanceUnverified(String message, [Object? cause]);
+  final String? contractId;
+  final SmartAccountWalletProvenanceReason? reason;
+}
+final class SmartAccountWalletOwnershipUnverified extends SmartAccountWalletException {
+  const SmartAccountWalletOwnershipUnverified(String message, [Object? cause]);
+  final String? contractId;
+  final String? credentialId;
+}
+final class SmartAccountWalletIndexerBehind extends SmartAccountWalletException {
+  const SmartAccountWalletIndexerBehind(String message, [Object? cause]);
+  final String? contractId;
+  final int? indexedThroughLedger;
+  final int? latestLedger;
+}
 ```
 
-**Error Codes**: 2001 (walletNotConnected), 2002 (walletAlreadyExists), 2003 (walletNotFound), 2005 (walletCodeNotAccepted)
+**Error Codes**: 2001 (walletNotConnected), 2002 (walletAlreadyExists), 2003 (walletNotFound), 2005 (walletCodeNotAccepted), 2006 (walletProvenanceUnverified), 2007 (walletOwnershipUnverified), 2008 (walletIndexerBehind)
+
+`SmartAccountWalletProvenanceUnverified` carries the refused wallet in `contractId` and the cause of the refusal in `reason`; `reason.isPermanent` tells whether a later attempt cannot verify the creation either. `SmartAccountWalletOwnershipUnverified` carries the wallet and the checked passkey's `credentialId`. `SmartAccountWalletIndexerBehind` carries the wallet, the last ledger the indexer had indexed, and the latest ledger at the lookup; connect again once the indexer has caught up.
 
 `SmartAccountWalletCodeNotAccepted` reports a smart account whose code is not in `acceptedWasmHashes` ([Accepted account builds](README.md#accepted-account-builds)):
 
@@ -2914,7 +3005,7 @@ class WebAuthnRegistrationResult {
 
 - `credentialId`: Raw credential ID.
 - `publicKey`: Uncompressed secp256r1 public key (65 bytes, starting with `0x04`). Primary extraction path; providers should populate this directly when possible.
-- `attestationObject`: Raw attestation object; used by `SmartAccountUtils.extractPublicKeyFromRegistration` when the public key needs three-strategy fallback decoding.
+- `attestationObject`: Raw attestation object. `SmartAccountUtils.extractPublicKeyFromRegistration` reads it only when `publicKey` is empty: it parses the COSE key of its `authData`.
 - `transports`: Optional transport hints (`usb`, `nfc`, `ble`, `internal`, `hybrid`).
 - `deviceType`: `singleDevice` for hardware keys, `multiDevice` for synced passkeys.
 - `backedUp`: Whether the passkey is backed up or synced.
@@ -2983,7 +3074,7 @@ class BrowserWebAuthnProvider extends WebAuthnProvider {
 }
 ```
 
-Bridges through `navigator.credentials.create()` / `.get()` to the browser's WebAuthn API. Requests COSE algorithm `-7` (ES256, secp256r1) during registration and applies a three-strategy public-key extraction.
+Bridges through `navigator.credentials.create()` / `.get()` to the browser's WebAuthn API. Requests COSE algorithm `-7` (ES256, secp256r1) during registration. It reads the public key as the SubjectPublicKeyInfo of `getPublicKey()`, else as the COSE key of the attestation's authenticator data, and checks it on the P-256 curve. A key that fails throws `WebAuthnRegistrationFailed`.
 
 The class facade is selected by conditional export: on web the real implementation is used; on non-web targets a stub is selected so cross-target code that holds a typed handle compiles. Every method on the stub throws `UnsupportedError` with guidance to use `PlatformWebAuthnProvider` on mobile.
 
@@ -3010,7 +3101,9 @@ abstract class OZStorageAdapter {
 
 Pluggable persistence layer for smart-account credentials and sessions. Implementations must be safe for concurrent calls from a single Dart isolate; cross-isolate or cross-process implementations are responsible for any additional synchronisation.
 
-`save` has upsert semantics. `delete` is silently a no-op when no credential matches. `update` throws `SmartAccountCredentialException.notFound` when the target credential does not exist. `getSession` auto-clears expired sessions and returns `null`, so callers always observe "valid session or none".
+`save` has upsert semantics. `delete` is silently a no-op when no credential matches. `update` throws `SmartAccountCredentialException.notFound` when the target credential does not exist. `getSession` returns the stored session, an expired one included, and never clears it on read; a session restore ends an expired session ([`connectWallet`](#connectwallet)). An adapter that returns `null` for an expired session hides the expiry: the restore then ends no connection and emits no event.
+
+An implementation persists every field of `OZStoredCredential`. Its `deploymentStatus`, `contextRuleId` and `birthWasmHash` record whether this device approved the wallet or added the passkey to it. A stored entry that cannot be decoded fails the read with `SmartAccountStorageReadFailed` (8001), in list reads too. The built-in adapters' `clear()` removes the credentials and the session without decoding them.
 
 ### Supporting types
 
@@ -3025,6 +3118,8 @@ class OZStoredCredential {
     OZCredentialDeploymentStatus deploymentStatus = OZCredentialDeploymentStatus.pending,
     String? deploymentError,
     String? deploymentTransactionHash,
+    int? contextRuleId,
+    String? birthWasmHash,
     int? createdAt,
     int? lastUsedAt,
     String? nickname,
@@ -3040,6 +3135,8 @@ class OZStoredCredential {
   final OZCredentialDeploymentStatus deploymentStatus;
   final String? deploymentError;
   final String? deploymentTransactionHash;
+  final int? contextRuleId;
+  final String? birthWasmHash;
   final int createdAt;
   final int? lastUsedAt;
   final String? nickname;
@@ -3054,6 +3151,11 @@ class OZStoredCredential {
 ```
 
 Equality compares `publicKey` in constant time so credential lookups cannot leak partial-key match information through timing differences.
+
+- `contextRuleId`: The context rule that holds a passkey added to an existing wallet; `null` for the passkey the wallet was created with.
+- `birthWasmHash`: The WASM hash (lowercase hex) the wallet was created with, set once this device verified the wallet.
+
+`copyWith` keeps a field for a `null` argument; its `set...` flags, among them `setContextRuleId`, `setBirthWasmHash` and `setDeploymentTransactionHash`, clear an optional field together with a `null` argument.
 
 #### OZStoredCredentialUpdate
 
@@ -3102,10 +3204,17 @@ class OZStoredSession {
 enum OZCredentialDeploymentStatus {
   pending,
   failed,
+  deployed,
+  occupied,
 }
 ```
 
-The only persisted statuses are `pending` and `failed`; a deployed wallet's credential leaves storage on the transitions of the [credential state machine](#ozcredentialmanager).
+- `pending`: The wallet creation or the passkey addition is not confirmed on this device yet, or the app saved the credential.
+- `failed`: The wallet creation or the passkey addition failed; `deploymentError` holds the reason.
+- `deployed`: This device verified the passkey's wallet; the credential holds `birthWasmHash`.
+- `occupied`: A wallet exists at the passkey's address, but its creation does not fit the accepted deployers, builds or constructor, or names another passkey; a sync or connect checks it again.
+
+Transitions: [credential state machine](#ozcredentialmanager).
 
 ### OZInMemoryStorageAdapter
 
@@ -3136,11 +3245,7 @@ Dispatches to the native platform's secure-storage plugin via the `com.soneso.st
 
 Method-channel calls are dispatched in arrival order. The native handlers serialise concurrent operations using a platform-specific mutex on each side. Callers do not need to wrap calls in a Dart-side lock.
 
-**Asymmetric corruption handling:**
-
-- `get` returns `null` if the stored payload is corrupt or unreadable; the corruption is logged on the native side but not surfaced to Dart.
-- `getAll` skips corrupted entries (logged) and returns the valid subset.
-- `update` throws `SmartAccountStorageReadFailed` when the entry is corrupt, because the read-modify-write sequence cannot proceed safely without a known prior state. Callers wanting lossy semantics should `delete` the corrupt entry and `save` a replacement.
+**Corruption handling:** `get`, `getByContract`, `getAll` and `getSession` throw `SmartAccountStorageReadFailed` (8001) for an entry that cannot be decoded, and so does `update`. `clear` removes the entries without decoding them.
 
 The optional `methodChannel` parameter exists for testing only; production code must omit it so the shared channel name is used.
 
@@ -3346,7 +3451,7 @@ Finds all smart account contracts where the given credential is registered as a 
 
 **Returns**: `OZCredentialLookupResponse`
 
-**Throws**: `SmartAccountValidationException.invalidInput` when `credentialId` is not valid base64url; `SmartAccountIndexerException.requestFailed` for network or non-2xx errors (cancellation surfaces here with a `Request cancelled` message); `SmartAccountIndexerException.timeout` when the request exceeds the configured timeout.
+**Throws**: `SmartAccountValidationException.invalidInput` when `credentialId` is not valid base64url; `SmartAccountIndexerException.requestFailed` (10001) for network or non-2xx errors (cancellation surfaces here with a `Request cancelled` message), and for an answer that is no valid schema-2 answer or concerns another credential; `SmartAccountIndexerException.timeout` when the request exceeds the configured timeout.
 
 ---
 
@@ -3429,10 +3534,14 @@ class OZCredentialLookupResponse {
   final String credentialId;
   final List<OZIndexedContractSummary> contracts;
   final int count;
+  final int schema;
+  final bool complete;
+  final int indexedThroughLedger;
+  final List<String>? incompleteReasons;
 }
 ```
 
-Result of a credential-ID lookup: the queried credential, the matching contracts, and their total count.
+Result of a credential-ID lookup: the queried credential as the indexer returns it (hex), the matching contracts, and their total count. `schema` is always 2. `complete` tells whether every fact of the answer is available and current, `indexedThroughLedger` is the last ledger the indexer has processed, and `incompleteReasons` names why an answer is incomplete (`reducer_errors`, `index_behind`).
 
 #### OZAddressLookupResponse
 
@@ -4070,7 +4179,7 @@ abstract class SmartAccountUtils {
 ```
 
 - `normalizeSignature`: Converts a DER-encoded secp256r1 signature into the 64-byte compact `r || s` form with `s` normalised to the lower half of the curve order (low-S). Throws `SmartAccountValidationException.invalidInput` on malformed DER.
-- `extractPublicKeyFromRegistration`: Three-strategy public-key extraction: direct validation of `publicKey` if it is already a valid 65-byte uncompressed secp256r1 key; otherwise parse `authenticatorData` if available; otherwise scan `attestationObject` for the embedded public key.
+- `extractPublicKeyFromRegistration`: A non-empty `publicKey` decides alone: it must be a 65-byte uncompressed point or a P-256 SubjectPublicKeyInfo. Otherwise the COSE key of `authenticatorData` is read, and only without `authenticatorData` that of the `authData` in `attestationObject`. Every key is checked on the P-256 curve; a failed check throws `SmartAccountInvalidInput` (7003). `createWallet` and `addNewPasskeySigner` read registration keys this way.
 - `getContractSalt`: Returns `SHA-256(credentialId)`, the salt used in contract-address derivation.
 - `deriveContractAddress`: Computes the deterministic smart-account contract address from the credential ID, deployer public key, and network passphrase.
 
