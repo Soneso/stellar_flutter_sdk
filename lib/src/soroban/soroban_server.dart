@@ -534,7 +534,8 @@ class SorobanServer {
   /// - [ArgumentError]: before any request, if [contractId] is not a contract
   ///   address, or if [key] holds a muxed account (M...) or muxed contract
   ///   (W...) address
-  /// - Exception: If the RPC request fails or data cannot be decoded
+  /// - [Exception]: If the RPC request fails, the response carries an RPC
+  ///   error, or data cannot be decoded
   ///
   /// Example:
   /// ```dart
@@ -570,16 +571,24 @@ class SorobanServer {
   ) async {
     checkContractAddress(contractId, 'The contract data owner');
     checkContractDataKey(key);
-    return _getContractDataForAddress(
+    final response = await _getContractDataResponseForAddress(
       Address.forContractId(contractId).toXdr(),
       key,
       durability,
     );
+    final error = response.error;
+    if (error != null) {
+      throw Exception(
+        'getContractData failed for $contractId: '
+        'RPC error ${error.code}: ${error.message}',
+      );
+    }
+    return response.entries?.firstOrNull;
   }
 
   /// Address-typed body shared by [getContractData] and
   /// [getExternalRefWasmHash].
-  Future<LedgerEntry?> _getContractDataForAddress(
+  Future<GetLedgerEntriesResponse> _getContractDataResponseForAddress(
     XdrSCAddress contract,
     XdrSCVal key,
     XdrContractDataDurability durability,
@@ -590,14 +599,7 @@ class SorobanServer {
       key,
       durability,
     );
-    GetLedgerEntriesResponse ledgerEntriesResponse = await getLedgerEntries([
-      ledgerKey.toBase64EncodedXdrString(),
-    ]);
-    if (ledgerEntriesResponse.entries != null &&
-        ledgerEntriesResponse.entries!.length > 0) {
-      return ledgerEntriesResponse.entries![0];
-    }
-    return null;
+    return getLedgerEntries([ledgerKey.toBase64EncodedXdrString()]);
   }
 
   /// Resolves a CAP-85 external executable reference to the wasm hash it names.
@@ -649,11 +651,12 @@ class SorobanServer {
         XdrSCAddressType.SC_ADDRESS_TYPE_CONTRACT) {
       return null;
     }
-    LedgerEntry? entry = await _getContractDataForAddress(
+    final response = await _getContractDataResponseForAddress(
       ref.executableOwner,
       XdrSCVal.forExecutableTagBytes(ref.tag),
       XdrContractDataDurability.PERSISTENT,
     );
+    final entry = response.entries?.firstOrNull;
     if (entry == null) {
       return null;
     }

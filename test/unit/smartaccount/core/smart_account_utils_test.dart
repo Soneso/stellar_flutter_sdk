@@ -76,6 +76,35 @@ Uint8List _encodeDerSignature(BigInt r, BigInt s) {
   return Uint8List.fromList([0x30, body.length, ...body]);
 }
 
+/// COSE key of an ES256 credential in the canonical authenticator layout.
+List<int> _coseKey(List<int> x, List<int> y) => [
+  0xA5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20, ...x, //
+  0x22, 0x58, 0x20, ...y,
+];
+
+/// Authenticator data with the AT flag, a 4-byte credential ID and [coseKey].
+Uint8List _authData(List<int> coseKey) => Uint8List.fromList([
+  ...List<int>.filled(32, 0xAA), // rpIdHash
+  0x40, // flags: AT
+  0, 0, 0, 0, // sign count
+  ...List<int>.filled(16, 0xBB), // aaguid
+  0, 4, 1, 2, 3, 4, // credential ID length and ID
+  ...coseKey,
+]);
+
+/// CBOR attestation object `{"fmt": "none", "attStmt": {}, "authData": ...}`.
+Uint8List _attestationObject(Uint8List authData) => Uint8List.fromList([
+  0xA3,
+  0x63, ...'fmt'.codeUnits, 0x64, ...'none'.codeUnits, //
+  0x67, ...'attStmt'.codeUnits, 0xA0, //
+  0x68, ...'authData'.codeUnits, 0x58, authData.length, ...authData,
+]);
+
+/// DER header of a P-256 SubjectPublicKeyInfo; the 65-byte point follows.
+final Uint8List _p256SpkiHeader = Util.hexToBytes(
+  '3059301306072a8648ce3d020106082a8648ce3d030107034200',
+);
+
 void main() {
   group('parseDerSignature', () {
     test('parseDerSignature_validMinimalSignature', () {
@@ -256,13 +285,82 @@ void main() {
       expect(out[0], justBelow);
     });
 
+    test('parseDerSignature_curveOrderBoundaries', () {
+      final nMinusOne = _curveOrder - BigInt.one;
+      expect(
+        SmartAccountUtils.parseDerSignature(
+          _encodeDerSignature(BigInt.one, nMinusOne),
+        ),
+        [BigInt.one, nMinusOne],
+      );
+      for (final (r, s) in [
+        (_curveOrder, BigInt.one),
+        (BigInt.one, _curveOrder),
+      ]) {
+        expect(
+          () => SmartAccountUtils.parseDerSignature(_encodeDerSignature(r, s)),
+          throwsA(
+            isA<SmartAccountInvalidInput>().having(
+              (e) => e.message,
+              'message',
+              contains('outside [1, n)'),
+            ),
+          ),
+        );
+      }
+    });
+
+    test('parseDerSignature_superfluousLeadingZeroRejected', () {
+      // 0x00 0x7f: the zero byte is not needed, since 0x7f has no high bit.
+      final rPadded = Uint8List.fromList([
+        0x30, 7, 0x02, 2, 0x00, 0x7f, 0x02, 1, 0x01, //
+      ]);
+      final sPadded = Uint8List.fromList([
+        0x30, 7, 0x02, 1, 0x01, 0x02, 2, 0x00, 0x7f, //
+      ]);
+      for (final der in [rPadded, sPadded]) {
+        expect(
+          () => SmartAccountUtils.parseDerSignature(der),
+          throwsA(
+            isA<SmartAccountInvalidInput>().having(
+              (e) => e.message,
+              'message',
+              contains('non-minimal leading zero byte'),
+            ),
+          ),
+        );
+      }
+      // 0x00 0x80: the zero byte is required and the value is 0x80.
+      expect(
+        SmartAccountUtils.parseDerSignature(
+          Uint8List.fromList([0x30, 7, 0x02, 2, 0x00, 0x80, 0x02, 1, 0x01]),
+        ),
+        [BigInt.from(0x80), BigInt.one],
+      );
+    });
+
+    test('parseDerSignature_negativeIntegerRejected', () {
+      expect(
+        () => SmartAccountUtils.parseDerSignature(
+          Uint8List.fromList([0x30, 6, 0x02, 1, 0x80, 0x02, 1, 0x01]),
+        ),
+        throwsA(
+          isA<SmartAccountInvalidInput>().having(
+            (e) => e.message,
+            'message',
+            contains('r component is negative'),
+          ),
+        ),
+      );
+    });
+
     test('parseDerSignature_rComponentExceeds32BytesAfterStripping', () {
-      // Craft a DER signature where r contains 33 non-zero bytes (no leading
-      // zeros to strip). This value exceeds the 32-byte r-length guard.
+      // r holds 33 bytes that start with a non-zero byte: a value above the
+      // curve order.
       // DER: 0x30 <len> 0x02 0x21 <33 non-zero bytes> 0x02 0x01 0x01
       final rBytes = Uint8List(33);
       for (var i = 0; i < 33; i++) {
-        rBytes[i] = i + 1; // non-zero so no stripping occurs
+        rBytes[i] = i + 1;
       }
       final sBytes = Uint8List.fromList([0x01]);
       final inner = <int>[
@@ -556,23 +654,103 @@ void main() {
       );
     });
 
-    test('test_extract_strategy3_from_attestation_object', () {
-      // Build a synthetic attestation object that contains the COSE prefix
-      // followed by the generator-point coordinates.
+    test('extractPublicKey_attestationObjectCoseKey', () {
       final pkx = _bigIntToFixedBytes(_gx, 32);
       final pky = _bigIntToFixedBytes(_gy, 32);
-      final attest = Uint8List.fromList([
-        0x99, 0x88, // garbage prefix
-        0xA5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20,
-        ...pkx,
-        0x22, 0x58, 0x20,
-        ...pky,
-      ]);
       final out = SmartAccountUtils.extractPublicKeyFromRegistration(
-        attestationObject: attest,
+        attestationObject: _attestationObject(_authData(_coseKey(pkx, pky))),
       );
-      expect(out.length, 65);
-      expect(out[0], 0x04);
+      expect(out, _generatorPubkey());
+    });
+
+    test('extractPublicKey_attestationBytesWithoutCborStructureRejected', () {
+      // A COSE key pattern inside bytes that are no CBOR attestation map.
+      final pkx = _bigIntToFixedBytes(_gx, 32);
+      final pky = _bigIntToFixedBytes(_gy, 32);
+      final attest = Uint8List.fromList([0x99, 0x88, ..._coseKey(pkx, pky)]);
+      expect(
+        () => SmartAccountUtils.extractPublicKeyFromRegistration(
+          attestationObject: attest,
+        ),
+        throwsA(
+          isA<SmartAccountInvalidInput>().having(
+            (e) => e.message,
+            'message',
+            contains('holds no authenticator data'),
+          ),
+        ),
+      );
+    });
+
+    test('extractPublicKey_p256SpkiAccepted', () {
+      final spki = Uint8List.fromList([
+        ..._p256SpkiHeader,
+        ..._generatorPubkey(),
+      ]);
+      expect(spki.length, 91);
+      expect(
+        SmartAccountUtils.extractPublicKeyFromRegistration(publicKey: spki),
+        _generatorPubkey(),
+      );
+    });
+
+    test('extractPublicKey_spkiOfAnotherCurveRejected', () {
+      // secp256k1 (OID 1.3.132.0.10) SPKI with a 65-byte point.
+      final spki = Uint8List.fromList([
+        ...Util.hexToBytes('3056301006072a8648ce3d020106052b8104000a034200'),
+        ..._generatorPubkey(),
+      ]);
+      expect(
+        () =>
+            SmartAccountUtils.extractPublicKeyFromRegistration(publicKey: spki),
+        throwsA(
+          isA<SmartAccountInvalidInput>().having(
+            (e) => e.message,
+            'message',
+            contains('nor a P-256 SubjectPublicKeyInfo'),
+          ),
+        ),
+      );
+    });
+
+    test('extractPublicKey_keyLengthAndPrefixBoundaries', () {
+      final pk = _generatorPubkey();
+      // 66 bytes: one byte before a valid point is not cut off.
+      final longKey = Uint8List.fromList([0x00, ...pk]);
+      // 65 bytes with the compressed prefix 0x02.
+      final wrongPrefix = Uint8List.fromList(pk)..[0] = 0x02;
+      for (final (key, reason) in [
+        (longKey, 'A key of 66 bytes'),
+        (wrongPrefix, 'Expected the uncompressed point prefix 0x04, got 0x02'),
+      ]) {
+        expect(
+          () => SmartAccountUtils.extractPublicKeyFromRegistration(
+            publicKey: key,
+          ),
+          throwsA(
+            isA<SmartAccountInvalidInput>().having(
+              (e) => e.message,
+              'message',
+              contains(reason),
+            ),
+          ),
+        );
+      }
+    });
+
+    test('extractPublicKey_givenPublicKeyDecidesOverAttestation', () {
+      final offCurve = Uint8List(65)..[0] = 0x04;
+      offCurve[32] = 1;
+      offCurve[64] = 1;
+      final pkx = _bigIntToFixedBytes(_gx, 32);
+      final pky = _bigIntToFixedBytes(_gy, 32);
+      expect(
+        () => SmartAccountUtils.extractPublicKeyFromRegistration(
+          publicKey: offCurve,
+          attestationObject: _attestationObject(_authData(_coseKey(pkx, pky))),
+        ),
+        throwsA(isA<SmartAccountInvalidInput>()),
+      );
     });
 
     test('test_extract_strategy2_from_authenticator_data', () {
@@ -662,17 +840,27 @@ void main() {
 
   group('extractPublicKeyFromAuthenticatorData', () {
     test('testExtractPublicKeyFromAuthenticatorData_tooShort', () {
-      final out = SmartAccountUtils.extractPublicKeyFromAuthenticatorData(
-        Uint8List(10),
+      expect(
+        () => SmartAccountUtils.extractPublicKeyFromAuthenticatorData(
+          Uint8List(10),
+        ),
+        throwsA(isA<SmartAccountInvalidInput>()),
       );
-      expect(out, isNull);
     });
 
     test('testExtractPublicKeyFromAuthenticatorData_noATFlag', () {
       final data = Uint8List(200);
       // flags byte at index 32 is 0 -> AT not set.
-      final out = SmartAccountUtils.extractPublicKeyFromAuthenticatorData(data);
-      expect(out, isNull);
+      expect(
+        () => SmartAccountUtils.extractPublicKeyFromAuthenticatorData(data),
+        throwsA(
+          isA<SmartAccountInvalidInput>().having(
+            (e) => e.message,
+            'message',
+            contains('no attested credential data'),
+          ),
+        ),
+      );
     });
 
     test('testExtractPublicKeyFromAuthenticatorData_truncatedCOSEKey', () {
@@ -684,56 +872,56 @@ void main() {
         0, 0, // credentialIdLen = 0
         // No COSE key follows.
       ];
-      final out = SmartAccountUtils.extractPublicKeyFromAuthenticatorData(
-        Uint8List.fromList(builder),
+      expect(
+        () => SmartAccountUtils.extractPublicKeyFromAuthenticatorData(
+          Uint8List.fromList(builder),
+        ),
+        throwsA(isA<SmartAccountInvalidInput>()),
       );
-      expect(out, isNull);
     });
 
-    test(
-      'testExtractPublicKeyFromAuthenticatorData_wrongCosePrefixReturnsNull',
-      () {
-        final pkx = _bigIntToFixedBytes(_gx, 32);
-        final pky = _bigIntToFixedBytes(_gy, 32);
-        final builder = <int>[
-          ...List<int>.filled(32, 0xAA),
-          0x40,
-          0, 0, 0, 0,
-          ...List<int>.filled(16, 0xBB),
-          0, 0,
-          // Wrong COSE prefix - first byte 0xFF.
-          0xFF, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20,
-          ...pkx,
-          0x22, 0x58, 0x20,
-          ...pky,
-        ];
-        final out = SmartAccountUtils.extractPublicKeyFromAuthenticatorData(
+    test('testExtractPublicKeyFromAuthenticatorData_wrongCosePrefixThrows', () {
+      final pkx = _bigIntToFixedBytes(_gx, 32);
+      final pky = _bigIntToFixedBytes(_gy, 32);
+      final builder = <int>[
+        ...List<int>.filled(32, 0xAA),
+        0x40,
+        0, 0, 0, 0,
+        ...List<int>.filled(16, 0xBB),
+        0, 0,
+        // Wrong COSE prefix - first byte 0xFF.
+        0xFF, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20,
+        ...pkx,
+        0x22, 0x58, 0x20,
+        ...pky,
+      ];
+      expect(
+        () => SmartAccountUtils.extractPublicKeyFromAuthenticatorData(
           Uint8List.fromList(builder),
-        );
-        expect(out, isNull);
-      },
-    );
+        ),
+        throwsA(isA<SmartAccountInvalidInput>()),
+      );
+    });
 
-    test(
-      'testExtractPublicKeyFromAuthenticatorData_truncatedAfterXReturnsNull',
-      () {
-        final pkx = _bigIntToFixedBytes(_gx, 32);
-        final builder = <int>[
-          ...List<int>.filled(32, 0xAA),
-          0x40,
-          0, 0, 0, 0,
-          ...List<int>.filled(16, 0xBB),
-          0, 0,
-          0xA5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20,
-          ...pkx,
-          // Truncated -- no Y data.
-        ];
-        final out = SmartAccountUtils.extractPublicKeyFromAuthenticatorData(
+    test('testExtractPublicKeyFromAuthenticatorData_truncatedAfterXThrows', () {
+      final pkx = _bigIntToFixedBytes(_gx, 32);
+      final builder = <int>[
+        ...List<int>.filled(32, 0xAA),
+        0x40,
+        0, 0, 0, 0,
+        ...List<int>.filled(16, 0xBB),
+        0, 0,
+        0xA5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20,
+        ...pkx,
+        // Truncated -- no Y data.
+      ];
+      expect(
+        () => SmartAccountUtils.extractPublicKeyFromAuthenticatorData(
           Uint8List.fromList(builder),
-        );
-        expect(out, isNull);
-      },
-    );
+        ),
+        throwsA(isA<SmartAccountInvalidInput>()),
+      );
+    });
 
     test('testExtractPublicKeyFromAuthenticatorData_wrongYMarkerThrows', () {
       final pkx = _bigIntToFixedBytes(_gx, 32);
@@ -811,8 +999,7 @@ void main() {
       final out = SmartAccountUtils.extractPublicKeyFromAuthenticatorData(
         Uint8List.fromList(builder),
       );
-      expect(out, isNotNull);
-      expect(out!.length, 65);
+      expect(out, _generatorPubkey());
     });
 
     test('testExtractPublicKeyFromAuthenticatorData_bigEndianCredIdLength', () {
@@ -850,95 +1037,7 @@ void main() {
       final out = SmartAccountUtils.extractPublicKeyFromAuthenticatorData(
         Uint8List.fromList(builder),
       );
-      expect(out, isNotNull);
-    });
-  });
-
-  group('extractPublicKeyFromAttestationObject', () {
-    test('testExtractPublicKeyFromAttestationObject_validCOSEPrefix', () {
-      final pkx = _bigIntToFixedBytes(_gx, 32);
-      final pky = _bigIntToFixedBytes(_gy, 32);
-      final attest = Uint8List.fromList([
-        0xFF,
-        0xFE,
-        0xA5,
-        0x01,
-        0x02,
-        0x03,
-        0x26,
-        0x20,
-        0x01,
-        0x21,
-        0x58,
-        0x20,
-        ...pkx,
-        0x22,
-        0x58,
-        0x20,
-        ...pky,
-      ]);
-      final out = SmartAccountUtils.extractPublicKeyFromAttestationObject(
-        attest,
-      );
-      expect(out.length, 65);
-    });
-
-    test('testExtractPublicKeyFromAttestationObject_missingCOSEPrefix', () {
-      final attest = Uint8List.fromList(List<int>.generate(150, (i) => i));
-      expect(
-        () => SmartAccountUtils.extractPublicKeyFromAttestationObject(attest),
-        throwsA(isA<SmartAccountInvalidInput>()),
-      );
-    });
-
-    test('testExtractPublicKeyFromAttestationObject_truncatedAfterPrefix', () {
-      final attest = Uint8List.fromList([
-        0xA5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20,
-        // truncated
-      ]);
-      expect(
-        () => SmartAccountUtils.extractPublicKeyFromAttestationObject(attest),
-        throwsA(isA<SmartAccountInvalidInput>()),
-      );
-    });
-
-    test('testExtractPublicKeyFromAttestationObject_wrongYMarkerThrows', () {
-      final pkx = _bigIntToFixedBytes(_gx, 32);
-      final pky = _bigIntToFixedBytes(_gy, 32);
-      final attest = Uint8List.fromList([
-        0xA5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20,
-        ...pkx,
-        0xAA, 0xBB, 0xCC, // wrong Y marker
-        ...pky,
-      ]);
-      expect(
-        () => SmartAccountUtils.extractPublicKeyFromAttestationObject(attest),
-        throwsA(isA<SmartAccountInvalidInput>()),
-      );
-    });
-
-    test('extractPublicKeyFromAttestation_offCurveThrows', () {
-      final attest = Uint8List.fromList([
-        0xA5,
-        0x01,
-        0x02,
-        0x03,
-        0x26,
-        0x20,
-        0x01,
-        0x21,
-        0x58,
-        0x20,
-        ...List<int>.filled(32, 0x99),
-        0x22,
-        0x58,
-        0x20,
-        ...List<int>.filled(32, 0x99),
-      ]);
-      expect(
-        () => SmartAccountUtils.extractPublicKeyFromAttestationObject(attest),
-        throwsA(isA<SmartAccountInvalidInput>()),
-      );
+      expect(out, _generatorPubkey());
     });
   });
 
@@ -987,27 +1086,45 @@ void main() {
     });
 
     test('testOnCurveValidation_offCurvePointRejected_attestationObject', () {
-      final attest = Uint8List.fromList([
-        0xA5,
-        0x01,
-        0x02,
-        0x03,
-        0x26,
-        0x20,
-        0x01,
-        0x21,
-        0x58,
-        0x20,
-        ...List<int>.filled(32, 0x42),
-        0x22,
-        0x58,
-        0x20,
-        ...List<int>.filled(32, 0x42),
-      ]);
+      final offCurve = List<int>.filled(32, 0x42);
       expect(
-        () => SmartAccountUtils.extractPublicKeyFromAttestationObject(attest),
+        () => SmartAccountUtils.extractPublicKeyFromRegistration(
+          attestationObject: _attestationObject(
+            _authData(_coseKey(offCurve, offCurve)),
+          ),
+        ),
         throwsA(isA<SmartAccountInvalidInput>()),
       );
+    });
+
+    test('requireUncompressedPublicKey_checksLengthPrefixAndCurve', () {
+      SmartAccountUtils.requireUncompressedPublicKey(_generatorPubkey());
+      final offCurve = Uint8List(65)..[0] = 0x04;
+      offCurve[32] = 1;
+      offCurve[64] = 1;
+      for (final (key, reason) in [
+        (Uint8List(64), 'Expected 65 bytes, got 64'),
+        (
+          Uint8List.fromList([0x00, ..._generatorPubkey()]),
+          'Expected 65 bytes, got 66',
+        ),
+        (
+          Uint8List.fromList(_generatorPubkey())..[0] = 0x03,
+          'Expected the uncompressed point prefix 0x04, got 0x03',
+        ),
+        (offCurve, 'not on the P-256 curve'),
+      ]) {
+        expect(
+          () => SmartAccountUtils.requireUncompressedPublicKey(key),
+          throwsA(
+            isA<SmartAccountInvalidInput>().having(
+              (e) => e.message,
+              'message',
+              contains(reason),
+            ),
+          ),
+        );
+      }
     });
 
     test('testOnCurveValidation_zeroXRejected', () {
@@ -1082,7 +1199,7 @@ void main() {
   group('deriveContractAddress', () {
     test('deriveContractAddress_returnsValidCAddress', () {
       final addr = SmartAccountUtils.deriveContractAddress(
-        credentialId: Uint8List.fromList([1, 2, 3]),
+        credentialId: Uint8List.fromList([1]),
         deployerPublicKey:
             'GDUKMGUGDZQK6YHYA5Z6AY2G4XDSZPSZ3SW5UN3ARVMO6QSRDWP5YLEX',
         networkPassphrase: 'Test SDF Network ; September 2015',
@@ -1094,12 +1211,12 @@ void main() {
       const deployer =
           'GDUKMGUGDZQK6YHYA5Z6AY2G4XDSZPSZ3SW5UN3ARVMO6QSRDWP5YLEX';
       final a1 = SmartAccountUtils.deriveContractAddress(
-        credentialId: Uint8List.fromList([1, 2, 3]),
+        credentialId: Uint8List.fromList([1]),
         deployerPublicKey: deployer,
         networkPassphrase: 'Test SDF Network ; September 2015',
       );
       final a2 = SmartAccountUtils.deriveContractAddress(
-        credentialId: Uint8List.fromList([1, 2, 3]),
+        credentialId: Uint8List.fromList([1]),
         deployerPublicKey: deployer,
         networkPassphrase: 'Test SDF Network ; September 2015',
       );
@@ -1139,110 +1256,22 @@ void main() {
     });
 
     test('deriveContractAddress_invalidDeployerKeyThrows', () {
-      expect(
-        () => SmartAccountUtils.deriveContractAddress(
+      final input = KeyPair.random().secretSeed;
+
+      Object? failure;
+      try {
+        SmartAccountUtils.deriveContractAddress(
           credentialId: Uint8List.fromList([1]),
-          deployerPublicKey: 'NOT_A_VALID_KEY',
-          networkPassphrase: 'Test SDF Network ; September 2015',
-        ),
-        throwsA(isA<SmartAccountInvalidAddress>()),
-      );
-    });
-  });
-
-  group('findSubarray', () {
-    test('findSubarray_findsAtBeginning', () {
-      expect(
-        SmartAccountUtils.findSubarray(
-          Uint8List.fromList([1, 2, 3, 4]),
-          Uint8List.fromList([1, 2]),
-        ),
-        0,
-      );
-    });
-
-    test('findSubarray_findsInMiddle', () {
-      expect(
-        SmartAccountUtils.findSubarray(
-          Uint8List.fromList([1, 2, 3, 4]),
-          Uint8List.fromList([2, 3]),
-        ),
-        1,
-      );
-    });
-
-    test('findSubarray_findsAtEnd', () {
-      expect(
-        SmartAccountUtils.findSubarray(
-          Uint8List.fromList([1, 2, 3, 4]),
-          Uint8List.fromList([3, 4]),
-        ),
-        2,
-      );
-    });
-
-    test('findSubarray_notFound', () {
-      expect(
-        SmartAccountUtils.findSubarray(
-          Uint8List.fromList([1, 2, 3, 4]),
-          Uint8List.fromList([5]),
-        ),
-        -1,
-      );
-    });
-
-    test('findSubarray_emptySubarray', () {
-      expect(
-        SmartAccountUtils.findSubarray(
-          Uint8List.fromList([1, 2, 3]),
-          Uint8List(0),
-        ),
-        -1,
-      );
-    });
-
-    test('findSubarray_subarrayLargerThanArray', () {
-      expect(
-        SmartAccountUtils.findSubarray(
-          Uint8List.fromList([1]),
-          Uint8List.fromList([1, 2, 3]),
-        ),
-        -1,
-      );
-    });
-
-    test('findSubarray_exactMatch', () {
-      expect(
-        SmartAccountUtils.findSubarray(
-          Uint8List.fromList([1, 2, 3]),
-          Uint8List.fromList([1, 2, 3]),
-        ),
-        0,
-      );
-    });
-
-    test('findSubarray_singleByteMatch', () {
-      expect(
-        SmartAccountUtils.findSubarray(
-          Uint8List.fromList([1, 2, 3]),
-          Uint8List.fromList([2]),
-        ),
-        1,
-      );
-    });
-
-    test('findSubarray_firstOccurrence', () {
-      expect(
-        SmartAccountUtils.findSubarray(
-          Uint8List.fromList([1, 2, 1, 2, 1, 2]),
-          Uint8List.fromList([1, 2]),
-        ),
-        0,
-      );
-    });
-
-    test('findSubarray_bothEmpty', () {
-      expect(SmartAccountUtils.findSubarray(Uint8List(0), Uint8List(0)), -1);
+          deployerPublicKey: input,
+          networkPassphrase: Network.TESTNET.networkPassphrase,
+        );
+      } catch (e) {
+        failure = e;
+      }
+      expect(failure.runtimeType == SmartAccountInvalidAddress, isTrue);
+      final error = failure as SmartAccountInvalidAddress;
+      expect(error.message.contains(input), isFalse);
+      expect(error.message.contains('a secret seed (S...)'), isTrue);
     });
   });
 }

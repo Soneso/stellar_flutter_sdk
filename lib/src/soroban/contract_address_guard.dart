@@ -75,6 +75,24 @@ String? secretSeedLikeKind(String value) {
 /// wording of [secretSeedLikeKind] when it starts with `S` or `s`.
 String keyForMessage(String value) => secretSeedLikeKind(value) ?? value;
 
+/// Returns [value], an input meant as an address, as [keyForMessage] does,
+/// led by its kind when it is a strkey of a known kind.
+String addressForMessage(String value) {
+  final String? seedLike = secretSeedLikeKind(value);
+  if (seedLike != null) {
+    return seedLike;
+  }
+  if (StrKey.isValidContractId(value)) {
+    return 'a contract (C...) address: $value';
+  }
+  for (final (isKind, kind) in _kinds) {
+    if (isKind(value)) {
+      return '$kind address: $value';
+    }
+  }
+  return value;
+}
+
 /// The length of a secret seed strkey.
 const int _secretSeedLength = 56;
 

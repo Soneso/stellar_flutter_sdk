@@ -125,12 +125,22 @@ XdrSorobanAuthorizationEntry _nestedEntry(
   ],
 );
 
+const String _acceptedHashA =
+    '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a';
+const List<String> _acceptedHashes = <String>[
+  _acceptedHashA,
+  v080AccountWasmHash,
+];
+
 Future<void> _guard(XdrSorobanAuthorizationEntry entry) =>
     requireValidAddedSigners(entry, _wallet);
 
-Matcher _invalidInput(Object message) => throwsA(
-  isA<SmartAccountInvalidInput>().having((e) => e.message, 'message', message),
-);
+XdrHostFunction _hostFunctionFor(XdrSorobanAuthorizationEntry entry) =>
+    XdrHostFunction.forInvokingContractWithArgs(
+      entry.rootInvocation.function.contractFn!,
+    );
+
+Matcher _invalidInput(Object message) => throwsA(invalidInputWith(message));
 
 Matcher _invalidAddress(Object message) => throwsA(
   isA<SmartAccountInvalidAddress>().having(
@@ -305,46 +315,60 @@ void main() {
       }
     });
 
-    test('an addition nested in a sub-invocation is refused', () {
-      expect(
-        _guard(_nestedEntry(_addSigner(_delegated(_otherContract)))),
-        _invalidAddress(_notAnAccount(_otherContract)),
-      );
-    });
-
-    test('an addition below a create-contract invocation is refused', () async {
-      final preimage =
-          XdrContractIDPreimage(
-              XdrContractIDPreimageType.CONTRACT_ID_PREIMAGE_FROM_ADDRESS,
-            )
-            ..address = XdrSCAddress.forContractId(_wallet)
-            ..salt = XdrUint256(Uint8List(32));
-      XdrSorobanAuthorizationEntry deploy(
-        List<XdrSorobanAuthorizedInvocation> subInvocations,
-      ) => XdrSorobanAuthorizationEntry(
-        harnessEntry().credentials,
-        XdrSorobanAuthorizedInvocation(
-          XdrSorobanAuthorizedFunction.forCreateContractArgsV2(
-            XdrCreateContractArgsV2(
-              preimage,
-              XdrContractExecutable.forWasm(Uint8List(32)),
-              <XdrSCVal>[],
-            ),
+    test(
+      'an addition nested in a sub-invocation is refused by the mutation guard',
+      () {
+        expect(
+          () => requireWalletMutationIntent(
+            _nestedEntry(_addSigner(_delegated(_otherContract))),
+            _wallet,
+            null,
+            _acceptedHashes,
           ),
-          subInvocations,
-        ),
-      );
+          _invalidInput(genericMutationRefusal),
+        );
+      },
+    );
 
-      await _guard(deploy(<XdrSorobanAuthorizedInvocation>[]));
-      await expectLater(
-        _guard(
-          deploy(<XdrSorobanAuthorizedInvocation>[
-            _invocation(_addSigner(_delegated(_otherContract))),
-          ]),
-        ),
-        _invalidAddress(_notAnAccount(_otherContract)),
-      );
-    });
+    test(
+      'a create-contract root passes requireValidAddedSigners and a nested addition below it is refused by the mutation guard',
+      () async {
+        final preimage =
+            XdrContractIDPreimage(
+                XdrContractIDPreimageType.CONTRACT_ID_PREIMAGE_FROM_ADDRESS,
+              )
+              ..address = XdrSCAddress.forContractId(_wallet)
+              ..salt = XdrUint256(Uint8List(32));
+        XdrSorobanAuthorizationEntry deploy(
+          List<XdrSorobanAuthorizedInvocation> subInvocations,
+        ) => XdrSorobanAuthorizationEntry(
+          harnessEntry().credentials,
+          XdrSorobanAuthorizedInvocation(
+            XdrSorobanAuthorizedFunction.forCreateContractArgsV2(
+              XdrCreateContractArgsV2(
+                preimage,
+                XdrContractExecutable.forWasm(Uint8List(32)),
+                <XdrSCVal>[],
+              ),
+            ),
+            subInvocations,
+          ),
+        );
+
+        await _guard(deploy(<XdrSorobanAuthorizedInvocation>[]));
+        expect(
+          () => requireWalletMutationIntent(
+            deploy(<XdrSorobanAuthorizedInvocation>[
+              _invocation(_addSigner(_delegated(_otherContract))),
+            ]),
+            _wallet,
+            null,
+            _acceptedHashes,
+          ),
+          _invalidInput(genericMutationRefusal),
+        );
+      },
+    );
 
     test('an add_signer on another contract is ignored', () async {
       await _guard(
@@ -531,6 +555,7 @@ void main() {
       ).addDelegated(contextRuleId: 0, address: _account);
       expect(result.success, isTrue);
       expect(h.txOps.submitCalls, hasLength(1));
+      expect(h.txOps.submitCalls.single.mutationIntent, OZMutationIntent.admin);
     });
 
     test('addContextRule refuses each unsafe delegate before any '
@@ -564,50 +589,58 @@ void main() {
       );
       expect(result.success, isTrue);
       expect(h.txOps.submitCalls, hasLength(1));
+      expect(h.txOps.submitCalls.single.mutationIntent, OZMutationIntent.admin);
     });
   });
 
   group('signing pipelines', () {
-    /// The raw calls the guard refuses, each with its refusal.
+    /// The raw calls the guard or signer check refuses, each with its intent
+    /// and refusal matcher.
     final refusedCalls =
         <
           String,
-          (
-            Future<XdrSorobanAuthorizationEntry> Function(),
-            Matcher Function(String deployer),
-          )
+          ({
+            Future<XdrSorobanAuthorizationEntry> Function() build,
+            OZMutationIntent intent,
+            Matcher Function(String deployer) refusal,
+          })
         >{
           'add_signer of a contract delegate': (
-            () async => _entry(_addSigner(_delegated(_otherContract))),
-            (_) => isA<SmartAccountInvalidAddress>(),
+            build: () async => _entry(_addSigner(_delegated(_otherContract))),
+            intent: OZMutationIntent.admin,
+            refusal: (_) => isA<SmartAccountInvalidAddress>(),
           ),
           'batch_add_signer of the default deployer': (
-            () async => _entry(
+            build: () async => _entry(
               _batchAddSigner(<XdrSCVal>[_delegated(await _defaultDeployer())]),
             ),
-            (deployer) => isA<SmartAccountInvalidInput>().having(
+            intent: OZMutationIntent.admin,
+            refusal: (deployer) => isA<SmartAccountInvalidInput>().having(
               (e) => e.message,
               'message',
               contains(deployer),
             ),
           ),
-          'nested add_context_rule of a contract delegate': (
-            () async => _nestedEntry(
+          'nested add_context_rule of a contract delegate (mutation guard)': (
+            build: () async => _nestedEntry(
               _addContextRule(
                 XdrSCVal.forVec(<XdrSCVal>[_delegated(_otherContract)]),
               ),
             ),
-            (_) => isA<SmartAccountInvalidAddress>(),
+            intent: OZMutationIntent.generic,
+            refusal: (_) => invalidInputWith(genericMutationRefusal),
           ),
           'add_signer of a muxed contract delegate': (
-            () async => _entry(_addSigner(_delegated(_muxedContract))),
-            (_) => isA<SmartAccountInvalidInput>(),
+            build: () async => _entry(_addSigner(_delegated(_muxedContract))),
+            intent: OZMutationIntent.admin,
+            refusal: (_) => isA<SmartAccountInvalidInput>(),
           ),
           'add_signer of a muxed contract verifier': (
-            () async => _entry(
+            build: () async => _entry(
               _addSigner(_external(_passkeyKey, verifier: _muxedContract)),
             ),
-            (_) => isA<SmartAccountInvalidInput>(),
+            intent: OZMutationIntent.admin,
+            refusal: (_) => isA<SmartAccountInvalidInput>(),
           ),
         };
 
@@ -633,17 +666,24 @@ void main() {
           _entry(_addSigner(_delegated(_account))),
     };
 
-    for (final MapEntry(key: name, value: (build, refusal))
-        in refusedCalls.entries) {
+    for (final MapEntry(key: name, value: spec) in refusedCalls.entries) {
       test('submit refuses a raw $name after an accepted wallet entry, '
           'before any passkey or read', () async {
         final deployer = await _defaultDeployer();
-        final run = await runSingleSignerSubmit(<XdrSorobanAuthorizationEntry>[
-          _entry(_addSigner(_delegated(_account))),
-          await build(),
-        ], harnessInstanceRead(v080Executable()));
+        final entry = await spec.build();
+        final run = await runSingleSignerSubmit(
+          <XdrSorobanAuthorizationEntry>[
+            harnessEntry(target: _otherContract),
+            entry,
+          ],
+          harnessInstanceRead(v080Executable()),
+          hostFunction: spec.intent == OZMutationIntent.admin
+              ? _hostFunctionFor(entry)
+              : null,
+          mutationIntent: spec.intent,
+        );
 
-        expect(run.error, refusal(deployer));
+        expect(run.error, spec.refusal(deployer));
         expect(run.provider.authenticateCalls, isEmpty);
         expect(run.server.ledgerEntriesCalls, isEmpty);
         expect(run.server.sendCalls, isEmpty);
@@ -652,18 +692,22 @@ void main() {
       test('submitWithMultipleSigners refuses a raw $name after a foreign '
           'and an accepted wallet entry, before any signer or read', () async {
         final deployer = await _defaultDeployer();
-        final entry = await build();
+        final entry = await spec.build();
         final run = await runMultiSignerSubmit(
           (walletSigner) => <XdrSorobanAuthorizationEntry>[
             harnessEntry(address: walletSigner, target: _otherContract),
-            _entry(_addSigner(_delegated(_account))),
+            harnessEntry(target: _otherContract),
             entry,
           ],
           harnessInstanceRead(v080Executable()),
           withWalletSigner: true,
+          hostFunction: spec.intent == OZMutationIntent.admin
+              ? _hostFunctionFor(entry)
+              : null,
+          mutationIntent: spec.intent,
         );
 
-        expect(run.error, refusal(deployer));
+        expect(run.error, spec.refusal(deployer));
         expect(run.wallet.preimages, isEmpty);
         expect(run.ed25519.digests, isEmpty);
         expect(run.server.ledgerEntriesCalls, isEmpty);
@@ -672,20 +716,27 @@ void main() {
     }
 
     for (final MapEntry(key: name, value: build) in acceptedCalls.entries) {
-      test('submit signs a raw $name', () async {
-        final run = await runSingleSignerSubmit(<XdrSorobanAuthorizationEntry>[
-          build(),
-        ], harnessInstanceRead(v080Executable()));
+      test('admin submit signs a raw $name', () async {
+        final entry = build();
+        final run = await runSingleSignerSubmit(
+          <XdrSorobanAuthorizationEntry>[entry],
+          harnessInstanceRead(v080Executable()),
+          hostFunction: _hostFunctionFor(entry),
+          mutationIntent: OZMutationIntent.admin,
+        );
 
         expect(run.error, isNull);
         expect(run.result!.success, isTrue);
         expect(run.challenges, hasLength(1));
       });
 
-      test('submitWithMultipleSigners signs a raw $name', () async {
+      test('admin submitWithMultipleSigners signs a raw $name', () async {
+        final entry = build();
         final run = await runMultiSignerSubmit(
-          (_) => <XdrSorobanAuthorizationEntry>[build()],
+          (_) => <XdrSorobanAuthorizationEntry>[entry],
           harnessInstanceRead(v080Executable()),
+          hostFunction: _hostFunctionFor(entry),
+          mutationIntent: OZMutationIntent.admin,
         );
 
         expect(run.error, isNull);
@@ -717,6 +768,623 @@ void main() {
       expect(parsed.signers, <OZSmartAccountSigner>[
         OZDelegatedSigner(_otherContract),
       ]);
+    });
+  });
+
+  group('requireAccountOrContractAddress', () {
+    test('returns strkey for account and contract addresses', () {
+      expect(
+        requireAccountOrContractAddress(
+          XdrSCAddress.forAccountId(_account),
+          'Authorized invocation target',
+        ),
+        _account,
+      );
+      expect(
+        requireAccountOrContractAddress(
+          XdrSCAddress.forContractId(_wallet),
+          'Authorized invocation target',
+        ),
+        _wallet,
+      );
+    });
+
+    test('refuses every unsupported address arm with its exact type name', () {
+      final cases = <String, ({XdrSCAddress address, String typeName})>{
+        'muxed account': (
+          address: XdrSCAddress.forAccountId(_muxedAccount),
+          typeName: 'scAddressTypeMuxedAccount',
+        ),
+        'claimable balance': (
+          address: XdrSCAddress.forClaimableBalanceId(_claimableBalance),
+          typeName: 'scAddressTypeClaimableBalance',
+        ),
+        'liquidity pool': (
+          address: XdrSCAddress.forLiquidityPoolId(_liquidityPool),
+          typeName: 'scAddressTypeLiquidityPool',
+        ),
+        'muxed contract': (
+          address: XdrSCAddress.forMuxedContractId(_muxedContract),
+          typeName: 'scAddressTypeMuxedContract',
+        ),
+      };
+      for (final MapEntry(key: label, value: spec) in cases.entries) {
+        expect(
+          () => requireAccountOrContractAddress(
+            spec.address,
+            'Auth entry credential address',
+          ),
+          _invalidInput(
+            'Auth entry credential address has an unsupported address type: '
+            '${spec.typeName}',
+          ),
+          reason: label,
+        );
+      }
+    });
+  });
+
+  group('requireWalletMutationIntent', () {
+    const nestedOrMultipleRefusal =
+        'Refusing nested or multiple smart-account mutations in one '
+        'authorization tree.';
+    const notInvokeContractRefusal =
+        'The admin authorization root does not match an invokeContract '
+        'transaction.';
+
+    XdrCreateContractArgsV2 createContractV2Args([
+      List<XdrSCVal> constructorArgs = const <XdrSCVal>[],
+    ]) {
+      final preimage =
+          XdrContractIDPreimage(
+              XdrContractIDPreimageType.CONTRACT_ID_PREIMAGE_FROM_ADDRESS,
+            )
+            ..address = XdrSCAddress.forContractId(_wallet)
+            ..salt = XdrUint256(Uint8List(32));
+      return XdrCreateContractArgsV2(
+        preimage,
+        XdrContractExecutable.forWasm(Uint8List(32)),
+        constructorArgs,
+      );
+    }
+
+    XdrSorobanAuthorizationEntry createContractEntry({
+      List<XdrSCVal> constructorArgs = const <XdrSCVal>[],
+      List<XdrSorobanAuthorizedInvocation> subInvocations =
+          const <XdrSorobanAuthorizedInvocation>[],
+    }) => XdrSorobanAuthorizationEntry(
+      harnessEntry().credentials,
+      XdrSorobanAuthorizedInvocation(
+        XdrSorobanAuthorizedFunction.forCreateContractArgsV2(
+          createContractV2Args(constructorArgs),
+        ),
+        subInvocations,
+      ),
+    );
+
+    XdrSorobanAuthorizedInvocation invocationWithAddress(
+      XdrSCAddress target,
+      String functionName, [
+      List<XdrSCVal> args = const <XdrSCVal>[],
+      List<XdrSorobanAuthorizedInvocation> subInvocations =
+          const <XdrSorobanAuthorizedInvocation>[],
+    ]) => XdrSorobanAuthorizedInvocation(
+      XdrSorobanAuthorizedFunction.forInvokeContractArgs(
+        XdrInvokeContractArgs(target, functionName, args),
+      ),
+      subInvocations,
+    );
+
+    test('generic path refuses each of the eleven mutation names as root', () {
+      const mutationNames = <String>[
+        'execute',
+        'upgrade',
+        'add_policy',
+        'remove_policy',
+        'add_signer',
+        'remove_signer',
+        'add_context_rule',
+        'remove_context_rule',
+        'batch_add_signer',
+        'update_context_rule_name',
+        'update_context_rule_valid_until',
+      ];
+      for (final name in mutationNames) {
+        final entry = harnessEntry(target: _wallet, functionName: name);
+        expect(
+          () => requireWalletMutationIntent(
+            entry,
+            _wallet,
+            null,
+            _acceptedHashes,
+          ),
+          _invalidInput(genericMutationRefusal),
+          reason: name,
+        );
+      }
+    });
+
+    test(
+      'generic path refuses a mutation at depth 2 and below create-contract',
+      () {
+        final depthTwo = _nestedEntry((
+          target: _wallet,
+          functionName: 'remove_policy',
+          args: const <XdrSCVal>[],
+        ));
+        expect(
+          () => requireWalletMutationIntent(
+            depthTwo,
+            _wallet,
+            null,
+            _acceptedHashes,
+          ),
+          _invalidInput(genericMutationRefusal),
+        );
+
+        final underCreate = createContractEntry(
+          subInvocations: <XdrSorobanAuthorizedInvocation>[
+            _invocation((
+              target: _wallet,
+              functionName: 'add_policy',
+              args: const <XdrSCVal>[],
+            )),
+          ],
+        );
+        expect(
+          () => requireWalletMutationIntent(
+            underCreate,
+            _wallet,
+            null,
+            _acceptedHashes,
+          ),
+          _invalidInput(genericMutationRefusal),
+        );
+      },
+    );
+
+    test('generic path allows non-mutation calls', () {
+      final onOtherContract = harnessEntry(
+        target: _otherContract,
+        functionName: 'add_signer',
+      );
+      final otherFunctionOnWallet = harnessEntry(
+        target: _wallet,
+        functionName: 'get_context_rule',
+      );
+      final wrongCase = harnessEntry(
+        target: _wallet,
+        functionName: 'Add_signer',
+      );
+      final mutationNameInCreateArgs = createContractEntry(
+        constructorArgs: <XdrSCVal>[
+          XdrSCVal.forSymbol('add_signer'),
+          XdrSCVal.forString('upgrade'),
+          XdrSCVal.forAddressStrKey(_wallet),
+        ],
+      );
+
+      for (final entry in <XdrSorobanAuthorizationEntry>[
+        onOtherContract,
+        otherFunctionOnWallet,
+        wrongCase,
+        mutationNameInCreateArgs,
+      ]) {
+        requireWalletMutationIntent(entry, _wallet, null, _acceptedHashes);
+      }
+    });
+
+    test('admin path passes one root mutation matching the host function, '
+        'also with non-mutation sub-invocations', () {
+      final call = (
+        target: _wallet,
+        functionName: 'remove_signer',
+        args: <XdrSCVal>[XdrSCVal.forU32(0), XdrSCVal.forU32(2)],
+      );
+      final rootOnly = _entry(call);
+      requireWalletMutationIntent(
+        rootOnly,
+        _wallet,
+        _hostFunctionFor(rootOnly),
+        _acceptedHashes,
+      );
+
+      final withSubCalls = harnessEntry(
+        target: call.target,
+        functionName: call.functionName,
+        args: call.args,
+        subInvocations: <XdrSorobanAuthorizedInvocation>[
+          _invocation((
+            target: _otherContract,
+            functionName: 'add_signer',
+            args: const <XdrSCVal>[],
+          )),
+          _invocation((
+            target: _wallet,
+            functionName: 'get_context_rule',
+            args: <XdrSCVal>[XdrSCVal.forU32(0)],
+          )),
+        ],
+      );
+      requireWalletMutationIntent(
+        withSubCalls,
+        _wallet,
+        _hostFunctionFor(withSubCalls),
+        _acceptedHashes,
+      );
+    });
+
+    test('admin path refuses nested or multiple mutations', () {
+      final nested = _nestedEntry((
+        target: _wallet,
+        functionName: 'remove_signer',
+        args: <XdrSCVal>[XdrSCVal.forU32(0), XdrSCVal.forU32(1)],
+      ));
+      expect(
+        () => requireWalletMutationIntent(
+          nested,
+          _wallet,
+          _hostFunctionFor(nested),
+          _acceptedHashes,
+        ),
+        _invalidInput(nestedOrMultipleRefusal),
+      );
+
+      final rootExecuteWithChildUpgrade = harnessEntry(
+        target: _wallet,
+        functionName: 'execute',
+        args: <XdrSCVal>[
+          XdrSCVal.forAddressStrKey(_otherContract),
+          XdrSCVal.forSymbol('run'),
+          XdrSCVal.forVec(const <XdrSCVal>[]),
+        ],
+        subInvocations: <XdrSorobanAuthorizedInvocation>[
+          _invocation((
+            target: _wallet,
+            functionName: 'upgrade',
+            args: <XdrSCVal>[
+              XdrSCVal.forBytes(Util.hexToBytes(_acceptedHashA)),
+              XdrSCVal.forAddressStrKey(_wallet),
+            ],
+          )),
+        ],
+      );
+      expect(
+        () => requireWalletMutationIntent(
+          rootExecuteWithChildUpgrade,
+          _wallet,
+          _hostFunctionFor(rootExecuteWithChildUpgrade),
+          _acceptedHashes,
+        ),
+        _invalidInput(nestedOrMultipleRefusal),
+      );
+    });
+
+    test('admin path refuses a create-contract host function', () {
+      final entry = harnessEntry(
+        target: _wallet,
+        functionName: 'remove_policy',
+        args: <XdrSCVal>[XdrSCVal.forU32(0), XdrSCVal.forU32(1)],
+      );
+      final createHostFn = XdrHostFunction(
+        XdrHostFunctionType.HOST_FUNCTION_TYPE_CREATE_CONTRACT_V2,
+      )..createContractV2 = createContractV2Args();
+
+      expect(
+        () => requireWalletMutationIntent(
+          entry,
+          _wallet,
+          createHostFn,
+          _acceptedHashes,
+        ),
+        _invalidInput(notInvokeContractRefusal),
+      );
+    });
+
+    test('admin path refuses host function mismatches on contract, name, '
+        'argument value, or argument count', () {
+      final entry = harnessEntry(
+        target: _wallet,
+        functionName: 'remove_policy',
+        args: <XdrSCVal>[XdrSCVal.forU32(1), XdrSCVal.forU32(2)],
+      );
+
+      final wrongContract = XdrHostFunction.forInvokingContractWithArgs(
+        XdrInvokeContractArgs(
+          XdrSCAddress.forContractId(_otherContract),
+          'remove_policy',
+          <XdrSCVal>[XdrSCVal.forU32(1), XdrSCVal.forU32(2)],
+        ),
+      );
+      final wrongName = XdrHostFunction.forInvokingContractWithArgs(
+        XdrInvokeContractArgs(
+          XdrSCAddress.forContractId(_wallet),
+          'remove_signer',
+          <XdrSCVal>[XdrSCVal.forU32(1), XdrSCVal.forU32(2)],
+        ),
+      );
+      final wrongArg = XdrHostFunction.forInvokingContractWithArgs(
+        XdrInvokeContractArgs(
+          XdrSCAddress.forContractId(_wallet),
+          'remove_policy',
+          <XdrSCVal>[XdrSCVal.forU32(1), XdrSCVal.forU32(3)],
+        ),
+      );
+      final wrongArgCount = XdrHostFunction.forInvokingContractWithArgs(
+        XdrInvokeContractArgs(
+          XdrSCAddress.forContractId(_wallet),
+          'remove_policy',
+          <XdrSCVal>[XdrSCVal.forU32(1)],
+        ),
+      );
+
+      for (final hostFn in <XdrHostFunction>[
+        wrongContract,
+        wrongName,
+        wrongArg,
+        wrongArgCount,
+      ]) {
+        expect(
+          () => requireWalletMutationIntent(
+            entry,
+            _wallet,
+            hostFn,
+            _acceptedHashes,
+          ),
+          _invalidInput(hostMismatchRefusal),
+        );
+      }
+    });
+
+    test('admin path without a mutation passes with any host function', () {
+      final nonMutation = harnessEntry(
+        target: _otherContract,
+        functionName: 'transfer',
+      );
+      final unrelatedInvoke = XdrHostFunction.forInvokingContractWithArgs(
+        XdrInvokeContractArgs(
+          XdrSCAddress.forContractId(_wallet),
+          'remove_policy',
+          <XdrSCVal>[XdrSCVal.forU32(0), XdrSCVal.forU32(1)],
+        ),
+      );
+      final createHostFn = XdrHostFunction(
+        XdrHostFunctionType.HOST_FUNCTION_TYPE_CREATE_CONTRACT_V2,
+      )..createContractV2 = createContractV2Args();
+
+      requireWalletMutationIntent(
+        nonMutation,
+        _wallet,
+        unrelatedInvoke,
+        _acceptedHashes,
+      );
+      requireWalletMutationIntent(
+        nonMutation,
+        _wallet,
+        createHostFn,
+        _acceptedHashes,
+      );
+    });
+
+    test('unsupported invocation targets are refused on both paths in DFS '
+        'pre-order', () {
+      final muxedEntry = XdrSorobanAuthorizationEntry(
+        harnessEntry().credentials,
+        invocationWithAddress(
+          XdrSCAddress.forMuxedContractId(_muxedContract),
+          'noop',
+        ),
+      );
+      final claimableEntry = XdrSorobanAuthorizationEntry(
+        harnessEntry().credentials,
+        invocationWithAddress(
+          XdrSCAddress.forClaimableBalanceId(_claimableBalance),
+          'noop',
+        ),
+      );
+      final dummyHostFn = XdrHostFunction.forInvokingContractWithArgs(
+        XdrInvokeContractArgs(
+          XdrSCAddress.forContractId(_wallet),
+          'remove_policy',
+          const <XdrSCVal>[],
+        ),
+      );
+
+      for (final adminHostFn in <XdrHostFunction?>[null, dummyHostFn]) {
+        expect(
+          () => requireWalletMutationIntent(
+            muxedEntry,
+            _wallet,
+            adminHostFn,
+            _acceptedHashes,
+          ),
+          _invalidInput(
+            'Authorized invocation target has an unsupported address type: '
+            'scAddressTypeMuxedContract',
+          ),
+        );
+        expect(
+          () => requireWalletMutationIntent(
+            claimableEntry,
+            _wallet,
+            adminHostFn,
+            _acceptedHashes,
+          ),
+          _invalidInput(
+            'Authorized invocation target has an unsupported address type: '
+            'scAddressTypeClaimableBalance',
+          ),
+        );
+      }
+
+      // Depth-first pre-order: a child of the first branch (depth 2) is
+      // visited before a sibling branch (depth 1).
+      final dfsOrderEntry = XdrSorobanAuthorizationEntry(
+        harnessEntry().credentials,
+        invocationWithAddress(
+          XdrSCAddress.forContractId(_otherContract),
+          'root',
+          const <XdrSCVal>[],
+          <XdrSorobanAuthorizedInvocation>[
+            invocationWithAddress(
+              XdrSCAddress.forContractId(_otherContract),
+              'branch_a',
+              const <XdrSCVal>[],
+              <XdrSorobanAuthorizedInvocation>[
+                invocationWithAddress(
+                  XdrSCAddress.forClaimableBalanceId(_claimableBalance),
+                  'deep_leaf',
+                ),
+              ],
+            ),
+            invocationWithAddress(
+              XdrSCAddress.forMuxedContractId(_muxedContract),
+              'branch_b',
+            ),
+          ],
+        ),
+      );
+      expect(
+        () => requireWalletMutationIntent(
+          dfsOrderEntry,
+          _wallet,
+          null,
+          _acceptedHashes,
+        ),
+        _invalidInput(
+          'Authorized invocation target has an unsupported address type: '
+          'scAddressTypeClaimableBalance',
+        ),
+      );
+    });
+  });
+
+  group('requireWalletMutationIntent upgrade target checks', () {
+    XdrSorobanAuthorizationEntry upgradeEntry(List<XdrSCVal> args) =>
+        harnessEntry(target: _wallet, functionName: 'upgrade', args: args);
+
+    void checkUpgrade(
+      List<XdrSCVal> args, {
+      List<String> acceptedHashes = _acceptedHashes,
+    }) {
+      final entry = upgradeEntry(args);
+      requireWalletMutationIntent(
+        entry,
+        _wallet,
+        _hostFunctionFor(entry),
+        acceptedHashes,
+      );
+    }
+
+    test('missing or non-bytes first argument is refused', () {
+      expect(
+        () => checkUpgrade(const <XdrSCVal>[]),
+        _invalidInput('The upgrade target must be a 32-byte WASM hash.'),
+      );
+      expect(
+        () => checkUpgrade(<XdrSCVal>[
+          XdrSCVal.forString(_acceptedHashA),
+          XdrSCVal.forAddressStrKey(_wallet),
+        ]),
+        _invalidInput('The upgrade target must be a 32-byte WASM hash.'),
+      );
+    });
+
+    test('31-byte and 33-byte hashes are refused with byte counts', () {
+      expect(
+        () => checkUpgrade(<XdrSCVal>[
+          XdrSCVal.forBytes(Uint8List(31)),
+          XdrSCVal.forAddressStrKey(_wallet),
+        ]),
+        _invalidInput('newWasmHash must be a 32-byte hash (got 31 bytes)'),
+      );
+      expect(
+        () => checkUpgrade(<XdrSCVal>[
+          XdrSCVal.forBytes(Uint8List(33)),
+          XdrSCVal.forAddressStrKey(_wallet),
+        ]),
+        _invalidInput('newWasmHash must be a 32-byte hash (got 33 bytes)'),
+      );
+    });
+
+    test('unaccepted 32-byte hash is refused with lowercase hex', () {
+      final unacceptedBytes = Uint8List.fromList(
+        List<int>.generate(32, (i) => 0xAA + (i % 6)),
+      );
+      final hex = Util.bytesToHex(unacceptedBytes).toLowerCase();
+      expect(
+        () => checkUpgrade(<XdrSCVal>[
+          XdrSCVal.forBytes(unacceptedBytes),
+          XdrSCVal.forAddressStrKey(_wallet),
+        ]),
+        _invalidInput(
+          'newWasmHash $hex is not in `acceptedWasmHashes`, '
+          'so the SDK would refuse to connect to the wallet after the upgrade',
+        ),
+      );
+    });
+
+    test('accepted hash and wallet operator pass, including uppercase hash '
+        'in config', () {
+      checkUpgrade(<XdrSCVal>[
+        XdrSCVal.forBytes(Util.hexToBytes(_acceptedHashA)),
+        XdrSCVal.forAddressStrKey(_wallet),
+      ]);
+
+      final upperConfig = OZSmartAccountConfig(
+        rpcUrl: 'https://soroban-testnet.stellar.org',
+        networkPassphrase: Network.TESTNET.networkPassphrase,
+        accountWasmHash: _acceptedHashA.toUpperCase(),
+        webauthnVerifierAddress: _verifier,
+      );
+      checkUpgrade(<XdrSCVal>[
+        XdrSCVal.forBytes(Util.hexToBytes(_acceptedHashA)),
+        XdrSCVal.forAddressStrKey(_wallet),
+      ], acceptedHashes: upperConfig.acceptedWasmHashes);
+    });
+
+    test(
+      'missing, non-address, other-contract, or account operator is refused',
+      () {
+        final hashVal = XdrSCVal.forBytes(Util.hexToBytes(_acceptedHashA));
+        const expectedText = 'The upgrade operator must be the wallet itself.';
+
+        expect(
+          () => checkUpgrade(<XdrSCVal>[hashVal]),
+          _invalidInput(expectedText),
+        );
+        expect(
+          () => checkUpgrade(<XdrSCVal>[hashVal, XdrSCVal.forString(_wallet)]),
+          _invalidInput(expectedText),
+        );
+        expect(
+          () => checkUpgrade(<XdrSCVal>[
+            hashVal,
+            XdrSCVal.forAddressStrKey(_otherContract),
+          ]),
+          _invalidInput(expectedText),
+        );
+        expect(
+          () => checkUpgrade(<XdrSCVal>[
+            hashVal,
+            XdrSCVal.forAddressStrKey(_account),
+          ]),
+          _invalidInput(expectedText),
+        );
+      },
+    );
+
+    test('muxed contract operator is refused by the address rule', () {
+      expect(
+        () => checkUpgrade(<XdrSCVal>[
+          XdrSCVal.forBytes(Util.hexToBytes(_acceptedHashA)),
+          XdrSCVal.forAddressStrKey(_muxedContract),
+        ]),
+        _invalidInput(
+          'Upgrade operator has an unsupported address type: '
+          'scAddressTypeMuxedContract',
+        ),
+      );
     });
   });
 }

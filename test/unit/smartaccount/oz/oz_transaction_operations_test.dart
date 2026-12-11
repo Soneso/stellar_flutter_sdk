@@ -5,7 +5,10 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:dio/dio.dart' as dio;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_submission_routing.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_validation.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 import 'oz_auth_digest_fixtures.dart';
@@ -825,7 +828,6 @@ void main() {
     test('reSimulationThrows_wrapsAsSubmissionFailed', () async {
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(1)));
       mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(2)));
 
       // Initial simulation returns empty (no auth entries to sign).
@@ -858,7 +860,6 @@ void main() {
     test('reSimulationErrorString_wrapsAsSimulationFailed', () async {
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(1)));
       mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(2)));
 
       // Initial simulation returns empty.
@@ -898,7 +899,6 @@ void main() {
       // This covers line 642 in oz_transaction_operations.dart.
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(1)));
       mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(2)));
 
       final authEntry = _makeAddressCredsEntryForOps(_contractA);
@@ -943,7 +943,8 @@ void main() {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
         webauthnProvider: provider,
       );
@@ -999,9 +1000,6 @@ void main() {
         // requested, the signing path throws SmartAccountCredentialException (line 667).
         final deployer = KeyPair.random();
         final mock = MockSorobanServer();
-        mock.getAccountResponses.add(
-          Account(deployer.accountId, BigInt.from(1)),
-        );
 
         final authEntry = _makeAddressCredsEntryForOps(_contractA);
         final simResp = SimulateTransactionResponse(<String, dynamic>{});
@@ -1042,7 +1040,8 @@ void main() {
         final config = OZSmartAccountConfig(
           rpcUrl: 'https://soroban-testnet.stellar.org',
           networkPassphrase: Network.TESTNET.networkPassphrase,
-          accountWasmHash: '0' * 64,
+          accountWasmHash:
+              '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
           webauthnVerifierAddress: _contractA,
           webauthnProvider: provider,
         );
@@ -1085,7 +1084,6 @@ void main() {
       // _findKeyDataFromContextRules throws SmartAccountCredentialNotFound.
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(1)));
 
       final authEntry = _makeAddressCredsEntryForOps(_contractA);
       final simResp = SimulateTransactionResponse(<String, dynamic>{});
@@ -1122,7 +1120,8 @@ void main() {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
         webauthnProvider: provider,
       );
@@ -1153,7 +1152,6 @@ void main() {
       // signing throws before any passkey is asked.
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(1)));
 
       final authEntry = _makeAddressCredsEntryForOps(_contractA);
       final simResp = SimulateTransactionResponse(<String, dynamic>{});
@@ -1197,7 +1195,6 @@ void main() {
       // simulation returns an auth entry for our contract.
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(1)));
 
       // Build an auth entry pointing at the contract.
       final authEntry = _makeAddressCredsEntryForOps(_contractA);
@@ -1303,6 +1300,215 @@ void main() {
       expect(run.provider.authenticateCalls, isEmpty);
       expect(run.server.sendCalls, isEmpty);
     });
+
+    test('a missing instance entry throws signing failed and asks no '
+        'passkey', () async {
+      final run = await runSingleSignerSubmit(
+        <XdrSorobanAuthorizationEntry>[harnessEntry()],
+        GetLedgerEntriesResponse(<String, dynamic>{})
+          ..entries = <LedgerEntry>[]
+          ..latestLedger = harnessSigningLedger,
+      );
+
+      expect(
+        run.error,
+        isA<SmartAccountTransactionSigningFailed>().having(
+          (e) => e.message,
+          'message',
+          'Transaction signing failed: Smart account $harnessWallet has no '
+              'contract instance entry, so its code cannot be checked before '
+              'signing',
+        ),
+      );
+      expect(run.provider.authenticateCalls, isEmpty);
+      expect(run.server.sendCalls, isEmpty);
+    });
+
+    test('an instance running an unaccepted WASM hash throws a wallet '
+        'exception and asks no passkey', () async {
+      final run = await runSingleSignerSubmit(
+        <XdrSorobanAuthorizationEntry>[harnessEntry()],
+        harnessInstanceRead(
+          XdrContractExecutable.forWasm(Util.hexToBytes('f' * 64)),
+        ),
+        acceptedWasmHashes: null,
+      );
+
+      expect(
+        run.error,
+        isA<SmartAccountWalletCodeNotAccepted>()
+            .having(
+              (e) => e.code,
+              'code',
+              SmartAccountErrorCode.walletCodeNotAccepted,
+            )
+            .having((e) => e.contractId, 'contractId', harnessWallet)
+            .having((e) => e.actualWasmHash, 'actualWasmHash', 'f' * 64)
+            .having((e) => e.acceptedWasmHashes, 'acceptedWasmHashes', const <
+              String
+            >[
+              '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
+            ]),
+      );
+      expect(run.provider.authenticateCalls, isEmpty);
+      expect(run.server.sendCalls, isEmpty);
+    });
+
+    test('a Stellar Asset or external reference executable throws code not '
+        'accepted and asks no passkey', () async {
+      for (final executable in <XdrContractExecutable>[
+        XdrContractExecutable.forAsset(),
+        XdrContractExecutable.forExternalRef(
+          XdrSCAddress.forContractId(harnessWebAuthnVerifier),
+          'account-v1',
+        ),
+      ]) {
+        final run = await runSingleSignerSubmit(
+          <XdrSorobanAuthorizationEntry>[harnessEntry()],
+          harnessInstanceRead(executable),
+          acceptedWasmHashes: null,
+        );
+
+        expect(
+          run.error,
+          isA<SmartAccountWalletCodeNotAccepted>()
+              .having((e) => e.contractId, 'contractId', harnessWallet)
+              .having((e) => e.actualWasmHash, 'actualWasmHash', isNull),
+        );
+        expect(run.provider.authenticateCalls, isEmpty);
+        expect(run.server.sendCalls, isEmpty);
+      }
+    });
+
+    test('a listed 0.7.3 build signs the legacy digest and a listed own build '
+        'mapped to preimageV1 signs the preimage digest', () async {
+      const hash1e51 =
+          '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a';
+      const hash073 =
+          '203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f';
+      final ownHash = '1f' * 32;
+
+      final legacyEntry = harnessEntry();
+      final legacyRun = await runSingleSignerSubmit(
+        <XdrSorobanAuthorizationEntry>[legacyEntry],
+        harnessInstanceRead(
+          XdrContractExecutable.forWasm(Util.hexToBytes(hash073)),
+        ),
+        ruleIds: const <int>[2],
+        acceptedWasmHashes: const <String>[hash1e51, hash073],
+      );
+      expect(legacyRun.error, isNull);
+      expect(legacyRun.result!.success, isTrue);
+      expect(legacyRun.challenges, <Uint8List>[
+        IndependentAuthDigest.legacyDigest(
+          await harnessPayload(legacyEntry),
+          <int>[2],
+        ),
+      ]);
+
+      final ownEntry = harnessEntry();
+      final ownRun = await runSingleSignerSubmit(
+        <XdrSorobanAuthorizationEntry>[ownEntry],
+        harnessInstanceRead(
+          XdrContractExecutable.forWasm(Util.hexToBytes(ownHash)),
+        ),
+        ruleIds: const <int>[2],
+        authDigestSchemes: <String, OZAuthDigestScheme>{
+          ownHash: OZAuthDigestScheme.preimageV1,
+        },
+        acceptedWasmHashes: <String>[hash1e51, ownHash],
+      );
+      expect(ownRun.error, isNull);
+      expect(ownRun.result!.success, isTrue);
+      expect(ownRun.challenges, <Uint8List>[
+        IndependentAuthDigest.preimageDigest(
+          harnessWallet,
+          await harnessPayload(ownEntry),
+          <int>[2],
+        ),
+      ]);
+    });
+
+    test('a mapped but unlisted build throws code not accepted and asks no '
+        'passkey', () async {
+      final run = await runSingleSignerSubmit(
+        <XdrSorobanAuthorizationEntry>[harnessEntry()],
+        harnessInstanceRead(v080Executable()),
+        acceptedWasmHashes: null,
+      );
+
+      expect(
+        run.error,
+        isA<SmartAccountWalletCodeNotAccepted>()
+            .having((e) => e.code.code, 'code', 2005)
+            .having((e) => e.contractId, 'contractId', harnessWallet)
+            .having(
+              (e) => e.actualWasmHash,
+              'actualWasmHash',
+              v080AccountWasmHash,
+            ),
+      );
+      expect(run.provider.authenticateCalls, isEmpty);
+      expect(run.server.sendCalls, isEmpty);
+    });
+
+    test(
+      'an expired rule on chain is left out and the rule valid at the latest ledger signs',
+      () async {
+        final entry = harnessEntry();
+        final run = await runSingleSignerSubmit(
+          <XdrSorobanAuthorizationEntry>[entry],
+          harnessInstanceRead(v080Executable()),
+          onChainRules: <XdrSCVal>[
+            harnessDefaultRule(0, validUntil: harnessSigningLedger - 1),
+            harnessDefaultRule(1, validUntil: harnessSigningLedger),
+          ],
+        );
+
+        expect(run.error, isNull);
+        expect(run.result!.success, isTrue);
+        expect(
+          run.challenges,
+          <Uint8List>[
+            IndependentAuthDigest.preimageDigest(
+              harnessWallet,
+              await harnessPayload(entry),
+              <int>[1],
+            ),
+          ],
+          reason:
+              'Rule 0 expired one ledger before the signing read, rule 1 is valid at it',
+        );
+      },
+    );
+
+    test(
+      'transfer binds the rule IDs of the callback into the signed digest',
+      () async {
+        final entry = harnessEntry();
+        final run = await runSingleSignerSubmit(
+          <XdrSorobanAuthorizationEntry>[entry],
+          harnessInstanceRead(v080Executable()),
+          ruleIds: const <int>[42],
+          call: (kit, resolver) => kit.transactionOperations.transfer(
+            tokenContract: harnessWebAuthnVerifier,
+            recipient: KeyPair.random().accountId,
+            amount: '1',
+            decimals: 7,
+            resolveContextRuleIds: resolver,
+          ),
+        );
+
+        expect(run.error, isNull);
+        expect(run.challenges, <Uint8List>[
+          IndependentAuthDigest.preimageDigest(
+            harnessWallet,
+            await harnessPayload(entry),
+            <int>[42],
+          ),
+        ]);
+      },
+    );
   });
 
   group('submit pipeline: polling error branches', () {
@@ -1310,7 +1516,6 @@ void main() {
       // When poll throws, _pollForConfirmation wraps as submissionFailed.
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(1)));
       mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(2)));
 
       final simResp = SimulateTransactionResponse(<String, dynamic>{});
@@ -1348,7 +1553,6 @@ void main() {
     test('sendTransaction_errorStatus_returnsFailedResult', () async {
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(1)));
       mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(2)));
 
       final simResp = SimulateTransactionResponse(<String, dynamic>{});
@@ -1385,8 +1589,6 @@ void main() {
       // forceMethod=relayer but no relayer configured → throws submissionFailed (line 1170).
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
-      mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(1)));
-      mock.getAccountResponses.add(Account(deployer.accountId, BigInt.from(2)));
 
       final simResp = SimulateTransactionResponse(<String, dynamic>{});
       simResp.results = <SimulateTransactionResult>[
@@ -1447,6 +1649,332 @@ void main() {
         ),
         throwsA(isA<SmartAccountTransactionSubmissionFailed>()),
       );
+    });
+  });
+
+  group('submit pipeline: submission outcome', () {
+    final hash = 'ab' * 32;
+
+    /// Submits a call without auth entries on a connected kit whose
+    /// simulations pass, through [relayer] when given, and records what the
+    /// submission reports.
+    Future<
+      ({
+        OZTransactionResult? result,
+        Object? error,
+        List<String> submitted,
+        List<OZSubmissionOutcome> outcomes,
+        List<int> pollsAtSubmit,
+        List<int> sendsAtSubmit,
+        List<OZSmartAccountEventTransactionSubmitted> events,
+      })
+    >
+    submitTracked(
+      MockSorobanServer rpc, {
+      RecordingRelayerClient? relayer,
+      OZSubmissionMethod? forceMethod,
+      List<XdrSorobanAuthorizationEntry> simulatedAuth = const [],
+    }) async {
+      final deployer = KeyPair.random();
+      SimulateTransactionResponse simulation(
+        List<XdrSorobanAuthorizationEntry> auth,
+      ) => SimulateTransactionResponse(<String, dynamic>{})
+        ..results = [
+          SimulateTransactionResult('', [
+            for (final entry in auth) entry.toBase64EncodedXdrString(),
+          ]),
+        ]
+        ..minResourceFee = 100;
+      rpc
+        ..getAccountDefault = Account(deployer.accountId, BigInt.from(2))
+        ..latestLedgerDefault = _makeLedgerResponse(1000)
+        ..simulateResponses.addAll([simulation(simulatedAuth), simulation([])]);
+      final kit = FakePipelineKit(
+        sorobanServer: rpc,
+        deployer: deployer,
+        relayerClient: relayer,
+      )..setConnected(credentialId: _credentialId, contractId: _contractA);
+      final events = <OZSmartAccountEventTransactionSubmitted>[];
+      kit.events.on<OZSmartAccountEventTransactionSubmitted>(events.add);
+      final submitted = <String>[];
+      final outcomes = <OZSubmissionOutcome>[];
+      final pollsAtSubmit = <int>[];
+      final sendsAtSubmit = <int>[];
+      OZTransactionResult? result;
+      Object? error;
+      try {
+        result = await OZTransactionOperations(kit).submitWithIntent(
+          hostFunction: _makeSimpleHostFunction(_contractA),
+          auth: const <XdrSorobanAuthorizationEntry>[],
+          forceMethod: forceMethod,
+          mutationIntent: OZMutationIntent.admin,
+          onSubmitted: (submittedHash) async {
+            submitted.add(submittedHash);
+            sendsAtSubmit.add(rpc.sendCalls.length);
+            await Future<void>.delayed(Duration.zero);
+            pollsAtSubmit.add(rpc.pollCalls.length);
+          },
+          onOutcome: outcomes.add,
+        );
+      } catch (e) {
+        error = e;
+      }
+      return (
+        result: result,
+        error: error,
+        submitted: submitted,
+        outcomes: outcomes,
+        pollsAtSubmit: pollsAtSubmit,
+        sendsAtSubmit: sendsAtSubmit,
+        events: events,
+      );
+    }
+
+    SendTransactionResponse sent(String status, {String? sentHash}) =>
+        SendTransactionResponse(<String, dynamic>{})
+          ..status = status
+          ..hash = sentHash;
+
+    GetTransactionResponse polled(String status) =>
+        GetTransactionResponse(<String, dynamic>{})
+          ..status = status
+          ..ledger = 7;
+
+    test('an applied transaction is a known outcome, its hash reported '
+        'before the send and awaited before polling', () async {
+      for (final status in [
+        GetTransactionResponse.STATUS_SUCCESS,
+        GetTransactionResponse.STATUS_FAILED,
+      ]) {
+        final rpc = MockSorobanServer()..pollDefault = polled(status);
+        rpc.sendDefault = () => sent(
+          SendTransactionResponse.STATUS_PENDING,
+          sentHash: testnetHash(rpc.sendCalls.last),
+        );
+
+        final run = await submitTracked(rpc);
+
+        final known = run.outcomes.single as OZSubmissionKnown;
+        expect(known.hash, testnetHash(rpc.sendCalls.single));
+        expect(known.response.status, status);
+        expect(known.successful, run.result!.success);
+        expect(run.submitted, [known.hash]);
+        expect(run.sendsAtSubmit, [0]);
+        expect(run.pollsAtSubmit, [0]);
+      }
+    });
+
+    test(
+      'polling without a result is an uncertain outcome with the hash',
+      () async {
+        final rpc = MockSorobanServer()
+          ..sendDefault = sent(
+            SendTransactionResponse.STATUS_PENDING,
+            sentHash: hash,
+          )
+          ..pollDefault = polled(GetTransactionResponse.STATUS_NOT_FOUND);
+
+        final run = await submitTracked(rpc);
+
+        expect(run.result!.success, isFalse);
+        expect(
+          run.outcomes.single,
+          isA<OZSubmissionUncertain>()
+              .having((o) => o.hash, 'hash', hash)
+              .having(
+                (o) => o.error,
+                'error',
+                isA<SmartAccountTransactionTimeout>(),
+              ),
+        );
+      },
+    );
+
+    test('a failed send, a failed poll and a sent transaction without a hash '
+        'are uncertain outcomes with the known hash that throw the reported '
+        'error', () async {
+      final cases = <String, (MockSorobanServer, bool)>{
+        'failed send': (
+          MockSorobanServer()..sendDefault = Exception('connection reset'),
+          true,
+        ),
+        'no hash': (
+          MockSorobanServer()
+            ..sendDefault = sent(SendTransactionResponse.STATUS_PENDING),
+          true,
+        ),
+        'empty hash': (
+          MockSorobanServer()
+            ..sendDefault = sent(
+              SendTransactionResponse.STATUS_PENDING,
+              sentHash: '',
+            ),
+          true,
+        ),
+        'failed poll': (
+          MockSorobanServer()
+            ..sendDefault = sent(
+              SendTransactionResponse.STATUS_PENDING,
+              sentHash: hash,
+            )
+            ..pollDefault = Exception('connection reset'),
+          false,
+        ),
+      };
+      for (final entry in cases.entries) {
+        final rpc = entry.value.$1;
+        final run = await submitTracked(rpc);
+
+        final uncertain = run.outcomes.single as OZSubmissionUncertain;
+        expect(
+          uncertain.hash,
+          entry.value.$2 ? testnetHash(rpc.sendCalls.single) : hash,
+          reason: entry.key,
+        );
+        expect(run.error, same(uncertain.error), reason: entry.key);
+        expect(run.submitted.first, testnetHash(rpc.sendCalls.single));
+        if (entry.value.$2) expect(rpc.pollCalls, isEmpty, reason: entry.key);
+      }
+    });
+
+    test(
+      'a network refusal is an unsent outcome and a failed result',
+      () async {
+        for (final status in [
+          SendTransactionResponse.STATUS_ERROR,
+          SendTransactionResponse.STATUS_TRY_AGAIN_LATER,
+        ]) {
+          final rpc = MockSorobanServer()
+            ..sendDefault = sent(status, sentHash: hash);
+
+          final run = await submitTracked(rpc);
+
+          expect(run.result!.success, isFalse, reason: status);
+          expect(
+            run.outcomes.single,
+            isA<OZSubmissionNotSent>().having(
+              (o) => o.error.message,
+              'error',
+              contains(run.result!.error!),
+            ),
+            reason: status,
+          );
+        }
+      },
+    );
+
+    test(
+      'relayer: an accepted transaction is polled to a known outcome',
+      () async {
+        final relayer = buildRelayerHarness(
+          responseBody: jsonEncode({
+            'success': true,
+            'hash': hash,
+            'status': 'PENDING',
+          }),
+        );
+        final rpc = MockSorobanServer()
+          ..pollDefault = polled(GetTransactionResponse.STATUS_SUCCESS);
+
+        final run = await submitTracked(rpc, relayer: relayer.client);
+
+        expect(run.outcomes.single, isA<OZSubmissionKnown>());
+        expect(run.submitted, [hash]);
+        expect(run.pollsAtSubmit, [0]);
+      },
+    );
+
+    test('relayer: a refusal is an unsent outcome, a timeout or an answer '
+        'without a hash an uncertain one', () async {
+      final cases = <String, (RelayerHarness, Matcher)>{
+        'refusal': (
+          buildRelayerHarness(
+            statusCode: 400,
+            responseBody: '{"error":"invalid transaction"}',
+          ),
+          isA<OZSubmissionNotSent>(),
+        ),
+        'timeout': (
+          buildRelayerHarness(
+            throwError: dio.DioException(
+              requestOptions: dio.RequestOptions(),
+              type: dio.DioExceptionType.receiveTimeout,
+            ),
+          ),
+          isA<OZSubmissionUncertain>().having((o) => o.hash, 'hash', isNull),
+        ),
+        'no hash': (
+          buildRelayerHarness(
+            responseBody: '{"success":true,"status":"PENDING"}',
+          ),
+          isA<OZSubmissionUncertain>().having((o) => o.hash, 'hash', isNull),
+        ),
+        'empty hash': (
+          buildRelayerHarness(
+            responseBody: '{"success":true,"hash":"","status":"PENDING"}',
+          ),
+          isA<OZSubmissionUncertain>().having((o) => o.hash, 'hash', isNull),
+        ),
+      };
+      for (final entry in cases.entries) {
+        final rpc = MockSorobanServer();
+        final run = await submitTracked(rpc, relayer: entry.value.$1.client);
+
+        expect(run.result!.success, isFalse, reason: entry.key);
+        expect(run.outcomes.single, entry.value.$2, reason: entry.key);
+        expect(run.submitted, isEmpty, reason: entry.key);
+        expect(rpc.pollCalls, isEmpty, reason: entry.key);
+        expect(run.result!.hash, isNull, reason: entry.key);
+        expect(run.events, isEmpty, reason: entry.key);
+      }
+    });
+
+    test('relayer with a signed envelope: an uncertain call reports the '
+        'envelope hash', () async {
+      final relayer = buildRelayerHarness(
+        throwError: dio.DioException(
+          requestOptions: dio.RequestOptions(),
+          type: dio.DioExceptionType.receiveTimeout,
+        ),
+      );
+      final sourceEntry = XdrSorobanAuthorizationEntry(
+        XdrSorobanCredentials.forSourceAccount(),
+        XdrSorobanAuthorizedInvocation(
+          XdrSorobanAuthorizedFunction.forInvokeContractArgs(
+            _makeSimpleHostFunction(_contractA).invokeContract!,
+          ),
+          const <XdrSorobanAuthorizedInvocation>[],
+        ),
+      );
+
+      final run = await submitTracked(
+        MockSorobanServer(),
+        relayer: relayer.client,
+        simulatedAuth: [sourceEntry],
+      );
+
+      final envelopeHash = testnetHash(
+        decodeRelayerTransaction(relayer.adapter.capturedBodies.single),
+      );
+      expect(
+        run.outcomes.single,
+        isA<OZSubmissionUncertain>().having(
+          (o) => o.hash,
+          'hash',
+          envelopeHash,
+        ),
+      );
+      expect(run.submitted, [envelopeHash]);
+    });
+
+    test('an error before sending reports no outcome', () async {
+      final run = await submitTracked(
+        MockSorobanServer(),
+        forceMethod: OZSubmissionMethod.relayer,
+      );
+
+      expect(run.error, isA<SmartAccountTransactionSubmissionFailed>());
+      expect(run.outcomes, isEmpty);
     });
   });
 
@@ -1741,7 +2269,9 @@ void main() {
         recipient: _accountA,
         amount: '1.5',
         decimals: 6,
-        selectedSigners: const <OZSelectedSigner>[OZSelectedSignerPasskey()],
+        selectedSigners: <OZSelectedSigner>[
+          OZSelectedSignerPasskey(keyData: Uint8List(97)),
+        ],
       );
 
       final args = manager.contractCallCalls.single.targetArgs;
@@ -1767,7 +2297,9 @@ void main() {
           tokenContract: _contractA,
           recipient: _accountA,
           amount: '2.5',
-          selectedSigners: const <OZSelectedSigner>[OZSelectedSignerPasskey()],
+          selectedSigners: <OZSelectedSigner>[
+            OZSelectedSignerPasskey(keyData: Uint8List(97)),
+          ],
         );
 
         final args = manager.contractCallCalls.single.targetArgs;

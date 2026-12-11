@@ -8,6 +8,7 @@ import 'package:meta/meta.dart';
 
 import '../../key_pair.dart';
 import '../../soroban/soroban_server.dart';
+import '../../stellar_sdk.dart';
 import '../core/smart_account_errors.dart';
 import 'oz_constants.dart';
 import 'oz_context_rule_manager.dart';
@@ -84,6 +85,7 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
     required this.indexerClient,
     required OZExternalSignerManager externalSigners,
     required this.sorobanServer,
+    required this.horizon,
   }) : _storage = storage,
        _externalSigners = externalSigners;
 
@@ -96,6 +98,7 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
     required OZIndexerClient? indexerClient,
     required OZExternalSignerManager externalSigners,
     required SorobanServer sorobanServer,
+    StellarSDK? horizon,
   }) : this._(
          config: config,
          storage: storage,
@@ -103,6 +106,7 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
          indexerClient: indexerClient,
          externalSigners: externalSigners,
          sorobanServer: sorobanServer,
+         horizon: horizon,
        );
 
   // Configuration and held resources
@@ -116,6 +120,15 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
   /// [OZSmartAccountConfig.relayerUrl] is unset on [config].
   @override
   final OZRelayerClient? relayerClient;
+
+  /// Horizon client for the creation transactions the RPC no longer holds,
+  /// built from [OZSmartAccountConfig.effectiveHorizonUrl]; `null` when that
+  /// is `null`. Released by [close].
+  ///
+  /// Not part of the public API.
+  @internal
+  @override
+  final StellarSDK? horizon;
 
   /// Optional credential-to-contract indexer client. `null` when the
   /// configuration has no explicit [OZSmartAccountConfig.indexerUrl] and
@@ -201,6 +214,11 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
   /// Connected smart-account contract address. Mutated through [_withLock].
   String? _contractId;
 
+  /// Raised by every write of the connection state, so a session restore can
+  /// tell whether the connection it started from is still the current one.
+  /// Mutated through [_withLock].
+  int _connectionGeneration = 0;
+
   /// Whether [close] has run. Idempotency guard for repeated [close]
   /// invocations and a sentinel that [disconnect] honours after teardown.
   /// Flipped inside [_withLock].
@@ -265,10 +283,7 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
     required String credentialId,
     required String contractId,
   }) async {
-    await _withLock<void>(() {
-      _credentialId = credentialId;
-      _contractId = contractId;
-    });
+    await _withLock<void>(() => _writeState(credentialId, contractId));
   }
 
   /// Updates the connected state to a headless connection bound to
@@ -282,11 +297,87 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
   /// (i.e. [isHeadless] is `true`).
   @override
   Future<void> setHeadlessConnectedState({required String contractId}) async {
-    await _withLock<void>(() {
-      _credentialId = null;
-      _contractId = contractId;
-    });
+    await _withLock<void>(() => _writeState(null, contractId));
   }
+
+  /// Removes the stored session when it names this contract, and disconnects
+  /// the kit when it is connected to this contract. Any other connection and
+  /// any other session stay untouched. A failure to remove the stored session
+  /// is dropped, so the error that led here reaches the caller.
+  @internal
+  @override
+  Future<void> dropRefusedWallet(String contractId) async {
+    final bool cleared = await _withLock<bool>(() {
+      if (_contractId != contractId) {
+        return false;
+      }
+      _writeState(null, null);
+      return true;
+    });
+    try {
+      await removeSessionIfFor(contractId);
+    } catch (_) {}
+    if (cleared) {
+      events.emit(
+        OZSmartAccountEventWalletDisconnected(contractId: contractId),
+      );
+    }
+  }
+
+  /// Removes the stored session when it names this contract.
+  @internal
+  @override
+  Future<void> removeSessionIfFor(String contractId) async {
+    // The comparison keeps the session of another wallet. A connect that saves
+    // its session between the read and the clear still loses it;
+    // smart-account-kit clears without a comparison.
+    final session = await _storage.getSession();
+    if (session?.contractId == contractId) {
+      await _storage.clearSession();
+    }
+  }
+
+  /// Ends the in-memory connection without touching storage, and emits
+  /// [OZSmartAccountEventWalletDisconnected] when a wallet was connected.
+  @internal
+  @override
+  Future<void> endConnection() async {
+    final String? endedContractId = await _withLock<String?>(() {
+      final current = _contractId;
+      _writeState(null, null);
+      return current;
+    });
+    if (endedContractId != null) {
+      events.emit(
+        OZSmartAccountEventWalletDisconnected(contractId: endedContractId),
+      );
+    }
+  }
+
+  /// The value of the connection generation, which every write of the
+  /// connection state raises.
+  @internal
+  @override
+  int get connectionGeneration => _connectionGeneration;
+
+  /// Ends the in-memory connection when it is still the connection of
+  /// [credentialId] and [contractId] at [generation], and returns whether it
+  /// ended it. Emits nothing and touches no storage.
+  @internal
+  @override
+  Future<bool> endConnectionIf({
+    required int generation,
+    required String credentialId,
+    required String contractId,
+  }) => _withLock<bool>(() {
+    if (_connectionGeneration != generation ||
+        _credentialId != credentialId ||
+        _contractId != contractId) {
+      return false;
+    }
+    _writeState(null, null);
+    return true;
+  });
 
   /// Returns the connected contract address and, for a passkey connection,
   /// the credential ID, or throws [SmartAccountWalletNotConnected] when no
@@ -300,8 +391,7 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
       final ctId = _contractId;
       if (ctId == null) {
         throw SmartAccountWalletException.notConnected(
-          details:
-              'No wallet connected. Call createWallet() or connectWallet() first.',
+          details: 'No wallet connected. Call connectWallet() first.',
         );
       }
       return OZConnectedState(credentialId: cId, contractId: ctId);
@@ -330,8 +420,7 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
         return null;
       }
       final current = _contractId;
-      _credentialId = null;
-      _contractId = null;
+      _writeState(null, null);
       return current;
     });
 
@@ -353,7 +442,7 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
   /// registered event listener.
   ///
   /// Closes the shared [sorobanServer] transport first, then the optional
-  /// [indexerClient] and [relayerClient] HTTP clients, and finally tears
+  /// [indexerClient], [relayerClient] and [horizon] HTTP clients, and finally tears
   /// down the kit's [events] subscriptions. The Soroban RPC client is
   /// released first because every manager funnels through it; the
   /// auxiliary HTTP clients are torn down afterwards. Idempotent — a
@@ -377,6 +466,7 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
       sorobanServer.close();
       await indexerClient?.close();
       await relayerClient?.close();
+      horizon?.httpClient.close();
       events.removeAllListeners();
       // Drop in-memory signing secrets (registered keypairs / Ed25519 keys).
       // Persisted wallet connections and the external-wallet adapter are left intact.
@@ -386,8 +476,10 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
 
   // Internal helpers
 
-  /// Returns the deployer keypair, resolving to the deterministic
-  /// default when [OZSmartAccountConfig.deployerKeypair] is unset.
+  /// Returns the deployer keypair, resolving to the deterministic default
+  /// when neither [OZSmartAccountConfig.deployerKeypair] nor
+  /// [OZSmartAccountConfig.deployerSigner] is set. With a deployer signer it
+  /// holds no secret.
   ///
   /// The first call resolves the deployer via
   /// [OZSmartAccountConfig.effectiveDeployer] and caches the result.
@@ -417,6 +509,14 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
   @internal
   @override
   OZStorageAdapter getStorage() => _storage;
+
+  /// Writes the connection state and raises [_connectionGeneration]. The
+  /// caller holds [_withLock].
+  void _writeState(String? credentialId, String? contractId) {
+    _credentialId = credentialId;
+    _contractId = contractId;
+    _connectionGeneration++;
+  }
 
   /// Serialises an async [body] against the kit's state-mutation tail.
   ///
@@ -484,6 +584,8 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
             ),
           );
 
+    final horizonUrl = config.effectiveHorizonUrl();
+
     final externalSigners = OZExternalSignerManager(
       networkPassphrase: config.networkPassphrase,
       walletAdapter: config.externalWallet,
@@ -497,6 +599,7 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
       indexerClient: indexerClient,
       externalSigners: externalSigners,
       sorobanServer: config.sorobanServer ?? SorobanServer(config.rpcUrl),
+      horizon: horizonUrl == null ? null : StellarSDK(horizonUrl),
     );
   }
 }

@@ -23,6 +23,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -246,35 +247,101 @@ class AndroidStorageAdapterTest {
     }
 
     @Test
-    fun get_corrupted_credential_returns_null_logged() = runBlocking {
+    fun get_corrupted_credential_returns_storage_read_failed() = runBlocking {
         val adapter = newAdapter()
         // Inject a corrupt entry directly so the parser fails.
         storage["cred_corrupt"] = "not-valid-json"
 
         val resp = call(adapter, "storage.get", mapOf("credentialId" to "corrupt"))
-        assertEquals(CapturedResponse.Success(null), resp)
         assertEquals(
-            listOf("Failed to deserialize credential corrupt: ${jsonParseError("not-valid-json")}"),
-            warningsLogged()
+            CapturedResponse.Failure(
+                "STORAGE_READ_FAILED",
+                "Storage read failed for key: credential:corrupt (corrupt entry " +
+                    "credential:corrupt: ${jsonParseError("not-valid-json")})",
+                "corrupt entry credential:corrupt: ${jsonParseError("not-valid-json")}"
+            ),
+            resp
         )
+        assertEquals(emptyList<String>(), warningsLogged())
     }
 
     @Test
-    fun get_all_skips_corrupted_credentials_logged() = runBlocking {
+    fun list_reads_return_storage_read_failed_for_corrupted_credential() = runBlocking {
         val adapter = newAdapter()
-        val good = credentialMap(id = "good")
+        val good = credentialMap(id = "good", contractId = "A")
         assertEquals(
             CapturedResponse.Success(null),
             call(adapter, "storage.save", mapOf("credential" to good))
         )
         storage["cred_corrupt"] = "not-valid-json"
 
-        val resp = call(adapter, "storage.getAll")
-        assertEquals(CapturedResponse.Success(listOf(good)), resp)
-        assertEquals(
-            listOf("Failed to deserialize credential corrupt: ${jsonParseError("not-valid-json")}"),
-            warningsLogged()
+        for ((method, args) in listOf(
+            "storage.getAll" to null,
+            "storage.getByContract" to mapOf<String, Any?>("contractId" to "A")
+        )) {
+            val resp = call(adapter, method, args)
+            assertEquals("STORAGE_READ_FAILED", (resp as CapturedResponse.Failure).code)
+            assertTrue(resp.message!!.contains("corrupt entry credential:corrupt"))
+        }
+    }
+
+    @Test
+    fun get_session_returns_expired_session_and_keeps_it() = runBlocking {
+        val adapter = newAdapter()
+        val expired = mapOf<String, Any?>(
+            "credentialId" to "c1",
+            "contractId" to "CBCD0",
+            // Above the Int range, so the values read back as Long; long past.
+            "connectedAt" to 1_000_000_000_000L,
+            "expiresAt" to 1_000_000_000_001L
         )
+        assertEquals(
+            CapturedResponse.Success(null),
+            call(adapter, "storage.saveSession", mapOf("session" to expired))
+        )
+
+        assertEquals(CapturedResponse.Success(expired), call(adapter, "storage.getSession"))
+        assertTrue(storage.containsKey("session_current"))
+    }
+
+    @Test
+    fun get_corrupted_session_returns_storage_read_failed() = runBlocking {
+        val adapter = newAdapter()
+        storage["session_current"] = "not-valid-json"
+
+        val resp = call(adapter, "storage.getSession")
+        assertEquals("STORAGE_READ_FAILED", (resp as CapturedResponse.Failure).code)
+        assertTrue(resp.message!!.contains("corrupt entry session"))
+    }
+
+    @Test
+    fun new_statuses_and_record_fields_round_trip() = runBlocking {
+        val adapter = newAdapter()
+        for (status in listOf("deployed", "occupied")) {
+            val credential = credentialMap() + mapOf(
+                "deploymentStatus" to status,
+                "contextRuleId" to 3,
+                "birthWasmHash" to "ab".repeat(32)
+            )
+            assertEquals(
+                CapturedResponse.Success(null),
+                call(adapter, "storage.save", mapOf("credential" to credential))
+            )
+            assertEquals(
+                CapturedResponse.Success(credential),
+                call(adapter, "storage.get", mapOf("credentialId" to "cred-001"))
+            )
+        }
+    }
+
+    @Test
+    fun clear_removes_undecodable_entries() = runBlocking {
+        val adapter = newAdapter()
+        storage["cred_corrupt"] = "not-valid-json"
+        storage["session_current"] = "not-valid-json"
+
+        assertEquals(CapturedResponse.Success(null), call(adapter, "storage.clear"))
+        assertEquals(emptyMap<String, String?>(), storage.toMap())
     }
 
     @Test
@@ -293,7 +360,8 @@ class AndroidStorageAdapterTest {
         assertEquals(
             CapturedResponse.Failure(
                 "STORAGE_READ_FAILED",
-                "Storage read failed for key: credential:corrupt (corrupt entry)",
+                "Storage read failed for key: credential:corrupt (corrupt entry " +
+                    "credential:corrupt: ${jsonParseError("not-valid-json")})",
                 null
             ),
             resp

@@ -37,6 +37,20 @@ enum SmartAccountErrorCode {
 
   walletNotFound(2003),
 
+  /// The smart account runs code the config does not accept.
+  walletCodeNotAccepted(2005),
+
+  /// The wallet's creation could not be verified against the configured
+  /// birth profile.
+  walletProvenanceUnverified(2006),
+
+  /// The passkey could not prove that it controls a signer of the wallet.
+  walletOwnershipUnverified(2007),
+
+  /// The indexer has not yet indexed the ledger range that holds the
+  /// wallet's creation.
+  walletIndexerBehind(2008),
+
   credentialNotFound(3001),
 
   /// A credential with the same identifier already exists.
@@ -164,6 +178,14 @@ sealed class SmartAccountException implements Exception {
         return SmartAccountWalletAlreadyExists(message, err);
       case SmartAccountErrorCode.walletNotFound:
         return SmartAccountWalletNotFound(message, err);
+      case SmartAccountErrorCode.walletCodeNotAccepted:
+        return SmartAccountWalletCodeNotAccepted(message, err);
+      case SmartAccountErrorCode.walletProvenanceUnverified:
+        return SmartAccountWalletProvenanceUnverified(message, err);
+      case SmartAccountErrorCode.walletOwnershipUnverified:
+        return SmartAccountWalletOwnershipUnverified(message, err);
+      case SmartAccountErrorCode.walletIndexerBehind:
+        return SmartAccountWalletIndexerBehind(message, err);
       case SmartAccountErrorCode.credentialNotFound:
         return SmartAccountCredentialNotFound(message, err);
       case SmartAccountErrorCode.credentialAlreadyExists:
@@ -311,6 +333,130 @@ sealed class SmartAccountWalletException extends SmartAccountException {
     String identifier, {
     Object? cause,
   }) => SmartAccountWalletNotFound('Wallet not found: $identifier', cause);
+
+  /// Creates the code identity error for a smart account whose code the config
+  /// does not accept.
+  static SmartAccountWalletCodeNotAccepted codeNotAccepted({
+    required String contractId,
+    required String? actualWasmHash,
+    required List<String> acceptedWasmHashes,
+  }) {
+    final normalizedActual = actualWasmHash?.toLowerCase();
+    final normalizedAccepted = List<String>.unmodifiable(
+      acceptedWasmHashes.map((h) => h.toLowerCase()),
+    );
+    final message = normalizedActual != null
+        ? 'Smart account $contractId runs code $normalizedActual that is not '
+              'in acceptedWasmHashes. If the account was upgraded on purpose, '
+              'add this hash to acceptedWasmHashes.'
+        : 'Smart account $contractId runs no WASM code, so it cannot match '
+              'acceptedWasmHashes.';
+    return SmartAccountWalletCodeNotAccepted._(
+      message,
+      contractId: contractId,
+      actualWasmHash: normalizedActual,
+      acceptedWasmHashes: normalizedAccepted,
+    );
+  }
+
+  /// Creates the error for a wallet whose creation could not be verified,
+  /// with the message `"Wallet <contractId> has unverified birth provenance.
+  /// <details>"`.
+  static SmartAccountWalletProvenanceUnverified provenanceUnverified({
+    required String contractId,
+    required SmartAccountWalletProvenanceReason reason,
+    required String details,
+    Object? cause,
+  }) => SmartAccountWalletProvenanceUnverified._(
+    'Wallet $contractId has unverified birth provenance. $details',
+    contractId: contractId,
+    reason: reason,
+    cause: cause,
+  );
+
+  /// Creates the error for a passkey that could not prove that it controls
+  /// a signer of the wallet [contractId]; [details] is the message.
+  static SmartAccountWalletOwnershipUnverified ownershipUnverified({
+    required String contractId,
+    required String? credentialId,
+    required String details,
+    Object? cause,
+  }) => SmartAccountWalletOwnershipUnverified._(
+    details,
+    contractId: contractId,
+    credentialId: credentialId,
+    cause: cause,
+  );
+
+  /// Creates the error for a wallet missing from an indexer answer that is
+  /// behind the latest ledger.
+  static SmartAccountWalletIndexerBehind indexerBehind({
+    required String contractId,
+    required int indexedThroughLedger,
+    required int latestLedger,
+  }) => SmartAccountWalletIndexerBehind._(
+    'Wallet $contractId is not in the indexer answer, which covers the '
+    'ledgers through $indexedThroughLedger while the latest ledger is '
+    '$latestLedger. Connect again once the indexer has caught up.',
+    contractId: contractId,
+    indexedThroughLedger: indexedThroughLedger,
+    latestLedger: latestLedger,
+  );
+}
+
+/// Why the creation of a wallet could not be verified.
+enum SmartAccountWalletProvenanceReason {
+  /// The named contract is neither at an address derived from the passkey
+  /// for an accepted deployer nor the contract of the passkey's record.
+  notDerivedAddress(isPermanent: false),
+
+  /// The wallet was created with a WASM hash outside
+  /// `acceptedBirthWasmHashes`.
+  birthBuildNotAccepted(isPermanent: false),
+
+  /// The creation contradicts the birth profile: a CreateContract (v1)
+  /// operation, or a deployer, salt or constructor that does not fit.
+  birthProfileMismatch(isPermanent: false),
+
+  /// The claimed creation transaction does not match: another hash, a
+  /// failed transaction, another ledger or WASM, or not exactly one creation
+  /// of the wallet.
+  claimMismatch(isPermanent: false),
+
+  /// The claimed transaction succeeded but creates the wallet only inside a
+  /// contract call, which its envelope cannot prove.
+  notTopLevelCreation(isPermanent: true),
+
+  /// The creation transaction from the history could not be decoded.
+  historyUndecodable(isPermanent: false),
+
+  /// No creation hash is known and no indexer is configured.
+  creationHashUnknown(isPermanent: true),
+
+  /// Neither the RPC nor Horizon holds the creation transaction.
+  creationHistoryUnavailable(isPermanent: true),
+
+  /// The indexer answer is not a valid schema-2 answer.
+  indexerMalformed(isPermanent: false),
+
+  /// The indexer answer reports reducer errors.
+  indexerReducerErrors(isPermanent: false),
+
+  /// The indexer marks the wallet's entry incomplete, or the entry lies
+  /// beyond the indexed ledgers.
+  indexerTargetIncomplete(isPermanent: false),
+
+  /// The indexer answer lists the wallet more than once.
+  indexerTargetDuplicate(isPermanent: false),
+
+  /// The wallet is missing from an indexer answer that is current.
+  indexerTargetMissing(isPermanent: true);
+
+  const SmartAccountWalletProvenanceReason({required this.isPermanent});
+
+  /// Whether a later attempt cannot verify the creation either, so the
+  /// credential's record may be deleted.
+  final bool isPermanent;
 }
 
 /// Operation requires a connected wallet, but none is connected.
@@ -332,6 +478,128 @@ final class SmartAccountWalletAlreadyExists
 final class SmartAccountWalletNotFound extends SmartAccountWalletException {
   const SmartAccountWalletNotFound(String message, [Object? cause])
     : super(SmartAccountErrorCode.walletNotFound, message, cause);
+}
+
+/// The smart account runs code that is not in `acceptedWasmHashes`, or no
+/// WASM code. An instance made by [SmartAccountException.wrapError] carries no
+/// contract ID, no hash and an empty list.
+final class SmartAccountWalletCodeNotAccepted
+    extends SmartAccountWalletException {
+  /// The refused smart account; `null` for an instance made by
+  /// [SmartAccountException.wrapError].
+  final String? contractId;
+
+  /// The WASM hash the account runs, in lowercase hex; `null` when it runs no
+  /// WASM code or the instance was made by [SmartAccountException.wrapError].
+  final String? actualWasmHash;
+
+  /// The accepted hashes the check applied, in lowercase; empty for an instance
+  /// made by [SmartAccountException.wrapError].
+  final List<String> acceptedWasmHashes;
+
+  /// Creates the error without a contract ID, a hash and a list;
+  /// [SmartAccountException.wrapError] uses it.
+  const SmartAccountWalletCodeNotAccepted(String message, [Object? cause])
+    : contractId = null,
+      actualWasmHash = null,
+      acceptedWasmHashes = const <String>[],
+      super(SmartAccountErrorCode.walletCodeNotAccepted, message, cause);
+
+  const SmartAccountWalletCodeNotAccepted._(
+    String message, {
+    required String this.contractId,
+    required this.actualWasmHash,
+    required this.acceptedWasmHashes,
+  }) : super(SmartAccountErrorCode.walletCodeNotAccepted, message);
+}
+
+/// The creation of a wallet could not be verified against the configured
+/// birth profile. An instance made by [SmartAccountException.wrapError]
+/// carries no contract ID and no reason.
+final class SmartAccountWalletProvenanceUnverified
+    extends SmartAccountWalletException {
+  /// The wallet whose creation was checked; `null` for an instance made by
+  /// [SmartAccountException.wrapError].
+  final String? contractId;
+
+  /// Why the check failed; `null` for an instance made by
+  /// [SmartAccountException.wrapError].
+  final SmartAccountWalletProvenanceReason? reason;
+
+  /// Creates the error without a contract ID and a reason;
+  /// [SmartAccountException.wrapError] uses it.
+  const SmartAccountWalletProvenanceUnverified(String message, [Object? cause])
+    : contractId = null,
+      reason = null,
+      super(SmartAccountErrorCode.walletProvenanceUnverified, message, cause);
+
+  const SmartAccountWalletProvenanceUnverified._(
+    String message, {
+    required String this.contractId,
+    required SmartAccountWalletProvenanceReason this.reason,
+    Object? cause,
+  }) : super(SmartAccountErrorCode.walletProvenanceUnverified, message, cause);
+}
+
+/// The passkey could not prove that it controls a signer of the wallet. An
+/// instance made by [SmartAccountException.wrapError] carries no contract ID
+/// and no credential ID.
+final class SmartAccountWalletOwnershipUnverified
+    extends SmartAccountWalletException {
+  /// The wallet the passkey was checked against; `null` for an instance made
+  /// by [SmartAccountException.wrapError].
+  final String? contractId;
+
+  /// The checked passkey's credential ID; `null` when no passkey was named
+  /// or for an instance made by [SmartAccountException.wrapError].
+  final String? credentialId;
+
+  /// Creates the error without a contract ID and a credential ID;
+  /// [SmartAccountException.wrapError] uses it.
+  const SmartAccountWalletOwnershipUnverified(String message, [Object? cause])
+    : contractId = null,
+      credentialId = null,
+      super(SmartAccountErrorCode.walletOwnershipUnverified, message, cause);
+
+  const SmartAccountWalletOwnershipUnverified._(
+    String message, {
+    required String this.contractId,
+    required this.credentialId,
+    Object? cause,
+  }) : super(SmartAccountErrorCode.walletOwnershipUnverified, message, cause);
+}
+
+/// The wallet is missing from an indexer answer that does not yet cover the
+/// latest ledger. An instance made by [SmartAccountException.wrapError]
+/// carries no contract ID and no ledgers.
+final class SmartAccountWalletIndexerBehind
+    extends SmartAccountWalletException {
+  /// The wallet that was looked up; `null` for an instance made by
+  /// [SmartAccountException.wrapError].
+  final String? contractId;
+
+  /// The last ledger the indexer had indexed; `null` for an instance made by
+  /// [SmartAccountException.wrapError].
+  final int? indexedThroughLedger;
+
+  /// The latest ledger of the network at the lookup; `null` for an instance
+  /// made by [SmartAccountException.wrapError].
+  final int? latestLedger;
+
+  /// Creates the error without a contract ID and ledgers;
+  /// [SmartAccountException.wrapError] uses it.
+  const SmartAccountWalletIndexerBehind(String message, [Object? cause])
+    : contractId = null,
+      indexedThroughLedger = null,
+      latestLedger = null,
+      super(SmartAccountErrorCode.walletIndexerBehind, message, cause);
+
+  const SmartAccountWalletIndexerBehind._(
+    String message, {
+    required String this.contractId,
+    required int this.indexedThroughLedger,
+    required int this.latestLedger,
+  }) : super(SmartAccountErrorCode.walletIndexerBehind, message);
 }
 
 /// Credential-related errors (3xxx range).

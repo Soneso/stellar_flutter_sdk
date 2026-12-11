@@ -20,6 +20,8 @@ import 'package:stellar_flutter_sdk/src/smartaccount/core/web/browser_webauthn_p
 import 'package:stellar_flutter_sdk/src/smartaccount/core/web_authn_provider.dart';
 import 'package:web/web.dart' as web;
 
+import '../mock_webauthn_provider.dart' show p256GeneratorPublicKey;
+
 JSObject _domException(String name, String message) {
   final obj = JSObject();
   obj.setProperty('name'.toJS, name.toJS);
@@ -150,8 +152,8 @@ JSPromise _newPromise(
 
 /// Builds a minimal, well-formed CBOR attestation object whose embedded
 /// authenticator data carries an AT-flagged COSE ES256 key with the
-/// secp256r1 generator-point coordinates. Sufficient for the 3-strategy
-/// extraction code paths to succeed.
+/// secp256r1 generator-point coordinates, read when the response has no
+/// `getPublicKey()` key.
 List<int> _validAttestationObject() {
   // secp256r1 base point coordinates (Gx, Gy):
   final gx = <int>[
@@ -903,8 +905,7 @@ void main() {
           userId: Uint8List(16),
           userName: 'alice',
         );
-        expect(result.publicKey.length, 65);
-        expect(result.publicKey[0], 0x04);
+        expect(result.publicKey, p256GeneratorPublicKey());
       },
     );
 
@@ -936,11 +937,11 @@ void main() {
     );
 
     test(
-      'test_register_falls_back_to_strategy_3_when_strategies_1_and_2_fail',
+      'test_register_refuses_a_cose_key_pattern_outside_a_cbor_attestation',
       () async {
-        // Build a malformed attestation object whose CBOR top-level
-        // structure is broken but whose embedded COSE key is still
-        // pattern-matchable by the raw-byte search.
+        // A malformed attestation object whose CBOR top-level structure is
+        // broken but whose bytes still contain a COSE key: only a CBOR map
+        // is read, so no key pattern is searched for.
         final cose = <int>[
           0xA5,
           0x01,
@@ -1035,16 +1036,53 @@ void main() {
           rpName: 'Example',
           credentialsContainer: fake.toJS(),
         );
-        final result = await provider.register(
-          challenge: Uint8List(32),
-          userId: Uint8List(16),
-          userName: 'alice',
+        await expectLater(
+          provider.register(
+            challenge: Uint8List(32),
+            userId: Uint8List(16),
+            userName: 'alice',
+          ),
+          throwsA(isA<WebAuthnRegistrationFailed>()),
         );
-        expect(result.publicKey.length, 65);
       },
     );
 
-    test('test_register_throws_when_all_three_strategies_fail', () async {
+    test(
+      'test_register_refuses_a_non_p256_spki_without_reading_the_attestation',
+      () async {
+        // One byte more than a P-256 SPKI, whose last 65 bytes are a point,
+        // beside a valid attestation object.
+        final spki = _spkiOf(<int>[0x00, ...p256GeneratorPublicKey()]);
+        final fake = _FakeCredentialsContainer(
+          createResult: _attestationCredential(
+            rawId: const <int>[1],
+            attestationObject: _validAttestationObject(),
+            spki: spki,
+          ),
+        );
+        final provider = BrowserWebAuthnProvider.withCredentialsContainer(
+          rpId: 'example.com',
+          rpName: 'Example',
+          credentialsContainer: fake.toJS(),
+        );
+        await expectLater(
+          provider.register(
+            challenge: Uint8List(32),
+            userId: Uint8List(16),
+            userName: 'alice',
+          ),
+          throwsA(
+            isA<WebAuthnRegistrationFailed>().having(
+              (e) => e.message,
+              'message',
+              contains('nor a P-256 SubjectPublicKeyInfo'),
+            ),
+          ),
+        );
+      },
+    );
+
+    test('test_register_throws_when_no_key_can_be_extracted', () async {
       final fake = _FakeCredentialsContainer(
         createResult: _attestationCredential(
           rawId: const <int>[1],
@@ -1066,7 +1104,7 @@ void main() {
           isA<WebAuthnRegistrationFailed>().having(
             (e) => e.message,
             'message',
-            contains('three extraction strategies'),
+            contains('Could not extract a valid secp256r1 public key'),
           ),
         ),
       );

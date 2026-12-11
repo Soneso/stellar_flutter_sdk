@@ -2,11 +2,13 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart' as dio;
 import 'package:meta/meta.dart';
 
+import '../../soroban/contract_address_guard.dart';
 import '../../account.dart';
 import '../../invoke_host_function_operation.dart';
 import '../../key_pair.dart';
@@ -23,11 +25,12 @@ import '../core/smart_account_utils.dart';
 import 'oz_address_strkey.dart';
 import 'oz_auth_digest_scheme.dart';
 import 'oz_base64url.dart';
+import 'oz_cancellation.dart';
 import 'oz_constants.dart';
 import 'oz_internal_pipeline_interfaces.dart';
-import 'oz_relayer_client.dart';
 import 'oz_secure_nonce.dart';
 import 'oz_smart_account_auth.dart';
+import 'oz_smart_account_config.dart';
 import 'oz_smart_account_events.dart';
 import 'oz_smart_account_signatures.dart';
 import 'oz_smart_account_types.dart';
@@ -35,6 +38,49 @@ import 'oz_storage_adapter.dart';
 import 'oz_submission_routing.dart';
 import 'oz_transaction_timeout.dart';
 import 'oz_validation.dart';
+
+/// Outcome of funding a deployed wallet, separate from its deployment.
+class OZFundWalletResult {
+  /// Constructs a funding outcome. Failed outcomes carry [error]; successful
+  /// outcomes carry the decimal XLM [amount].
+  const OZFundWalletResult({
+    required this.success,
+    this.amount,
+    this.transactionHash,
+    this.error,
+  });
+
+  /// Whether funding succeeded.
+  final bool success;
+
+  /// Decimal XLM amount, present only on success.
+  final String? amount;
+
+  /// Non-empty funding transaction hash when submission returned one.
+  final String? transactionHash;
+
+  /// Funding failure, present only on failure.
+  final SmartAccountException? error;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is OZFundWalletResult &&
+          success == other.success &&
+          amount == other.amount &&
+          transactionHash == other.transactionHash &&
+          error?.code == other.error?.code &&
+          error?.message == other.error?.message;
+
+  @override
+  int get hashCode => Object.hash(
+    success,
+    amount,
+    transactionHash,
+    error?.code,
+    error?.message,
+  );
+}
 
 /// Result of a transaction submission and polling operation.
 ///
@@ -107,8 +153,8 @@ class OZTransactionResult {
 ///
 /// When no callback is provided the SDK resolves rule IDs automatically from
 /// the connected signer and the active context rules. Provide a callback
-/// when automatic resolution fails due to ambiguity (multiple matching
-/// rules) or to bypass auto-resolution.
+/// when automatic resolution cannot choose one rule or to bypass
+/// auto-resolution.
 ///
 /// Example:
 ///
@@ -133,6 +179,20 @@ typedef OZResolveContextRuleIds =
 /// - Transaction polling and confirmation.
 /// - Testnet wallet funding via Friendbot.
 ///
+/// Methods taking a `cancelToken` end a cancelled call with
+/// [SmartAccountTransactionSubmissionFailed] (5003), with the message
+/// "Transaction submission failed: Operation cancelled" and the token's
+/// [dio.DioException] as cause, in place of a result or an [Exception]. An
+/// [Error] passes unchanged. After observing cancellation, the call starts no
+/// passkey prompt, connection, session write, credential write or deletion,
+/// or FAILED mark. Work already started may complete and is not undone;
+/// a submitted transaction stays submitted.
+///
+/// [OZSmartAccountEventTransactionSubmitted] carries the submitted hash for
+/// [transfer], [contractCall], [adminContractCall], [executeAndSubmit],
+/// [submit] and manager methods that submit. [fundWallet] emits no such event;
+/// a cancelled funding call may have funded the wallet.
+///
 /// ## Fee sponsoring
 ///
 /// When a relayer URL is configured via `config.relayerUrl`, transactions
@@ -150,6 +210,17 @@ typedef OZResolveContextRuleIds =
 ///
 /// The mode is selected automatically based on the presence of source-account
 /// credentials in the authorization entries.
+///
+/// Reads and the first simulation of every submission run from a placeholder
+/// source account, and Mode 1 needs no deployer account. A custom
+/// [OZSmartAccountConfig.deployerKeypair] sources, signs and pays the
+/// transactions sent through the RPC and in Mode 2, so its account must exist.
+/// A sign-only deployer, the shared default one or that of
+/// [OZSmartAccountConfig.deployerSigner], or a keypair without a secret
+/// never sources an envelope: a submission through the RPC, through a forced
+/// relayer while no relayer is configured, or in Mode 2 throws
+/// [SmartAccountTransactionSubmissionFailed] (5003) before any passkey or
+/// external signer is asked; through the RPC also before any network request.
 ///
 /// This class works in tandem with the smart-account kit and is exposed via
 /// `kit.transactionOperations` rather than constructed directly. The kit
@@ -191,27 +262,59 @@ class OZTransactionOperations {
   /// is the recipient address (G-address or C-address). [decimals] is the
   /// token's decimal scale used to convert [amount]; when `null` (default) it
   /// is fetched on-chain via [fetchTokenDecimals]. [forceMethod] optionally
-  /// overrides the auto-detected submission method.
+  /// overrides the auto-detected submission method. [resolveContextRuleIds]
+  /// optionally supplies a per-entry callback resolving the context rule
+  /// IDs.
   ///
   /// Throws [SmartAccountWalletNotConnected] when no wallet is connected,
   /// [SmartAccountInvalidAddress] when the recipient address is malformed,
-  /// [SmartAccountInvalidInput] when the recipient is the smart account itself,
-  /// [SmartAccountInvalidAmount] when the amount is invalid or outside the
+  /// [SmartAccountInvalidInput] when the recipient is the smart account itself
+  /// or the simulation returns an ADDRESS or ADDRESS_V2 authorization entry
+  /// for another address, [SmartAccountInvalidAmount] when the amount is invalid or outside the
   /// supported i128 range, and [SmartAccountTransactionException] /
   /// [WebAuthnException] for downstream failures.
   ///
-  /// The optional [cancelToken] can be cancelled to abort an in-flight
-  /// request. Cancellation surfaces as a [SmartAccountTransactionException] from any
-  /// network step that observes the cancellation between awaits.
+  /// The optional [cancelToken] follows the cancellation rules of
+  /// [OZTransactionOperations].
+  ///
+  /// Refuses an authorization entry of the smart account that calls a wallet
+  /// mutation function on it; use `adminContractCall` or
+  /// `multiSignerAdminContractCall` for such a call.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> transfer({
     required String tokenContract,
     required String recipient,
     required String amount,
     int? decimals,
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
     dio.CancelToken? cancelToken,
+  }) => ozEndCancelledCall(
+    cancelToken,
+    () => _transfer(
+      tokenContract: tokenContract,
+      recipient: recipient,
+      amount: amount,
+      decimals: decimals,
+      forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
+      cancelToken: cancelToken,
+    ),
+  );
+
+  Future<OZTransactionResult> _transfer({
+    required String tokenContract,
+    required String recipient,
+    required String amount,
+    required int? decimals,
+    required OZSubmissionMethod? forceMethod,
+    required OZResolveContextRuleIds? resolveContextRuleIds,
+    required dio.CancelToken? cancelToken,
   }) async {
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     final connected = await _kit.requireConnected();
 
@@ -224,14 +327,25 @@ class OZTransactionOperations {
       );
     }
 
-    final resolvedDecimals =
-        decimals ?? await fetchTokenDecimals(tokenContract);
-    final baseUnits = amountToBaseUnits(amount, decimals: resolvedDecimals);
+    // Caller errors surface before the shared-deployer refusal and before
+    // any request; without decimals the precision check follows the lookup.
+    requireContractAddress(tokenContract, fieldName: 'tokenContract');
+    if (decimals == null) requireAmountFormat(amount);
+    final givenAmount = decimals == null
+        ? null
+        : amountToI128ScVal(amount, decimals: decimals);
+    ozRequirePasskeyConnection(connected);
+
+    await ozRefuseDeployerEnvelopeSource(_kit, forceMethod);
 
     final targetArgs = <XdrSCVal>[
       XdrSCVal.forAddress(Address.forContractId(connected.contractId).toXdr()),
       _addressScVal(recipient),
-      baseUnitsToI128ScVal(baseUnits, amount: amount),
+      givenAmount ??
+          amountToI128ScVal(
+            amount,
+            decimals: await fetchTokenDecimals(tokenContract),
+          ),
     ];
 
     return contractCall(
@@ -239,6 +353,7 @@ class OZTransactionOperations {
       targetFn: 'transfer',
       targetArgs: targetArgs,
       forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
       cancelToken: cancelToken,
     );
   }
@@ -285,8 +400,8 @@ class OZTransactionOperations {
   ///
   /// Builds a host function that calls `target.targetFn(targetArgs)`. The
   /// smart account authorises the call via `require_auth` triggered by the
-  /// target contract; the matching `CallContract(target)` context rule is
-  /// used for authorization.
+  /// target contract; a matching context rule (`CallContract(target)` or
+  /// Default) is used for authorization.
   ///
   /// Use this for any external contract interaction (token approve, token
   /// transfer, DeFi protocol calls) where the smart account is the
@@ -296,10 +411,20 @@ class OZTransactionOperations {
   /// function name. [targetArgs] is the pre-encoded list of arguments
   /// (defaulting to an empty list). [forceMethod] optionally overrides the
   /// auto-detected submission method. [resolveContextRuleIds] optionally
-  /// supplies a per-entry callback resolving the context rule IDs. The
-  /// optional [cancelToken] can be cancelled to abort an in-flight
-  /// request; cancellation surfaces as a [SmartAccountTransactionException] from any
-  /// network step that observes the cancellation between awaits.
+  /// supplies a per-entry callback resolving the context rule IDs.
+  ///
+  /// The optional [cancelToken] follows the cancellation rules of
+  /// [OZTransactionOperations].
+  ///
+  /// Refuses an authorization entry of the smart account that calls a wallet
+  /// mutation function on it; use `adminContractCall` or
+  /// `multiSignerAdminContractCall` for such a call. Refuses an ADDRESS or
+  /// ADDRESS_V2 authorization entry for another address with
+  /// [SmartAccountInvalidInput].
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> contractCall({
     required String target,
     required String targetFn,
@@ -307,8 +432,81 @@ class OZTransactionOperations {
     OZSubmissionMethod? forceMethod,
     OZResolveContextRuleIds? resolveContextRuleIds,
     dio.CancelToken? cancelToken,
+  }) => ozEndCancelledCall(
+    cancelToken,
+    () => _contractCallWithIntent(
+      target: target,
+      targetFn: targetFn,
+      targetArgs: targetArgs,
+      mutationIntent: OZMutationIntent.generic,
+      forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
+      cancelToken: cancelToken,
+    ),
+  );
+
+  /// Calls [targetFn] on [target] on the admin signing path.
+  ///
+  /// Each authorization entry of the smart account may carry one call that
+  /// changes the wallet (`execute`, `upgrade`, `add_policy`, `remove_policy`,
+  /// `add_signer`, `remove_signer`, `add_context_rule`,
+  /// `remove_context_rule`, `batch_add_signer`, `update_context_rule_name`,
+  /// `update_context_rule_valid_until`), as its root and equal to this call in
+  /// target, function and arguments. The generic call methods refuse such a
+  /// call on the smart account. An `upgrade` call needs a target hash from
+  /// [OZSmartAccountConfig.acceptedWasmHashes] and the smart account as
+  /// operator. A call that changes nothing on the wallet is signed as the
+  /// generic methods sign it.
+  ///
+  /// [target] is the target contract address (C-address). [targetFn] is the
+  /// function name. [targetArgs] is the pre-encoded list of arguments
+  /// (defaulting to an empty list). [forceMethod] optionally overrides the
+  /// auto-detected submission method. [resolveContextRuleIds] optionally
+  /// supplies a per-entry callback resolving the context rule IDs.
+  ///
+  /// The optional [cancelToken] follows the cancellation rules of
+  /// [OZTransactionOperations].
+  ///
+  /// Throws [SmartAccountInvalidInput] (code 7003) when an authorization entry
+  /// of the smart account nests or repeats such a call, has such a call as its
+  /// root that differs from this call, or has an `upgrade` root without an
+  /// accepted 32-byte target hash or without the smart account as operator,
+  /// and when the simulation returns an ADDRESS or ADDRESS_V2 authorization
+  /// entry for another address.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
+  Future<OZTransactionResult> adminContractCall({
+    required String target,
+    required String targetFn,
+    List<XdrSCVal> targetArgs = const <XdrSCVal>[],
+    OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
+    dio.CancelToken? cancelToken,
+  }) => ozEndCancelledCall(
+    cancelToken,
+    () => _contractCallWithIntent(
+      target: target,
+      targetFn: targetFn,
+      targetArgs: targetArgs,
+      mutationIntent: OZMutationIntent.admin,
+      forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
+      cancelToken: cancelToken,
+    ),
+  );
+
+  Future<OZTransactionResult> _contractCallWithIntent({
+    required String target,
+    required String targetFn,
+    required List<XdrSCVal> targetArgs,
+    required OZMutationIntent mutationIntent,
+    OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
+    dio.CancelToken? cancelToken,
   }) async {
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     await _kit.requireConnected();
 
@@ -325,12 +523,13 @@ class OZTransactionOperations {
       invokeArgs,
     );
 
-    return submit(
+    return submitWithIntent(
       hostFunction: hostFunction,
       auth: const <XdrSorobanAuthorizationEntry>[],
       forceMethod: forceMethod,
       resolveContextRuleIds: resolveContextRuleIds,
       cancelToken: cancelToken,
+      mutationIntent: mutationIntent,
     );
   }
 
@@ -341,10 +540,14 @@ class OZTransactionOperations {
   ///
   /// Builds an invocation of the smart account contract that calls the
   /// target on the smart account's behalf. The smart account's authorization
-  /// rules (context rules, signers, policies) apply. The optional
-  /// [cancelToken] can be cancelled to abort an in-flight request;
-  /// cancellation surfaces as a [SmartAccountTransactionException] from any network
-  /// step that observes the cancellation between awaits.
+  /// rules (context rules, signers, policies) apply.
+  ///
+  /// The optional [cancelToken] follows the cancellation rules of
+  /// [OZTransactionOperations].
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> executeAndSubmit({
     required String target,
     required String targetFn,
@@ -352,8 +555,27 @@ class OZTransactionOperations {
     OZSubmissionMethod? forceMethod,
     OZResolveContextRuleIds? resolveContextRuleIds,
     dio.CancelToken? cancelToken,
+  }) => ozEndCancelledCall(
+    cancelToken,
+    () => _executeAndSubmit(
+      target: target,
+      targetFn: targetFn,
+      targetArgs: targetArgs,
+      forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
+      cancelToken: cancelToken,
+    ),
+  );
+
+  Future<OZTransactionResult> _executeAndSubmit({
+    required String target,
+    required String targetFn,
+    required List<XdrSCVal> targetArgs,
+    required OZSubmissionMethod? forceMethod,
+    required OZResolveContextRuleIds? resolveContextRuleIds,
+    required dio.CancelToken? cancelToken,
   }) async {
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     final connected = await _kit.requireConnected();
 
@@ -376,12 +598,13 @@ class OZTransactionOperations {
       invokeArgs,
     );
 
-    return submit(
+    return submitWithIntent(
       hostFunction: hostFunction,
       auth: const <XdrSorobanAuthorizationEntry>[],
       forceMethod: forceMethod,
       resolveContextRuleIds: resolveContextRuleIds,
       cancelToken: cancelToken,
+      mutationIntent: OZMutationIntent.admin,
     );
   }
 
@@ -406,14 +629,20 @@ class OZTransactionOperations {
   /// an External verifier, throw a [SmartAccountValidationException] before
   /// any passkey is asked.
   ///
-  /// The deployer keypair signs the transaction for direct RPC submissions
-  /// and for relayer Mode 2 (source-account auth present). It is not used
-  /// for relayer Mode 1, which lets the relayer supply its own channel
-  /// account.
+  /// Refuses an authorization entry of the smart account that calls a wallet
+  /// mutation function on it; use `adminContractCall` or
+  /// `multiSignerAdminContractCall` for such a call. Refuses an ADDRESS or
+  /// ADDRESS_V2 authorization entry for another address with
+  /// [SmartAccountInvalidInput].
   ///
-  /// The optional [cancelToken] can be cancelled to abort an in-flight
-  /// network request; on cancellation the method throws a
-  /// [SmartAccountTransactionException] wrapping a [dio.DioExceptionType.cancel].
+  /// A custom deployer keypair sources, signs and pays the transaction for
+  /// direct RPC submissions and for relayer Mode 2 (source-account auth
+  /// present). Relayer Mode 1 needs no deployer account and lets the relayer
+  /// supply its own channel account. A sign-only deployer is refused on the
+  /// other routes; see "Fee sponsoring" in [OZTransactionOperations].
+  ///
+  /// The optional [cancelToken] follows the cancellation rules of
+  /// [OZTransactionOperations].
   /// Response failures throw [SmartAccountTransactionSimulationFailed] with
   /// diagnostic data. Its reported code is a heuristic selection; see
   /// [SimulateTransactionResponse.reportedContractError] for its limits.
@@ -423,37 +652,78 @@ class OZTransactionOperations {
     OZSubmissionMethod? forceMethod,
     OZResolveContextRuleIds? resolveContextRuleIds,
     dio.CancelToken? cancelToken,
+  }) => submitWithIntent(
+    hostFunction: hostFunction,
+    auth: auth,
+    forceMethod: forceMethod,
+    resolveContextRuleIds: resolveContextRuleIds,
+    cancelToken: cancelToken,
+    mutationIntent: OZMutationIntent.generic,
+  );
+
+  /// Submits [hostFunction] with the given [mutationIntent]. [onSubmitted]
+  /// receives the transaction hash once known, before polling, and is
+  /// awaited; [onOutcome] receives what the submission learned about the
+  /// transaction.
+  @internal
+  Future<OZTransactionResult> submitWithIntent({
+    required XdrHostFunction hostFunction,
+    required List<XdrSorobanAuthorizationEntry> auth,
+    OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
+    dio.CancelToken? cancelToken,
+    required OZMutationIntent mutationIntent,
+    FutureOr<void> Function(String hash)? onSubmitted,
+    void Function(OZSubmissionOutcome outcome)? onOutcome,
+  }) => ozEndCancelledCall(
+    cancelToken,
+    () => _submitWithIntent(
+      hostFunction: hostFunction,
+      auth: auth,
+      forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
+      cancelToken: cancelToken,
+      mutationIntent: mutationIntent,
+      onSubmitted: onSubmitted,
+      onOutcome: onOutcome,
+    ),
+  );
+
+  Future<OZTransactionResult> _submitWithIntent({
+    required XdrHostFunction hostFunction,
+    required List<XdrSorobanAuthorizationEntry> auth,
+    required OZSubmissionMethod? forceMethod,
+    required OZResolveContextRuleIds? resolveContextRuleIds,
+    required dio.CancelToken? cancelToken,
+    required OZMutationIntent mutationIntent,
+    required FutureOr<void> Function(String hash)? onSubmitted,
+    required void Function(OZSubmissionOutcome outcome)? onOutcome,
   }) async {
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
+
+    // Snapshot before the first await so caller mutations cannot diverge from
+    // what the guard checks and what gets submitted.
+    final frozenHostFunction = ozCloneHostFunction(hostFunction);
 
     final connected = await _kit.requireConnected();
-    final credentialId = connected.credentialId;
     final contractId = connected.contractId;
 
     // Reject a headless connection before any decode, ceremony, or network
-    // call. A kit connected via connectToContract has no passkey credential
-    // (credentialId is null), so the single-passkey submit path cannot sign;
-    // headless operations must use the multi-signer / external-signer
-    // pipeline.
-    if (credentialId == null) {
-      throw SmartAccountValidationException.invalidInput(
-        'credentialId',
-        'This kit is connected headlessly (no passkey); use the multi-signer '
-            'pipeline with explicit selectedSigners for headless operations.',
-      );
-    }
+    // call.
+    final credentialId = ozRequirePasskeyConnection(connected);
+
+    await ozRefuseDeployerEnvelopeSource(_kit, forceMethod);
 
     final deployer = await _kit.getDeployer();
-    final deployerAccount = await _fetchAccount(deployer.accountId);
 
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     final operation = InvokeHostFunctionOperation(
-      HostFunction.fromXdr(hostFunction),
+      HostFunction.fromXdr(frozenHostFunction),
       auth: _wrapAuthEntries(auth),
     );
 
-    final initialTransaction = TransactionBuilder(deployerAccount)
+    final initialTransaction = TransactionBuilder(ozSimulationSource())
         .setMaxOperationFee(AbstractTransaction.MIN_BASE_FEE)
         .addOperation(operation)
         .addMemo(Memo.none())
@@ -465,17 +735,28 @@ class OZTransactionOperations {
     final simulation = await _simulateInitial(initialTransaction);
     final simulatedAuthEntries = _extractAuthEntries(simulation);
 
-    _checkCancellation(cancelToken);
+    final useRelayer =
+        ozResolveSubmissionMethod(_kit, forceMethod) ==
+        OZSubmissionMethod.relayer;
+    final sendsEnvelope =
+        !useRelayer || ozHasSourceAccountAuth(simulatedAuthEntries);
+    if (sendsEnvelope) await ozRequireEnvelopeSource(_kit.config, deployer);
+
+    ozCheckCancellation(cancelToken);
 
     final signedAuthEntries = await _signSimulationAuthEntries(
       simulatedAuthEntries: simulatedAuthEntries,
       contractId: contractId,
       credentialId: credentialId,
+      adminHostFunction: mutationIntent == OZMutationIntent.admin
+          ? frozenHostFunction
+          : null,
       resolveContextRuleIds: resolveContextRuleIds,
       cancelToken: cancelToken,
     );
 
     if (signedAuthEntries.isNotEmpty) {
+      ozCheckCancellation(cancelToken);
       try {
         await _kit.credentialManager.updateLastUsed(credentialId);
       } catch (_) {
@@ -490,16 +771,19 @@ class OZTransactionOperations {
       ),
     );
 
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
-    // why: rebuild against a refreshed deployer-account sequence so the
-    // re-simulated transaction reflects the latest sequence number.
-    final refreshedDeployer = await _fetchAccount(deployer.accountId);
+    // In Mode 1 the relayer submits only the host function and the auth
+    // entries, so the envelope serves the re-simulation alone; a sent envelope
+    // needs the latest sequence of the deployer account.
+    final envelopeSource = sendsEnvelope
+        ? await _fetchAccount(deployer.accountId, feePayingDeployer: true)
+        : Account(deployer.accountId, BigInt.zero);
     final signedOperation = InvokeHostFunctionOperation(
-      HostFunction.fromXdr(hostFunction),
+      HostFunction.fromXdr(frozenHostFunction),
       auth: _wrapAuthEntries(signedAuthEntries),
     );
-    final signedTransaction = TransactionBuilder(refreshedDeployer)
+    final signedTransaction = TransactionBuilder(envelopeSource)
         .setMaxOperationFee(AbstractTransaction.MIN_BASE_FEE)
         .addOperation(signedOperation)
         .addMemo(Memo.none())
@@ -511,16 +795,15 @@ class OZTransactionOperations {
     final reSimulation = await _reSimulateSigned(signedTransaction);
     _applySimulationToTransaction(signedTransaction, reSimulation);
 
-    final submissionMethod = ozResolveSubmissionMethod(_kit, forceMethod);
-    final useRelayer = submissionMethod == OZSubmissionMethod.relayer;
-
     return _submitOrRelay(
       transaction: signedTransaction,
-      hostFunction: hostFunction,
+      hostFunction: frozenHostFunction,
       signedAuthEntries: signedAuthEntries,
       signer: deployer,
       useRelayer: useRelayer,
       cancelToken: cancelToken,
+      onSubmitted: onSubmitted,
+      onOutcome: onOutcome,
     );
   }
 
@@ -594,8 +877,9 @@ class OZTransactionOperations {
   }
 
   /// Signs every auth entry that points at the connected smart account
-  /// contract. Source-account, void, or non-matching entries pass through
-  /// unchanged.
+  /// contract. Source-account entries pass through unchanged; an ADDRESS or
+  /// ADDRESS_V2 entry for another address throws [SmartAccountInvalidInput]
+  /// before any passkey is asked.
   ///
   /// why: validates the signers the smart account entries add, reads the
   /// wallet's code and the latest ledger, and fetches the active
@@ -606,6 +890,7 @@ class OZTransactionOperations {
     required List<XdrSorobanAuthorizationEntry> simulatedAuthEntries,
     required String contractId,
     required String credentialId,
+    required XdrHostFunction? adminHostFunction,
     required OZResolveContextRuleIds? resolveContextRuleIds,
     required dio.CancelToken? cancelToken,
   }) async {
@@ -617,8 +902,11 @@ class OZTransactionOperations {
       _kit,
       contractId,
       simulatedAuthEntries,
+      adminHostFunction,
     );
     final expiration = signingState.expirationLedger;
+
+    _requireOwnAddressEntries(simulatedAuthEntries, contractId);
 
     final contextRules = await _kit.contextRuleManager.listContextRules();
 
@@ -628,7 +916,7 @@ class OZTransactionOperations {
       entryIndex < simulatedAuthEntries.length;
       entryIndex++
     ) {
-      _checkCancellation(cancelToken);
+      ozCheckCancellation(cancelToken);
       final entry = simulatedAuthEntries[entryIndex];
 
       // Pass SOURCE_ACCOUNT entries through unchanged.
@@ -660,13 +948,6 @@ class OZTransactionOperations {
           'Unrecognised credential arm '
           '${entry.credentials.discriminant} in auth entry; cannot sign.',
         );
-      }
-
-      final entryAddress = OZAddressStrKey.fromXdr(addressCreds.address);
-      if (entryAddress != contractId) {
-        // Auth entry does not point at our smart account — pass through.
-        signed.add(entry);
-        continue;
       }
 
       final webauthnProvider = _kit.config.webauthnProvider;
@@ -709,12 +990,19 @@ class OZTransactionOperations {
 
       final List<int> resolvedContextRuleIds;
       if (resolveContextRuleIds != null) {
-        resolvedContextRuleIds = await resolveContextRuleIds(entry, entryIndex);
+        // Pass a copy so callback mutations cannot alter the signed entry.
+        resolvedContextRuleIds = await resolveContextRuleIds(
+          ozCloneAuthEntry(entry),
+          entryIndex,
+        );
       } else {
         resolvedContextRuleIds = await _kit.contextRuleManager
-            .resolveContextRuleIdsForEntry(entry, <OZSmartAccountSigner>[
-              signer,
-            ], contextRules);
+            .resolveContextRuleIdsForEntry(
+              entry,
+              <OZSmartAccountSigner>[signer],
+              contextRules,
+              latestLedger: signingState.latestLedger,
+            );
       }
 
       // ozPrepareSigningOperation reads the scheme whenever an entry belongs
@@ -727,6 +1015,7 @@ class OZTransactionOperations {
         signingState.authDigestScheme!,
       )).authDigest;
 
+      ozCheckCancellation(cancelToken);
       final authResult = await webauthnProvider.authenticate(
         challenge: authDigest,
         allowCredentials: <WebAuthnAllowCredential>[
@@ -779,6 +1068,9 @@ class OZTransactionOperations {
   /// signature and applied them to the auth entries. Re-simulation has
   /// already been performed by the caller; this method only applies the
   /// re-simulation result, signs the envelope when required, and submits.
+  /// [onSubmitted] receives the transaction hash once known, before
+  /// polling, and is awaited; [onOutcome] receives what the submission
+  /// learned about the transaction.
   @internal
   Future<OZTransactionResult> submitMultiSignerTransaction({
     required XdrHostFunction hostFunction,
@@ -786,6 +1078,8 @@ class OZTransactionOperations {
     required Transaction signedTransaction,
     required SimulateTransactionResponse simulation,
     OZSubmissionMethod? forceMethod,
+    FutureOr<void> Function(String hash)? onSubmitted,
+    void Function(OZSubmissionOutcome outcome)? onOutcome,
   }) async {
     final deployer = await _kit.getDeployer();
     _applySimulationToTransaction(signedTransaction, simulation);
@@ -800,6 +1094,8 @@ class OZTransactionOperations {
       signedAuthEntries: signedAuthEntries,
       signer: deployer,
       useRelayer: useRelayer,
+      onSubmitted: onSubmitted,
+      onOutcome: onOutcome,
     );
   }
 
@@ -814,14 +1110,11 @@ class OZTransactionOperations {
   Future<XdrSCVal> simulateAndExtractResult(
     XdrHostFunction hostFunction,
   ) async {
-    final deployer = await _kit.getDeployer();
-    final deployerAccount = await _fetchAccount(deployer.accountId);
-
     final operation = InvokeHostFunctionOperation(
       HostFunction.fromXdr(hostFunction),
       auth: const <SorobanAuthorizationEntry>[],
     );
-    final transaction = TransactionBuilder(deployerAccount)
+    final transaction = TransactionBuilder(ozSimulationSource())
         .setMaxOperationFee(AbstractTransaction.MIN_BASE_FEE)
         .addOperation(operation)
         .addMemo(Memo.none())
@@ -875,20 +1168,23 @@ class OZTransactionOperations {
   /// Creates a temporary Stellar keypair, funds it through Friendbot, then
   /// transfers the temporary account's balance (minus a small reserve) to
   /// the smart account via the supplied SEP-41 native-token contract.
-  /// Supports relayer fee sponsoring by converting source-account auth
-  /// entries on the transfer to address credentials carrying the temp
-  /// account's address and signed by the temp keypair;
-  /// [OZSmartAccountConfig.useUpgradedAuth] selects the ADDRESS_V2 or the
-  /// legacy ADDRESS arm.
+  /// Converts source-account auth entries on the transfer to address
+  /// credentials carrying the temp account's address and signed by the temp
+  /// keypair; [OZSmartAccountConfig.useUpgradedAuth] selects the ADDRESS_V2
+  /// or the legacy ADDRESS arm.
+  ///
+  /// The transfer goes through the RPC with the temporary account as source
+  /// and fee payer, also when a relayer is configured, because a relayer
+  /// sponsors only calls from wallet contracts; [forceMethod] overrides the
+  /// route.
   ///
   /// Returns the funded amount as a decimal XLM string. Throws
   /// [SmartAccountTransactionException] when Friendbot funding, balance lookup, or
-  /// submission fails. Only valid on testnet — Friendbot is testnet-only.
+  /// submission fails. Throws [SmartAccountTransactionSubmissionFailed] before
+  /// any request when the kit's network passphrase is not the testnet one.
   ///
-  /// The optional [cancelToken] can be cancelled to abort the operation;
-  /// cancellation is observed before/after each major awaitable step,
-  /// including the Soroban RPC account-visibility poll that follows
-  /// Friendbot funding (see [waitForAccountVisibleToRpc]).
+  /// The optional [cancelToken] follows the cancellation rules of
+  /// [OZTransactionOperations].
   /// Response failures throw [SmartAccountTransactionSimulationFailed] with
   /// diagnostic data. Its reported code is a heuristic selection; see
   /// [SimulateTransactionResponse.reportedContractError] for its limits.
@@ -896,10 +1192,69 @@ class OZTransactionOperations {
     required String nativeTokenContract,
     OZSubmissionMethod? forceMethod,
     dio.CancelToken? cancelToken,
+  }) => ozEndCancelledCall(cancelToken, () async {
+    final result = await _fundWallet(
+      nativeTokenContract: nativeTokenContract,
+      forceMethod: forceMethod,
+      cancelToken: cancelToken,
+    );
+    if (!result.success) throw result.error!;
+    return result.amount!;
+  });
+
+  /// Preserves SDK funding errors and wraps other causes with submission code 5003.
+  @internal
+  static SmartAccountException fundingError(Object cause) =>
+      cause is SmartAccountException
+      ? cause
+      : SmartAccountTransactionException.submissionFailed(
+          'Wallet funding failed: $cause',
+          cause: cause,
+        );
+
+  /// Funds a wallet while retaining the submission hash on failure.
+  @internal
+  Future<OZFundWalletResult> fundWalletWithResult({
+    required String nativeTokenContract,
+    OZSubmissionMethod? forceMethod,
+    dio.CancelToken? cancelToken,
   }) async {
-    _checkCancellation(cancelToken);
+    String? transactionHash;
+    try {
+      final result = await _fundWallet(
+        nativeTokenContract: nativeTokenContract,
+        forceMethod: forceMethod,
+        cancelToken: cancelToken,
+        onSubmitted: (hash) => transactionHash = hash,
+      );
+      ozCheckCancellation(cancelToken);
+      return result;
+    } catch (e) {
+      ozCheckCancellation(cancelToken, e);
+      return OZFundWalletResult(
+        success: false,
+        transactionHash: transactionHash,
+        error: fundingError(e),
+      );
+    }
+  }
+
+  Future<OZFundWalletResult> _fundWallet({
+    required String nativeTokenContract,
+    required OZSubmissionMethod? forceMethod,
+    required dio.CancelToken? cancelToken,
+    void Function(String)? onSubmitted,
+  }) async {
+    ozCheckCancellation(cancelToken);
 
     final connected = await _kit.requireConnected();
+
+    // Friendbot creates the temporary account on testnet only.
+    if (_kit.config.networkPassphrase != Network.TESTNET.networkPassphrase) {
+      throw SmartAccountTransactionException.submissionFailed(
+        'fundWallet only works on testnet',
+      );
+    }
 
     requireContractAddress(
       nativeTokenContract,
@@ -908,7 +1263,7 @@ class OZTransactionOperations {
 
     final tempKeypair = KeyPair.random();
 
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     final funded = await FriendBot.fundTestAccount(tempKeypair.accountId);
     if (!funded) {
@@ -1018,7 +1373,16 @@ class OZTransactionOperations {
     }
     final expirationLedger = ledgerSeq + Util.ledgersPerHour;
 
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
+
+    // Check credential addresses and refuse wallet mutations before
+    // _convertAndSignAuthEntries signs with the temporary key.
+    await ozValidateSigningAuthEntries(
+      _kit.config,
+      connected.contractId,
+      simulatedAuthEntries,
+      null,
+    );
 
     final signedAuthEntries = await _convertAndSignAuthEntries(
       authEntries: simulatedAuthEntries,
@@ -1065,8 +1429,10 @@ class OZTransactionOperations {
 
     _applySimulationToTransaction(signedTransaction, reSimulation);
 
-    final submissionMethod = ozResolveSubmissionMethod(_kit, forceMethod);
-    final useRelayer = submissionMethod == OZSubmissionMethod.relayer;
+    // A relayer sponsors only calls from wallet contracts and refuses this
+    // transfer from a classic account, so the temporary account pays its own
+    // fee through the RPC unless the caller forces the relayer.
+    final useRelayer = forceMethod == OZSubmissionMethod.relayer;
 
     final result = await _submitOrRelay(
       transaction: signedTransaction,
@@ -1076,19 +1442,28 @@ class OZTransactionOperations {
       useRelayer: useRelayer,
       emitEvents: false,
       cancelToken: cancelToken,
+      onSubmitted: onSubmitted,
     );
 
     if (!result.success) {
-      throw SmartAccountTransactionException.submissionFailed(
-        'Funding transaction failed: ${result.error ?? 'unknown error'}',
+      return OZFundWalletResult(
+        success: false,
+        transactionHash: result.hash?.isNotEmpty == true ? result.hash : null,
+        error: SmartAccountTransactionException.submissionFailed(
+          'Funding transaction failed: ${result.error ?? 'unknown error'}',
+        ),
       );
     }
 
-    return _formatXlmString(transferStroops);
+    return OZFundWalletResult(
+      success: true,
+      amount: _formatXlmString(transferStroops),
+      transactionHash: result.hash?.isNotEmpty == true ? result.hash : null,
+    );
   }
 
   /// Sleeps for [duration] while observing [cancelToken]. Throws via
-  /// [_checkCancellation] when the wait races a cancellation.
+  /// [ozCheckCancellation] when the wait races a cancellation.
   Future<void> _cancellableDelay(
     Duration duration,
     dio.CancelToken? cancelToken,
@@ -1101,14 +1476,14 @@ class OZTransactionOperations {
     // promptly without spinning the event loop hot.
     final end = DateTime.now().add(duration);
     while (DateTime.now().isBefore(end)) {
-      _checkCancellation(cancelToken);
+      ozCheckCancellation(cancelToken);
       final remaining = end.difference(DateTime.now());
       final step = remaining < const Duration(milliseconds: 100)
           ? remaining
           : const Duration(milliseconds: 100);
       await Future<void>.delayed(step);
     }
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
   }
 
   // Private helpers
@@ -1191,7 +1566,7 @@ class OZTransactionOperations {
               XdrSorobanCredentialsType.SOROBAN_CREDENTIALS_ADDRESS ||
           entry.credentials.discriminant ==
               XdrSorobanCredentialsType.SOROBAN_CREDENTIALS_ADDRESS_V2) {
-        final entryCopy = _cloneAuthEntry(entry);
+        final entryCopy = ozCloneAuthEntry(entry);
         final credentials = _innerAddressCredentialsXdr(entryCopy.credentials);
         if (credentials == null) {
           throw SmartAccountTransactionException.signingFailed(
@@ -1255,20 +1630,6 @@ class OZTransactionOperations {
     return result;
   }
 
-  /// Returns `true` when relayer Mode 2 (signed transaction XDR) is required
-  /// for the given auth-entry set. Mode 2 is required whenever any entry
-  /// carries source-account credentials, because the relayer needs a
-  /// fully-signed envelope to fee-bump in that case.
-  bool _shouldUseRelayerMode2(List<XdrSorobanAuthorizationEntry> authEntries) {
-    for (final entry in authEntries) {
-      if (entry.credentials.discriminant ==
-          XdrSorobanCredentialsType.SOROBAN_CREDENTIALS_SOURCE_ACCOUNT) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   /// Discovers a WebAuthn signer's keyData by walking the on-chain context
   /// rules. Used when the credential is not in local storage (for example
   /// cross-device passkeys, or when the credential cache has been wiped).
@@ -1316,8 +1677,15 @@ class OZTransactionOperations {
   /// Submits or relays the fully-assembled transaction.
   ///
   /// Signs the envelope when the path requires it (direct RPC submission
-  /// always; relayer Mode 2 when source-account auth is present). Polls for
+  /// always; relayer Mode 2 when source-account auth is present) and refuses
+  /// to sign it with a deployer [ozRequireEnvelopeSource] refuses. Polls for
   /// confirmation on the RPC path and after Mode 1 relayer submission.
+  ///
+  /// [onSubmitted] receives the transaction hash once known, before
+  /// polling, and is awaited: the hash of a signed envelope before it is
+  /// sent, and a relayer's hash when it differs. [onOutcome] receives what
+  /// the submission learned about the transaction before it returns or
+  /// throws; an error before sending reports none.
   Future<OZTransactionResult> _submitOrRelay({
     required Transaction transaction,
     required XdrHostFunction hostFunction,
@@ -1326,14 +1694,22 @@ class OZTransactionOperations {
     required bool useRelayer,
     bool emitEvents = true,
     dio.CancelToken? cancelToken,
+    FutureOr<void> Function(String hash)? onSubmitted,
+    void Function(OZSubmissionOutcome outcome)? onOutcome,
   }) async {
-    final hasSourceAuth = _shouldUseRelayerMode2(signedAuthEntries);
+    final hasSourceAuth = ozHasSourceAccountAuth(signedAuthEntries);
 
+    // The hash of a signed envelope is known before it is sent, so an
+    // uncertain send can still be looked up later.
+    String? builtHash;
     if (!useRelayer || hasSourceAuth) {
-      transaction.sign(signer, Network(_kit.config.networkPassphrase));
+      await ozRequireEnvelopeSource(_kit.config, signer);
+      final network = Network(_kit.config.networkPassphrase);
+      transaction.sign(signer, network);
+      builtHash = Util.bytesToHex(transaction.hash(network));
     }
 
-    _checkCancellation(cancelToken);
+    ozCheckCancellation(cancelToken);
 
     if (useRelayer) {
       final relayer = _kit.relayerClient;
@@ -1343,114 +1719,143 @@ class OZTransactionOperations {
         );
       }
 
-      final OZRelayerResponse relayerResponse;
-      if (hasSourceAuth) {
-        relayerResponse = await relayer.sendXdr(
-          transaction.toEnvelopeXdr(),
-          cancelToken: cancelToken,
-        );
-      } else {
-        relayerResponse = await relayer.send(
-          hostFunction,
-          signedAuthEntries,
-          cancelToken: cancelToken,
-        );
-      }
+      if (builtHash != null) await onSubmitted?.call(builtHash);
+      final sent = hasSourceAuth
+          ? await relayer.sendXdrClassified(
+              transaction.toEnvelopeXdr(),
+              cancelToken: cancelToken,
+            )
+          : await relayer.sendClassified(
+              hostFunction,
+              signedAuthEntries,
+              cancelToken: cancelToken,
+            );
+      final relayerResponse = sent.response;
+      final relayedHash = relayerResponse.hash;
+      final reportedHash = relayedHash != null && relayedHash.isNotEmpty
+          ? relayedHash
+          : null;
 
-      if (emitEvents && relayerResponse.hash != null) {
+      if (reportedHash != null && reportedHash != builtHash) {
+        await onSubmitted?.call(reportedHash);
+      }
+      if (emitEvents && reportedHash != null) {
         _kit.events.emit(
           OZSmartAccountEventTransactionSubmitted(
-            hash: relayerResponse.hash!,
+            hash: reportedHash,
             success: relayerResponse.success,
           ),
         );
       }
 
-      if (relayerResponse.success && relayerResponse.hash != null) {
-        return _pollForConfirmation(relayerResponse.hash!, cancelToken);
+      if (relayerResponse.success && reportedHash != null) {
+        return _pollForConfirmation(reportedHash, cancelToken, onOutcome);
       }
+      final error = relayerResponse.error ?? 'Relayer submission failed';
+      final failure = SmartAccountTransactionException.submissionFailed(error);
+      onOutcome?.call(
+        sent.uncertain || relayerResponse.success
+            ? OZSubmissionUncertain(reportedHash ?? builtHash, failure)
+            : OZSubmissionNotSent(failure),
+      );
       return OZTransactionResult(
         success: false,
-        hash: relayerResponse.hash,
-        error: relayerResponse.error ?? 'Relayer submission failed',
+        hash: reportedHash ?? builtHash,
+        error: error,
       );
     }
 
     // RPC path
+    await onSubmitted?.call(builtHash!);
     final SendTransactionResponse sendResult;
     try {
       sendResult = await _kit.sorobanServer.sendTransaction(transaction);
     } catch (e) {
-      throw SmartAccountTransactionException.submissionFailed(
+      final failure = SmartAccountTransactionException.submissionFailed(
         'Failed to send transaction: $e',
         cause: e,
       );
+      onOutcome?.call(OZSubmissionUncertain(builtHash, failure));
+      throw failure;
     }
 
+    final sentHash = sendResult.hash;
+    if (sentHash != null && sentHash.isNotEmpty && sentHash != builtHash) {
+      await onSubmitted?.call(sentHash);
+    }
     final status = sendResult.status;
-    if (status == SendTransactionResponse.STATUS_ERROR) {
-      return OZTransactionResult(
-        success: false,
-        hash: sendResult.hash ?? '',
-        error: sendResult.errorResultXdr ?? 'Transaction rejected by network',
+    if (status == SendTransactionResponse.STATUS_ERROR ||
+        status == SendTransactionResponse.STATUS_TRY_AGAIN_LATER) {
+      final error = status == SendTransactionResponse.STATUS_ERROR
+          ? sendResult.errorResultXdr ?? 'Transaction rejected by network'
+          : 'Network is congested. Try again later.';
+      onOutcome?.call(
+        OZSubmissionNotSent(
+          SmartAccountTransactionException.submissionFailed(error),
+        ),
       );
-    }
-    if (status == SendTransactionResponse.STATUS_TRY_AGAIN_LATER) {
       return OZTransactionResult(
         success: false,
         hash: sendResult.hash ?? '',
-        error: 'Network is congested. Try again later.',
+        error: error,
       );
     }
 
-    final hash = sendResult.hash;
-    if (hash == null) {
-      throw SmartAccountTransactionException.submissionFailed(
+    if (sentHash == null || sentHash.isEmpty) {
+      final failure = SmartAccountTransactionException.submissionFailed(
         'No transaction hash returned from send result',
       );
+      onOutcome?.call(OZSubmissionUncertain(builtHash, failure));
+      throw failure;
     }
 
     if (emitEvents) {
       _kit.events.emit(
-        OZSmartAccountEventTransactionSubmitted(hash: hash, success: true),
+        OZSmartAccountEventTransactionSubmitted(hash: sentHash, success: true),
       );
     }
-    return _pollForConfirmation(hash, cancelToken);
+    return _pollForConfirmation(sentHash, cancelToken, onOutcome);
   }
 
   /// Polls Soroban RPC for transaction confirmation using the SDK's built-in
   /// poll loop. Uses 30 attempts at 3-second intervals (90-second budget)
   /// to absorb ledger-close jitter and network congestion. Cancellation is
-  /// observed each time the sleep strategy fires.
+  /// observed each time the sleep strategy fires. [onOutcome] receives the
+  /// outcome before it returns or throws.
   Future<OZTransactionResult> _pollForConfirmation(
-    String hash, [
+    String hash,
     dio.CancelToken? cancelToken,
-  ]) async {
+    void Function(OZSubmissionOutcome outcome)? onOutcome,
+  ) async {
     final GetTransactionResponse response;
     try {
       response = await _kit.sorobanServer.pollTransaction(
         hash,
         maxAttempts: 30,
         sleepStrategy: (_) {
-          _checkCancellation(cancelToken);
+          ozCheckCancellation(cancelToken);
           return const Duration(seconds: 3);
         },
       );
     } catch (e) {
-      throw SmartAccountTransactionException.submissionFailed(
+      final failure = SmartAccountTransactionException.submissionFailed(
         'Failed to poll for transaction confirmation: $e',
         cause: e,
       );
+      onOutcome?.call(OZSubmissionUncertain(hash, failure));
+      throw failure;
     }
 
     switch (response.status) {
       case GetTransactionResponse.STATUS_SUCCESS:
+        onOutcome?.call(OZSubmissionKnown(hash, response));
         return OZTransactionResult(
           success: true,
           hash: hash,
           ledger: response.ledger,
         );
       case GetTransactionResponse.STATUS_FAILED:
+        onOutcome?.call(OZSubmissionKnown(hash, response));
         return OZTransactionResult(
           success: false,
           hash: hash,
@@ -1458,11 +1863,14 @@ class OZTransactionOperations {
           error: response.resultXdr ?? 'Transaction failed on-chain',
         );
       default:
-        return OZTransactionResult(
-          success: false,
-          hash: hash,
-          error: 'Transaction not confirmed after 30 polling attempts',
+        const error = 'Transaction not confirmed after 30 polling attempts';
+        onOutcome?.call(
+          OZSubmissionUncertain(
+            hash,
+            SmartAccountTransactionException.timeout(details: error),
+          ),
         );
+        return OZTransactionResult(success: false, hash: hash, error: error);
     }
   }
 
@@ -1475,19 +1883,6 @@ class OZTransactionOperations {
   /// and this single-signer pipeline draw nonces from the exact same
   /// generator; see [OZSecureNonce] for the implementation rationale.
   XdrInt64 _generateNonce() => OZSecureNonce.generate();
-
-  /// Throws a [SmartAccountTransactionException] when [cancelToken] has been
-  /// cancelled. Called between long-running awaits in the pipeline so
-  /// callers can abort in flight even when the wrapped network calls
-  /// themselves don't expose cancellation.
-  void _checkCancellation(dio.CancelToken? cancelToken) {
-    if (cancelToken != null && cancelToken.isCancelled) {
-      throw SmartAccountTransactionException.submissionFailed(
-        'Operation cancelled',
-        cause: cancelToken.cancelError,
-      );
-    }
-  }
 
   /// Polls the Soroban RPC until the account identified by [accountId] is
   /// visible as a classic account ledger entry, then returns.
@@ -1532,7 +1927,7 @@ class OZTransactionOperations {
     final deadline = DateTime.now().add(timeout);
     Object? lastError;
     while (true) {
-      _checkCancellation(cancelToken);
+      ozCheckCancellation(cancelToken);
       try {
         final account = await _kit.sorobanServer.getAccount(accountId);
         if (account != null) {
@@ -1558,7 +1953,7 @@ class OZTransactionOperations {
         : '${timeout.inMilliseconds}ms';
     throw SmartAccountTransactionException.timeout(
       details:
-          'Funding account $accountId not visible to the Soroban RPC '
+          'Funding account ${keyForMessage(accountId)} not visible to the Soroban RPC '
           'within $timeoutLabel after Friendbot funding; testnet propagation '
           'may be delayed. Retry shortly.',
       cause: lastError,
@@ -1567,8 +1962,12 @@ class OZTransactionOperations {
 
   /// Fetches an account from Soroban RPC, throwing
   /// [SmartAccountTransactionException.submissionFailed] when the account is not found
-  /// or when the RPC call fails.
-  Future<Account> _fetchAccount(String accountId) async {
+  /// or when the RPC call fails. A missing [feePayingDeployer] account fails
+  /// with the [ozFeePayingAccountMissing] text.
+  Future<Account> _fetchAccount(
+    String accountId, {
+    bool feePayingDeployer = false,
+  }) async {
     final Account? account;
     try {
       account = await _kit.sorobanServer.getAccount(accountId);
@@ -1579,16 +1978,18 @@ class OZTransactionOperations {
       );
     }
     if (account == null) {
-      throw SmartAccountTransactionException.submissionFailed(
-        'Account not found: $accountId',
-      );
+      throw feePayingDeployer
+          ? ozFeePayingAccountMissing(accountId)
+          : SmartAccountTransactionException.submissionFailed(
+              'Account not found: $accountId',
+            );
     }
     return account;
   }
 
-  /// Sets the Soroban transaction data and the auth entries of [simulation]
-  /// on [transaction] and adds its minimum resource fee to the transaction
-  /// fee, each only when the simulation holds it.
+  /// Sets the Soroban transaction data of [simulation] on [transaction] and
+  /// adds its minimum resource fee to the transaction fee, each only when the
+  /// simulation holds it.
   void _applySimulationToTransaction(
     Transaction transaction,
     SimulateTransactionResponse simulation,
@@ -1601,11 +2002,6 @@ class OZTransactionOperations {
     final minResourceFee = simulation.minResourceFee;
     if (minResourceFee != null) {
       transaction.addResourceFee(minResourceFee);
-    }
-
-    final sorobanAuth = simulation.getSorobanAuth();
-    if (sorobanAuth != null) {
-      transaction.setSorobanAuth(sorobanAuth);
     }
   }
 
@@ -1703,17 +2099,6 @@ class OZTransactionOperations {
     return out;
   }
 
-  /// Round-trips an auth entry through XDR so the cloned copy can be safely
-  /// mutated without touching the original.
-  XdrSorobanAuthorizationEntry _cloneAuthEntry(
-    XdrSorobanAuthorizationEntry entry,
-  ) {
-    final stream = XdrDataOutputStream();
-    XdrSorobanAuthorizationEntry.encode(stream, entry);
-    final bytes = Uint8List.fromList(stream.bytes);
-    return XdrSorobanAuthorizationEntry.decode(XdrDataInputStream(bytes));
-  }
-
   /// Round-trips a soroban authorized invocation through XDR so the source
   /// account → address-credential conversion path can substitute the
   /// credentials without sharing structural state with the original entry.
@@ -1724,6 +2109,34 @@ class OZTransactionOperations {
     XdrSorobanAuthorizedInvocation.encode(stream, invocation);
     final bytes = Uint8List.fromList(stream.bytes);
     return XdrSorobanAuthorizedInvocation.decode(XdrDataInputStream(bytes));
+  }
+
+  /// Throws [SmartAccountInvalidInput] when an ADDRESS or ADDRESS_V2 entry of
+  /// [authEntries] is for an address other than the connected smart account
+  /// [contractId]: the single-signer path signs only the wallet's own
+  /// entries. ADDRESS_WITH_DELEGATES entries keep their signing refusal in
+  /// the signing loop.
+  static void _requireOwnAddressEntries(
+    List<XdrSorobanAuthorizationEntry> authEntries,
+    String contractId,
+  ) {
+    for (final entry in authEntries) {
+      final XdrSorobanAddressCredentials? credentials;
+      switch (entry.credentials.discriminant) {
+        case XdrSorobanCredentialsType.SOROBAN_CREDENTIALS_ADDRESS:
+          credentials = entry.credentials.address;
+        case XdrSorobanCredentialsType.SOROBAN_CREDENTIALS_ADDRESS_V2:
+          credentials = entry.credentials.addressV2;
+        default:
+          continue;
+      }
+      if (credentials != null &&
+          OZAddressStrKey.fromXdr(credentials.address) != contractId) {
+        throw const SmartAccountInvalidInput(
+          'The authorization entry is not for the connected smart account',
+        );
+      }
+    }
   }
 
   /// Returns the inner [XdrSorobanAddressCredentials] for ADDRESS or
@@ -1800,21 +2213,7 @@ class OZTransactionOperations {
       );
     }
 
-    final trimmed = amount.trim();
-    if (trimmed.isEmpty) {
-      throw SmartAccountValidationException.invalidAmount(
-        amount,
-        reason: 'Amount must not be empty',
-      );
-    }
-
-    if (!RegExp(r'^[0-9]+(\.[0-9]+)?$').hasMatch(trimmed)) {
-      throw SmartAccountValidationException.invalidAmount(
-        amount,
-        reason: 'Amount must be a positive decimal number',
-      );
-    }
-
+    final trimmed = _requireDecimalNumber(amount);
     final parts = trimmed.split('.');
     final wholePart = parts[0];
     final fractionPart = parts.length > 1 ? parts[1] : '';
@@ -1837,6 +2236,50 @@ class OZTransactionOperations {
     }
     return baseUnits;
   }
+
+  /// Checks [amount] as far as the token decimals are not needed: a decimal
+  /// number in the shape [amountToBaseUnits] accepts, greater than zero.
+  ///
+  /// Throws [SmartAccountInvalidAmount] when [amount] is invalid.
+  @internal
+  static void requireAmountFormat(String amount) {
+    if (!_requireDecimalNumber(amount).contains(RegExp('[1-9]'))) {
+      throw SmartAccountValidationException.invalidAmount(
+        amount,
+        reason: 'Amount must be greater than zero',
+      );
+    }
+  }
+
+  /// Returns the trimmed [amount] when it is a non-empty decimal number of
+  /// the shape `^[0-9]+(\.[0-9]+)?$`, and throws [SmartAccountInvalidAmount]
+  /// otherwise.
+  static String _requireDecimalNumber(String amount) {
+    final trimmed = amount.trim();
+    if (trimmed.isEmpty) {
+      throw SmartAccountValidationException.invalidAmount(
+        amount,
+        reason: 'Amount must not be empty',
+      );
+    }
+
+    if (!RegExp(r'^[0-9]+(\.[0-9]+)?$').hasMatch(trimmed)) {
+      throw SmartAccountValidationException.invalidAmount(
+        amount,
+        reason: 'Amount must be a positive decimal number',
+      );
+    }
+    return trimmed;
+  }
+
+  /// Converts [amount] with [decimals] through [amountToBaseUnits] and
+  /// encodes it as an i128 [XdrSCVal] through [baseUnitsToI128ScVal].
+  @internal
+  static XdrSCVal amountToI128ScVal(String amount, {required int decimals}) =>
+      baseUnitsToI128ScVal(
+        amountToBaseUnits(amount, decimals: decimals),
+        amount: amount,
+      );
 
   /// Encodes a [baseUnits] value as an i128 [XdrSCVal], surfacing an
   /// out-of-range value as a tagged validation error.

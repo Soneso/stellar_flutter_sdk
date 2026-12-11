@@ -2,10 +2,14 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
+import 'dart:async';
+
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_internal_pipeline_interfaces.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_multi_signer_manager.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_smart_account_types.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_submission_routing.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_transaction_operations.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_validation.dart';
 import 'package:stellar_flutter_sdk/src/xdr/xdr.dart';
 
 /// Recording mock of [OZMultiSignerManager] used by manager tests to
@@ -41,6 +45,11 @@ class MockOZMultiSignerManager extends OZMultiSignerManager {
   OZTransactionResult? Function(SubmitWithMultipleSignersInvocation invocation)?
   submitWithMultipleSignersOverride;
 
+  /// Awaited before a submission answers: it may report what the submission
+  /// learned through the invocation's callbacks, or throw.
+  Future<void> Function(SubmitWithMultipleSignersInvocation invocation)?
+  onSubmit;
+
   final List<SubmitWithMultipleSignersInvocation>
   submitWithMultipleSignersCalls = <SubmitWithMultipleSignersInvocation>[];
   final List<MultiSignerTransferInvocation> multiSignerTransferCalls =
@@ -56,14 +65,35 @@ class MockOZMultiSignerManager extends OZMultiSignerManager {
     required List<OZSelectedSigner> selectedSigners,
     OZSubmissionMethod? forceMethod,
     OZResolveContextRuleIds? resolveContextRuleIds,
+  }) => submitWithMultipleSignersWithIntent(
+    hostFunction: hostFunction,
+    selectedSigners: selectedSigners,
+    forceMethod: forceMethod,
+    resolveContextRuleIds: resolveContextRuleIds,
+    mutationIntent: OZMutationIntent.generic,
+  );
+
+  @override
+  Future<OZTransactionResult> submitWithMultipleSignersWithIntent({
+    required XdrHostFunction hostFunction,
+    required List<OZSelectedSigner> selectedSigners,
+    OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
+    required OZMutationIntent mutationIntent,
+    FutureOr<void> Function(String hash)? onSubmitted,
+    void Function(OZSubmissionOutcome outcome)? onOutcome,
   }) async {
     final invocation = SubmitWithMultipleSignersInvocation(
       hostFunction: hostFunction,
       selectedSigners: List<OZSelectedSigner>.unmodifiable(selectedSigners),
       forceMethod: forceMethod,
       resolveContextRuleIds: resolveContextRuleIds,
+      mutationIntent: mutationIntent,
+      onSubmitted: onSubmitted,
+      onOutcome: onOutcome,
     );
     submitWithMultipleSignersCalls.add(invocation);
+    await onSubmit?.call(invocation);
     final override = submitWithMultipleSignersOverride?.call(invocation);
     return override ?? submitWithMultipleSignersDefault;
   }
@@ -137,19 +167,26 @@ class MockOZMultiSignerManager extends OZMultiSignerManager {
   }
 }
 
-/// Captured invocation record for [submitWithMultipleSigners].
+/// Captured invocation record for [submitWithMultipleSigners] and
+/// [submitWithMultipleSignersWithIntent].
 class SubmitWithMultipleSignersInvocation {
   const SubmitWithMultipleSignersInvocation({
     required this.hostFunction,
     required this.selectedSigners,
     required this.forceMethod,
     required this.resolveContextRuleIds,
+    required this.mutationIntent,
+    this.onSubmitted,
+    this.onOutcome,
   });
 
   final XdrHostFunction hostFunction;
   final List<OZSelectedSigner> selectedSigners;
   final OZSubmissionMethod? forceMethod;
   final OZResolveContextRuleIds? resolveContextRuleIds;
+  final OZMutationIntent mutationIntent;
+  final FutureOr<void> Function(String hash)? onSubmitted;
+  final void Function(OZSubmissionOutcome outcome)? onOutcome;
 }
 
 /// Captured invocation record for [multiSignerTransfer].

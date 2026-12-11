@@ -185,6 +185,47 @@ class SmartAccountWebAuthnPluginTest {
     }
 
     @Test
+    fun register_publicKeySpki_returnsItsPoint() = runBlocking {
+        // A point other than the COSE key of the attestation, so the result
+        // shows which source the plugin read.
+        val point = hexToBytes("04" + "11".repeat(64))
+        val response = mockk<CreatePublicKeyCredentialResponse>()
+        every { response.registrationResponseJson } returns
+            registrationJsonWithPublicKey(P256_SPKI_HEADER + point)
+        coEvery { credentialManager.createCredential(any<Context>(), any()) } returns response
+
+        val (result, getCaptured) = captureResult()
+        plugin.onMethodCall(makeRegistrationCall(), result)
+
+        @Suppress("UNCHECKED_CAST")
+        val map = (getCaptured() as CapturedResponse.Success).value as Map<String, Any?>
+        assertArrayEquals(point, map["publicKey"] as ByteArray)
+    }
+
+    @Test
+    fun register_publicKeyNotP256Spki_returnsRegistrationFailed() = runBlocking {
+        // One byte more than a P-256 SPKI: the last 65 bytes are a point,
+        // but the encoding is no P-256 SubjectPublicKeyInfo.
+        val spki = P256_SPKI_HEADER + byteArrayOf(0x00) + SAMPLE_UNCOMPRESSED_PUBLIC_KEY
+        val response = mockk<CreatePublicKeyCredentialResponse>()
+        every { response.registrationResponseJson } returns registrationJsonWithPublicKey(spki)
+        coEvery { credentialManager.createCredential(any<Context>(), any()) } returns response
+
+        val (result, getCaptured) = captureResult()
+        plugin.onMethodCall(makeRegistrationCall(), result)
+
+        assertEquals(
+            CapturedResponse.Failure(
+                "WEBAUTHN_REGISTRATION_FAILED",
+                "Unexpected error during credential creation: " +
+                    "The registration public key is not a P-256 SubjectPublicKeyInfo",
+                "The registration public key is not a P-256 SubjectPublicKeyInfo"
+            ),
+            getCaptured()
+        )
+    }
+
+    @Test
     fun register_credentialManagerCancellation_returnsCancelledPlatformException() =
         runBlocking {
             coEvery {
@@ -416,6 +457,17 @@ class SmartAccountWebAuthnPluginTest {
         private const val EXPECTED_AUTHENTICATION_REQUEST_JSON: String =
             "{\"challenge\":\"ICE\",\"rpId\":\"example.com\",\"timeout\":60000," +
                 "\"userVerification\":\"required\",\"allowCredentials\":[]}"
+
+        // DER header of a P-256 SubjectPublicKeyInfo; the 65-byte point
+        // follows it.
+        private val P256_SPKI_HEADER: ByteArray =
+            hexToBytes("3059301306072a8648ce3d020106082a8648ce3d030107034200")
+
+        private fun registrationJsonWithPublicKey(publicKey: ByteArray): String =
+            "{\"id\":\"AQID\",\"rawId\":\"AQID\",\"type\":\"public-key\",\"response\":{" +
+                "\"attestationObject\":\"" + SAMPLE_ATTESTATION_OBJECT +
+                "\",\"clientDataJSON\":\"eyJ0eXBlIjoiYmxhaCJ9\",\"publicKey\":\"" +
+                Base64.getUrlEncoder().withoutPadding().encodeToString(publicKey) + "\"}}"
 
         private fun hexToBytes(hex: String): ByteArray =
             ByteArray(hex.length / 2) { hex.substring(2 * it, 2 * it + 2).toInt(16).toByte() }

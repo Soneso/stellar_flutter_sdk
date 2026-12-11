@@ -367,6 +367,9 @@ abstract class OZSmartAccountAuth {
   /// type, when the entry cannot be cloned via XDR, when [signer] cannot
   /// be encoded as an ScVal, or when [OZSmartAccountSignature.toAuthPayloadBytes]
   /// fails (WebAuthn and Policy variants only).
+  ///
+  /// This method does not check whether the entry changes the smart account;
+  /// the signing pipelines of the kit make that check.
   static Future<XdrSorobanAuthorizationEntry> signAuthEntry({
     required XdrSorobanAuthorizationEntry entry,
     required OZSmartAccountSigner signer,
@@ -477,6 +480,9 @@ abstract class OZSmartAccountAuth {
   ///
   /// Throws [SmartAccountTransactionSigningFailed] when [entry] does not have address
   /// credentials, or when XDR encoding of the signature value fails.
+  ///
+  /// This method does not check whether the entry changes the smart account;
+  /// the signing pipelines of the kit make that check.
   static XdrSorobanAuthorizationEntry addRawSignatureMapEntry({
     required XdrSorobanAuthorizationEntry entry,
     required XdrSCVal signerKey,

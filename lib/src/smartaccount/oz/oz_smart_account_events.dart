@@ -90,10 +90,10 @@ final class OZSmartAccountEventHeadlessConnected extends OZSmartAccountEvent {
   int get hashCode => contractId.hashCode;
 }
 
-/// Emitted when a wallet is disconnected.
-///
-/// This event is fired when `disconnect()` is called. The session is cleared,
-/// but stored credentials remain for future reconnection.
+/// Emitted when the kit's connection to a wallet ends: by `disconnect()`,
+/// which clears the session and keeps the stored credentials, by
+/// `OZCredentialManager.clearAll()`, which clears both, and by a connect or
+/// session restore that refuses the wallet.
 final class OZSmartAccountEventWalletDisconnected extends OZSmartAccountEvent {
   const OZSmartAccountEventWalletDisconnected({required this.contractId});
 
@@ -189,21 +189,13 @@ final class OZSmartAccountEventSessionExpired extends OZSmartAccountEvent {
   int get hashCode => Object.hash(contractId, credentialId);
 }
 
-/// Emitted when a credential sync against on-chain state swallows a
-/// non-fatal exception.
-///
-/// `OZCredentialManager.sync` is a best-effort discovery probe: a transient
-/// RPC failure, a deletion failure on the storage adapter, or any other
-/// `Exception` raised while reading on-chain state is reported as
-/// "credential not deployed" rather than thrown back to the caller. This
-/// event surfaces those swallowed exceptions to consumer code that wants
-/// to log them, retry the sync, or warn the user that the deployment
-/// state may be stale.
+/// Emitted when `OZCredentialManager.sync` cannot finish the check of a
+/// credential, for example on a failed request, an indexer that is behind or
+/// a wallet creation that cannot be verified. The sync then throws [error];
+/// the stored credential stays unchanged.
 ///
 /// Programmer errors (subclasses of `Error` such as `StateError`,
-/// `ArgumentError`, `RangeError`) are NOT routed through this event; they
-/// continue to propagate so caller bugs surface as test failures rather
-/// than silent debug events.
+/// `ArgumentError`, `RangeError`) are not routed through this event.
 final class OZSmartAccountEventCredentialSyncFailed
     extends OZSmartAccountEvent {
   const OZSmartAccountEventCredentialSyncFailed({
@@ -212,11 +204,10 @@ final class OZSmartAccountEventCredentialSyncFailed
     this.stackTrace,
   });
 
-  /// The Base64URL-encoded credential ID whose sync probe failed.
+  /// The Base64URL-encoded credential ID whose sync failed.
   final String credentialId;
 
-  /// The swallowed exception. Always an `Exception` subclass; programmer
-  /// errors are not routed here.
+  /// The exception the sync throws. Always an `Exception` subclass.
   final Object error;
 
   /// Optional stack trace captured at the throw site; `null` when not

@@ -2157,6 +2157,56 @@ void main() {
     });
 
     group('getContractData', () {
+      for (final externalRef in [false, true]) {
+        test(
+          externalRef
+              ? 'guard: getExternalRefWasmHash returns null for an RPC error'
+              : 'throws the contract, RPC error code and message',
+          () async {
+            final server = SorobanServer(
+              'https://rpc.test',
+              httpClient: dio.Dio()
+                ..httpClientAdapter = MockDioAdapter(
+                  (_) => dio.ResponseBody.fromString(
+                    '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"lookup unavailable"}}',
+                    200,
+                    headers: {
+                      'content-type': [dio.Headers.jsonContentType],
+                    },
+                  ),
+                ),
+            );
+            if (externalRef) {
+              expect(
+                await server.getExternalRefWasmHash(
+                  XdrContractExecutableExternalRef(
+                    Address.forContractId(sep23Contract).toXdr(),
+                    Uint8List(32),
+                  ),
+                ),
+                isNull,
+              );
+            } else {
+              await expectLater(
+                server.getContractData(
+                  sep23Contract,
+                  XdrSCVal.forLedgerKeyContractInstance(),
+                  XdrContractDataDurability.PERSISTENT,
+                ),
+                throwsA(
+                  isA<Exception>().having(
+                    (e) => e.toString(),
+                    'message',
+                    'Exception: getContractData failed for $sep23Contract: '
+                        'RPC error -32603: lookup unavailable',
+                  ),
+                ),
+              );
+            }
+          },
+        );
+      }
+
       test('returns contract data entry for persistent storage', () async {
         final contractId =
             'CDCYWK73YTYFJZZSJ5V7EDFNHYBG4QN3VUNG2IGD27KJDDPNCZKBCBXK';

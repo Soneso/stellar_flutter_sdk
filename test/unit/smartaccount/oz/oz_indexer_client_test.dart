@@ -5,6 +5,8 @@
 import 'package:dio/dio.dart' as dio;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_indexer_client.dart'
+    show OZIndexerMalformedResponse;
 
 import 'mock_dio_adapter.dart';
 
@@ -184,7 +186,7 @@ void main() {
       final body =
           '''
 {
-    "credentialId": "aabbccdd",
+    "schema": 2, "complete": true, "indexed_through_ledger": 100, "credentialId": "aabbccdd",
     "contracts": [$_contractSummaryJson],
     "count": 1
 }
@@ -211,7 +213,7 @@ void main() {
         // accept them alongside JSON numbers.
         const body = '''
 {
-    "credentialId": "aabbccdd",
+    "schema": 2, "complete": true, "indexed_through_ledger": 100, "credentialId": "aabbccdd",
     "contracts": [
         {
             "contract_id": "CA2LVQXQLGPWHV2QO5ENVAGWM2TYICRMWXW4UXBPVKV26WLKU2V3UTH5",
@@ -250,7 +252,7 @@ void main() {
     test('testLookupByCredentialId_verifiesUrlPath', () async {
       final body = '''
 {
-    "credentialId": "aabbccdd",
+    "schema": 2, "complete": true, "indexed_through_ledger": 100, "credentialId": "aabbccdd",
     "contracts": [],
     "count": 0
 }
@@ -342,6 +344,140 @@ void main() {
           );
         } finally {
           await indexer.close();
+        }
+      },
+    );
+  });
+
+  group('OZIndexerClient - lookupByCredentialId schema 2', () {
+    const birthHash =
+        '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a';
+    String answer({
+      String head =
+          '"schema": 2, "complete": true, '
+          '"indexed_through_ledger": 100, "credentialId": "aabbccdd"',
+      String contracts = '',
+      String count = '0',
+    }) => '{$head, "contracts": [$contracts], "count": $count}';
+
+    test('decodes the completeness and creation facts', () async {
+      final indexer = _client(
+        MockDioAdapter.json(
+          answer(
+            head:
+                '"schema": 2, "complete": false, '
+                '"indexed_through_ledger": "100", "credentialId": "0xAABBCCDD", '
+                '"incompleteReasons": ["index_behind"]',
+            contracts:
+                '{"contract_id": "$_testContractId", "context_rule_count": 1, '
+                '"external_signer_count": 1, "delegated_signer_count": 0, '
+                '"native_signer_count": 0, "first_seen_ledger": 90, '
+                '"last_seen_ledger": 95, "context_rule_ids": [0], '
+                '"birth_wasm_hash": "$birthHash", '
+                '"creation_transaction_hash": "$birthHash", '
+                '"creation_ledger": "90", "current_wasm_hash": "$birthHash", '
+                '"derived_address": true, "collision": false, '
+                '"incomplete": true, "incompleteReasons": ["rpc_unchecked"]}',
+            count: '1',
+          ),
+        ),
+      );
+      try {
+        final result = await indexer.lookupByCredentialId('qrvM3Q');
+        expect(result.schema, 2);
+        expect(result.complete, isFalse);
+        expect(result.indexedThroughLedger, 100);
+        expect(result.incompleteReasons, ['index_behind']);
+        final contract = result.contracts.single;
+        expect(contract.birthWasmHash, birthHash);
+        expect(contract.creationTransactionHash, birthHash);
+        expect(contract.creationLedger, 90);
+        expect(contract.currentWasmHash, birthHash);
+        expect(contract.derivedAddress, isTrue);
+        expect(contract.collision, isFalse);
+        expect(contract.incomplete, isTrue);
+        expect(contract.incompleteReasons, ['rpc_unchecked']);
+        expect(OZIndexedContractSummary.fromJson(contract.toJson()), contract);
+      } finally {
+        await indexer.close();
+      }
+    });
+
+    test(
+      'refuses answers that are no schema-2 answer for the credential',
+      () async {
+        const summary =
+            '"contract_id": "$_testContractId", "context_rule_count": 1, '
+            '"external_signer_count": 1, "delegated_signer_count": 0, '
+            '"native_signer_count": 0, "first_seen_ledger": 90, '
+            '"last_seen_ledger": 95, "context_rule_ids": [0]';
+        final invalid = <String, String>{
+          'schema 1':
+              '{"credentialId": "aabbccdd", "contracts": [], "count": 0}',
+          'schema 1 with the schema-2 fields': answer(
+            head:
+                '"schema": 1, "complete": true, "indexed_through_ledger": 100, '
+                '"credentialId": "aabbccdd"',
+          ),
+          'no complete flag': answer(
+            head:
+                '"schema": 2, "indexed_through_ledger": 100, '
+                '"credentialId": "aabbccdd"',
+          ),
+          'ledger 0': answer(
+            head:
+                '"schema": 2, "complete": true, "indexed_through_ledger": 0, '
+                '"credentialId": "aabbccdd"',
+          ),
+          'other credential': answer(
+            head:
+                '"schema": 2, "complete": true, "indexed_through_ledger": 100, '
+                '"credentialId": "aabbccde"',
+          ),
+          'count mismatch': answer(count: '1'),
+          'reasons on a complete answer': answer(
+            head:
+                '"schema": 2, "complete": true, "indexed_through_ledger": 100, '
+                '"credentialId": "aabbccdd", "incompleteReasons": ["index_behind"]',
+          ),
+          'unknown reason': answer(
+            head:
+                '"schema": 2, "complete": false, "indexed_through_ledger": 100, '
+                '"credentialId": "aabbccdd", "incompleteReasons": ["late"]',
+          ),
+          'incomplete contract without reasons': answer(
+            contracts: '{$summary, "incomplete": true}',
+            count: '1',
+          ),
+          'reasons on a complete contract': answer(
+            contracts:
+                '{$summary, "incomplete": false, '
+                '"incompleteReasons": ["rpc_unchecked"]}',
+            count: '1',
+          ),
+          'contract without id': answer(
+            contracts: '{"context_rule_count": 1}',
+            count: '1',
+          ),
+          'array body': '[]',
+        };
+        for (final entry in invalid.entries) {
+          final indexer = _client(MockDioAdapter.json(entry.value));
+          try {
+            await expectLater(
+              indexer.lookupByCredentialId('qrvM3Q'),
+              throwsA(
+                isA<SmartAccountIndexerRequestFailed>().having(
+                  (e) => e.cause,
+                  'cause',
+                  isA<OZIndexerMalformedResponse>(),
+                ),
+              ),
+              reason: entry.key,
+            );
+          } finally {
+            await indexer.close();
+          }
         }
       },
     );
@@ -847,7 +983,7 @@ void main() {
     test('testRequest_followRedirectsDisabledOnEveryRequest', () async {
       final mockDio = dio.Dio();
       final adapter = MockDioAdapter.json(
-        '{"credentialId": "aabbccdd", "contracts": [], "count": 0}',
+        '{"schema": 2, "complete": true, "indexed_through_ledger": 100, "credentialId": "aabbccdd", "contracts": [], "count": 0}',
       );
       mockDio.httpClientAdapter = adapter;
       final injected = OZIndexerClient.withDio(
@@ -874,7 +1010,7 @@ void main() {
     test('testWithDio_doesNotMutateInjectedClientOptions', () async {
       final mockDio = dio.Dio();
       mockDio.httpClientAdapter = MockDioAdapter.json(
-        '{"credentialId": "aabbccdd", "contracts": [], "count": 0}',
+        '{"schema": 2, "complete": true, "indexed_through_ledger": 100, "credentialId": "aabbccdd", "contracts": [], "count": 0}',
       );
       // Pre-set followRedirects to a value distinct from the client's
       // expected request-time value (which is false). The withDio
@@ -907,7 +1043,7 @@ void main() {
       // memory growth on the client. Bodies larger than the configured
       // cap are rejected before any JSON parsing happens.
       final body =
-          '{"credentialId": "aabbccdd", "contracts": [], "count": 0, '
+          '{"schema": 2, "complete": true, "indexed_through_ledger": 100, "credentialId": "aabbccdd", "contracts": [], "count": 0, '
           '"padding": "${'x' * (OZConstants.maxIndexerResponseBytes + 16)}"}';
       final adapter = MockDioAdapter.json(body);
       final indexer = _client(adapter);
@@ -932,7 +1068,7 @@ void main() {
       // is rejected before parsing so callers receive a precise error.
       final adapter = MockDioAdapter.response(
         responseBody:
-            '{"credentialId": "aabbccdd", "contracts": [], "count": 0}',
+            '{"schema": 2, "complete": true, "indexed_through_ledger": 100, "credentialId": "aabbccdd", "contracts": [], "count": 0}',
         contentType: 'text/html',
       );
       final indexer = _client(adapter);
@@ -1071,7 +1207,7 @@ void main() {
   group('OZIndexerClient - client headers', () {
     test('testRequest_sendsNoClientIdentificationHeaders', () async {
       final adapter = MockDioAdapter.json(
-        '{"credentialId": "aabbccdd", "contracts": [], "count": 0}',
+        '{"schema": 2, "complete": true, "indexed_through_ledger": 100, "credentialId": "aabbccdd", "contracts": [], "count": 0}',
       );
       final indexer = _client(adapter);
       try {
@@ -1103,7 +1239,7 @@ void main() {
 
     test('testRequest_trailingSlashUrlNormalizedInRequestUrl', () async {
       final adapter = MockDioAdapter.json(
-        '{"credentialId": "aabbccdd", "contracts": [], "count": 0}',
+        '{"schema": 2, "complete": true, "indexed_through_ledger": 100, "credentialId": "aabbccdd", "contracts": [], "count": 0}',
       );
       final indexer = _client(adapter, url: 'https://indexer.example.com///');
       try {
@@ -1124,7 +1260,7 @@ void main() {
   group('OZIndexerClient - cancellation', () {
     test('testLookupByCredentialId_cancellation_throwsRequestFailed', () async {
       final adapter = MockDioAdapter.delayed(
-        '{"credentialId": "aabbccdd", "contracts": [], "count": 0}',
+        '{"schema": 2, "complete": true, "indexed_through_ledger": 100, "credentialId": "aabbccdd", "contracts": [], "count": 0}',
         const Duration(seconds: 5),
       );
       final indexer = _client(adapter);
@@ -1250,11 +1386,17 @@ void main() {
   group('OZIndexerClient - DTO equality', () {
     test('testOZCredentialLookupResponse_equalityWithIdenticalFields', () {
       const a = OZCredentialLookupResponse(
+        schema: 2,
+        complete: true,
+        indexedThroughLedger: 100,
         credentialId: 'aabbccdd',
         contracts: <OZIndexedContractSummary>[],
         count: 0,
       );
       const b = OZCredentialLookupResponse(
+        schema: 2,
+        complete: true,
+        indexedThroughLedger: 100,
         credentialId: 'aabbccdd',
         contracts: <OZIndexedContractSummary>[],
         count: 0,
@@ -1265,11 +1407,17 @@ void main() {
 
     test('testOZCredentialLookupResponse_inequalityWithDifferentField', () {
       const a = OZCredentialLookupResponse(
+        schema: 2,
+        complete: true,
+        indexedThroughLedger: 100,
         credentialId: 'aabbccdd',
         contracts: <OZIndexedContractSummary>[],
         count: 0,
       );
       const b = OZCredentialLookupResponse(
+        schema: 2,
+        complete: true,
+        indexedThroughLedger: 100,
         credentialId: 'eeff0011',
         contracts: <OZIndexedContractSummary>[],
         count: 0,
@@ -1597,6 +1745,9 @@ void main() {
   group('OZIndexerClient - DTO toJson', () {
     test('OZCredentialLookupResponse_toJson', () {
       const r = OZCredentialLookupResponse(
+        schema: 2,
+        complete: true,
+        indexedThroughLedger: 100,
         credentialId: 'cred-1',
         contracts: <OZIndexedContractSummary>[],
         count: 0,
@@ -1723,16 +1874,25 @@ void main() {
     test('OZCredentialLookupResponse_equalityWithNonConstInstances', () {
       // Use non-const (mutable) instances so identical() returns false.
       final a = OZCredentialLookupResponse(
+        schema: 2,
+        complete: true,
+        indexedThroughLedger: 100,
         credentialId: 'cred-x',
         contracts: const <OZIndexedContractSummary>[],
         count: 5,
       );
       final b = OZCredentialLookupResponse(
+        schema: 2,
+        complete: true,
+        indexedThroughLedger: 100,
         credentialId: 'cred-x',
         contracts: const <OZIndexedContractSummary>[],
         count: 5,
       );
       final c = OZCredentialLookupResponse(
+        schema: 2,
+        complete: true,
+        indexedThroughLedger: 100,
         credentialId: 'cred-y',
         contracts: const <OZIndexedContractSummary>[],
         count: 5,
@@ -1833,16 +1993,25 @@ void main() {
   group('OZIndexerClient - response DTO equality and hashCode', () {
     test('OZCredentialLookupResponse_equality', () {
       const a = OZCredentialLookupResponse(
+        schema: 2,
+        complete: true,
+        indexedThroughLedger: 100,
         credentialId: 'cred-1',
         contracts: <OZIndexedContractSummary>[],
         count: 0,
       );
       const b = OZCredentialLookupResponse(
+        schema: 2,
+        complete: true,
+        indexedThroughLedger: 100,
         credentialId: 'cred-1',
         contracts: <OZIndexedContractSummary>[],
         count: 0,
       );
       const c = OZCredentialLookupResponse(
+        schema: 2,
+        complete: true,
+        indexedThroughLedger: 100,
         credentialId: 'cred-2',
         contracts: <OZIndexedContractSummary>[],
         count: 0,

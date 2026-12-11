@@ -33,8 +33,8 @@ void main() {
     });
 
     test(
-      'test_requireContractAddress_invalidAddress_throwsInvalidAddress7001',
-      () {
+      'address validation preserves invalidAddress and omits secret seeds',
+      () async {
         SmartAccountInvalidAddress? captured;
         try {
           requireContractAddress(
@@ -54,6 +54,39 @@ void main() {
           'policyAddress must be a valid contract address (C...), '
           'got: not-a-valid-address',
         );
+
+        for (final (name, type, invoke) in [
+          (
+            'contract validation',
+            SmartAccountInvalidAddress,
+            (String input) async {
+              requireContractAddress(input, fieldName: 'target');
+            },
+          ),
+          (
+            'stellar validation',
+            SmartAccountInvalidAddress,
+            (String input) async {
+              requireStellarAddress(input, fieldName: 'recipient');
+            },
+          ),
+        ]) {
+          final input = KeyPair.random().secretSeed;
+          Object? failure;
+          try {
+            await invoke(input);
+          } catch (e) {
+            failure = e;
+          }
+          expect(failure.runtimeType == type, isTrue, reason: name);
+          final error = failure as SmartAccountException;
+          expect(error.message.contains(input), isFalse, reason: name);
+          expect(
+            error.message.contains('a secret seed (S...)'),
+            isTrue,
+            reason: name,
+          );
+        }
       },
     );
   });

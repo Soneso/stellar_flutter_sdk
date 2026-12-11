@@ -2,12 +2,14 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
 
 import '../../key_pair.dart';
 import '../../soroban/soroban_server.dart';
+import '../../stellar_sdk.dart';
 import '../../xdr/xdr.dart';
 import 'oz_builders.dart';
 import 'oz_indexer_client.dart';
@@ -18,7 +20,9 @@ import 'oz_smart_account_config.dart';
 import 'oz_smart_account_events.dart';
 import 'oz_smart_account_types.dart';
 import 'oz_storage_adapter.dart';
+import 'oz_submission_routing.dart';
 import 'oz_transaction_operations.dart';
+import 'oz_validation.dart';
 
 // Internal interfaces shared by the operations classes. Not re-exported by
 // the public barrel; imported privately by the operations layer and accessible
@@ -44,23 +48,30 @@ abstract class OZCredentialManagerInterface {
 /// context-rule manager layer.
 @internal
 abstract class OZContextRuleManagerInterface {
-  /// Returns the parsed list of all context rules currently active on the
-  /// connected smart account.
+  /// Returns the parsed context rules stored on the connected smart account
+  /// below the scan ceiling, expired rules included.
   Future<List<OZParsedContextRule>> listContextRules();
 
   /// Resolves the context rule IDs that apply to the given auth entry under
   /// the supplied signers and pre-fetched context rules. Implementations
   /// must accept the [contextRules] returned by [listContextRules].
+  /// With [latestLedger], rules whose `validUntil` lies before that ledger
+  /// are left out.
   Future<List<int>> resolveContextRuleIdsForEntry(
     XdrSorobanAuthorizationEntry entry,
     List<OZSmartAccountSigner> signers,
-    List<OZParsedContextRule> contextRules,
-  );
+    List<OZParsedContextRule> contextRules, {
+    required int? latestLedger,
+  });
 
-  /// Returns the raw on-chain `ScVal` representations of every active
-  /// context rule, used to discover external-signer key data when local
-  /// storage does not have the credential.
+  /// Returns the raw on-chain `ScVal` representations of the stored context
+  /// rules below the scan ceiling, used to discover external-signer key data
+  /// when local storage does not have the credential.
   Future<List<XdrSCVal>> getAllContextRules();
+
+  /// Returns the number of context rules stored on the connected smart
+  /// account, expired rules included.
+  Future<int> getContextRulesCount();
 
   /// Returns the raw on-chain `ScVal` representation of a single rule
   /// identified by [id]. Sibling managers (signer manager, policy manager)
@@ -93,10 +104,31 @@ abstract class OZMultiSignerManagerInterface {
   /// optional [forceMethod] mirrors the named parameter on the concrete
   /// implementation and forces submission via RPC or relayer respectively
   /// instead of letting the SDK pick automatically.
+  /// The optional [resolveContextRuleIds] supplies the context rule IDs
+  /// for each smart account auth entry and replaces the automatic resolution.
   Future<OZTransactionResult> submitWithMultipleSigners({
     required XdrHostFunction hostFunction,
     required List<OZSelectedSigner> selectedSigners,
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
+  });
+
+  /// Validates [selectedSigners] the way the multi-signer pipeline does,
+  /// without any network request.
+  Future<void> validateSelectedSigners(List<OZSelectedSigner> selectedSigners);
+
+  /// Submits [hostFunction] under [selectedSigners] with the given
+  /// [mutationIntent]. [onSubmitted] receives the transaction hash once
+  /// known, before polling; [onOutcome] receives what the submission learned
+  /// about the transaction.
+  Future<OZTransactionResult> submitWithMultipleSignersWithIntent({
+    required XdrHostFunction hostFunction,
+    required List<OZSelectedSigner> selectedSigners,
+    OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
+    required OZMutationIntent mutationIntent,
+    FutureOr<void> Function(String hash)? onSubmitted,
+    void Function(OZSubmissionOutcome outcome)? onOutcome,
   });
 }
 
@@ -122,14 +154,20 @@ abstract class OZSmartAccountKitInterface {
   /// Relayer client, when configured. `null` when the kit has no relayer.
   OZRelayerClient? get relayerClient;
 
+  /// Horizon client from which the kit reads a wallet's creation transaction
+  /// when the RPC no longer holds it; `null` when no Horizon server is
+  /// configured for the network.
+  StellarSDK? get horizon;
+
   /// Credential manager exposed for transaction-pipeline use.
   OZCredentialManagerInterface get credentialManager;
 
   /// Context-rule manager exposed for transaction-pipeline use.
   OZContextRuleManagerInterface get contextRuleManager;
 
-  /// Returns the deployer keypair. Asynchronous because the default deployer
-  /// is derived from a fixed seed.
+  /// Returns the deployer keypair, without a secret for a
+  /// [OZSmartAccountConfig.deployerSigner]. Asynchronous because the default
+  /// deployer is derived from a fixed seed.
   Future<KeyPair> getDeployer();
 
   /// Returns the storage adapter currently in use by the kit.
@@ -161,6 +199,32 @@ abstract class OZSmartAccountKitInterface {
   /// observe a coherent state in which a contract is bound but no credential
   /// is present.
   Future<void> setHeadlessConnectedState({required String contractId});
+
+  /// Removes the stored session when it names this contract, and disconnects
+  /// the kit when it is connected to this contract. Any other connection and
+  /// any other session stay untouched. A failure to remove the stored session
+  /// is dropped, so the error that led here reaches the caller.
+  Future<void> dropRefusedWallet(String contractId);
+
+  /// Removes the stored session when it names this contract.
+  Future<void> removeSessionIfFor(String contractId);
+
+  /// Ends the in-memory connection without touching storage, and emits
+  /// [OZSmartAccountEventWalletDisconnected] when a wallet was connected.
+  Future<void> endConnection();
+
+  /// The value of the connection generation, which every write of the
+  /// connection state raises.
+  int get connectionGeneration;
+
+  /// Ends the in-memory connection when it is still the connection of
+  /// [credentialId] and [contractId] at [generation], and returns whether it
+  /// ended it. Emits nothing and touches no storage.
+  Future<bool> endConnectionIf({
+    required int generation,
+    required String credentialId,
+    required String contractId,
+  });
 
   /// The currently connected smart-account contract address, or `null`
   /// when no wallet is connected. Distinct from [requireConnected]: the
@@ -203,15 +267,13 @@ abstract class OZWalletCredentialManagerInterface
     bool? backedUp,
   });
 
-  /// Marks the credential's deployment status as `failed` with the supplied
-  /// error message.
-  Future<void> markDeploymentFailed({
-    required String credentialId,
-    required String error,
-  });
+  /// Saves [record] when no record of its credential exists; throws
+  /// `SmartAccountCredentialException.alreadyExists` otherwise.
+  Future<void> saveNewRecord(OZStoredCredential record);
 
-  /// Marks the credential as the primary credential for its contract.
-  Future<void> setPrimary(String credentialId);
+  /// Replaces the record of [record]'s credential with every field of
+  /// [record].
+  Future<void> saveRecord(OZStoredCredential record);
 
   /// Deletes a credential from local storage. Throws
   /// `SmartAccountCredentialException.notFound` when the credential id does not exist.

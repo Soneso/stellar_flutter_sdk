@@ -14,6 +14,7 @@ import '../core/smart_account_errors.dart';
 import 'oz_address_strkey.dart';
 import 'oz_builders.dart';
 import 'oz_constants.dart';
+import 'oz_contract_error_codes.dart';
 import 'oz_internal_pipeline_interfaces.dart';
 import 'oz_policy_manager.dart';
 import 'oz_selected_signer.dart';
@@ -22,6 +23,17 @@ import 'oz_smart_account_types.dart';
 import 'oz_submission_routing.dart';
 import 'oz_transaction_operations.dart';
 import 'oz_validation.dart';
+
+const Set<String> _contextRuleKeys = <String>{
+  'context_type',
+  'id',
+  'name',
+  'policies',
+  'policy_ids',
+  'signer_ids',
+  'signers',
+  'valid_until',
+};
 
 /// Manages context rules on OpenZeppelin smart accounts.
 ///
@@ -67,8 +79,8 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   ///   contract call, or a contract deployment.
   /// - [name]: non-empty human-readable label for the rule, at most
   ///   [OZConstants.maxNameSize] UTF-8 bytes.
-  /// - [validUntil]: optional expiry as the ledger sequence number at
-  ///   which the rule stops applying; null means the rule never expires.
+  /// - [validUntil]: the last ledger at which the rule applies; null means
+  ///   the rule never expires.
   /// - [signers]: rule signers, at most [OZConstants.maxSigners]. May be
   ///   empty only when [policies] is non-empty. A Delegated signer must be
   ///   a Stellar account (G-address) other than the shared default
@@ -85,6 +97,8 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
   ///
   /// ```dart
   /// await kit.contextRuleManager.addContextRule(
@@ -105,6 +119,10 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   /// wallet itself, when [policies] exceeds [OZConstants.maxPolicies], or
   /// when any policy address is invalid. Throws [SmartAccountInvalidAddress]
   /// when a Delegated signer is not a G-address.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> addContextRule({
     required OZContextRuleType contextType,
     required String name,
@@ -114,6 +132,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
         const <String, OZPolicyInstallParams>{},
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     final connected = await _kit.requireConnected();
 
@@ -174,6 +193,8 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
       hostFunction,
       selectedSigners,
       forceMethod,
+      resolveContextRuleIds,
+      mutationIntent: OZMutationIntent.admin,
     );
   }
 
@@ -207,8 +228,9 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
     return transactionOps.simulateAndExtractResult(hostFunction);
   }
 
-  /// Returns the count of currently active context rules on the
-  /// connected smart account.
+  /// Returns the number of context rules stored on the connected
+  /// smart account, expired rules included.
+  @override
   Future<int> getContextRulesCount() async {
     final connected = await _kit.requireConnected();
 
@@ -237,17 +259,20 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   }
 
   /// Iterates monotonic on-chain IDs, returning the raw `ScVal`
-  /// representation of every currently-active context rule. Stops as
-  /// soon as the resolved count equals the on-chain reported active
-  /// count. Removed-rule gaps are skipped via `try/catch` on simulation
-  /// failure.
+  /// representation of each stored context rule below the scan ceiling,
+  /// expired rules included. Stops as soon as the resolved count equals
+  /// the on-chain rule count. A removed rule, which the contract reports
+  /// as a missing context rule, is skipped.
   ///
   /// Parameters:
   ///
   /// - [maxScanId]: exclusive ceiling on the rule ids scanned. Ids are
-  ///   monotonic and may have gaps from removed rules, so the scan walks
-  ///   ids until either the ceiling is reached or the active-rule count is
-  ///   collected. Defaults to `config.maxContextRuleScanId`.
+  ///   monotonic and may have gaps from removed rules. The scan walks ids
+  ///   until it reaches the ceiling or has collected the stored-rule count.
+  ///   Defaults to `config.maxContextRuleScanId`.
+  ///
+  /// Every other simulation failure throws
+  /// [SmartAccountTransactionSimulationFailed].
   @override
   Future<List<XdrSCVal>> getAllContextRules({int? maxScanId}) async {
     final scanLimit = maxScanId ?? _kit.config.maxContextRuleScanId;
@@ -260,25 +285,26 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
       try {
         final ruleScVal = await getContextRule(id);
         result.add(ruleScVal);
-      } on SmartAccountTransactionSimulationFailed {
-        // why: removed-rule gaps surface as simulation failures. Other
-        // transaction failures must continue to propagate, hence the
-        // narrow catch.
+      } on SmartAccountTransactionSimulationFailed catch (e) {
+        if (e.reportedContractError?.code !=
+            OZContractErrorCodes.contextRuleNotFound) {
+          rethrow;
+        }
       }
     }
     return result;
   }
 
-  /// Lists every active context rule, parsed into [OZParsedContextRule]
-  /// instances. Fetches the rules via [getAllContextRules] and translates
-  /// each one through [parseContextRule].
+  /// Lists the stored context rules below the scan ceiling, expired ones
+  /// included, parsed into [OZParsedContextRule] instances. Fetches the
+  /// rules via [getAllContextRules] and parses each with [parseContextRule].
   ///
   /// Parameters:
   ///
   /// - [maxScanId]: exclusive ceiling on the rule ids scanned. Ids are
-  ///   monotonic and may have gaps from removed rules, so the scan walks
-  ///   ids until either the ceiling is reached or the active-rule count is
-  ///   collected. Defaults to `config.maxContextRuleScanId`.
+  ///   monotonic and may have gaps from removed rules. The scan walks ids
+  ///   until it reaches the ceiling or has collected the stored-rule count.
+  ///   Defaults to `config.maxContextRuleScanId`.
   @override
   Future<List<OZParsedContextRule>> listContextRules({int? maxScanId}) async {
     final raw = await getAllContextRules(maxScanId: maxScanId);
@@ -296,9 +322,11 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   ///
   /// The Soroban named-struct serialises as `ScVal::Map` with
   /// Symbol-keyed entries; fields are looked up by key name, not
-  /// position. Expected keys (alphabetical): `context_type`, `id`,
-  /// `name`, `policies`, `policy_ids`, `signer_ids`, `signers`,
-  /// `valid_until`.
+  /// position. Keys (alphabetical): `context_type`, `id`, `name`,
+  /// `policies`, `policy_ids`, `signer_ids`, `signers`, `valid_until`.
+  /// Every key is required except `signer_ids` and `policy_ids`, which
+  /// account builds before `1b5f4534` lack and which then read as empty.
+  /// A key outside this set throws.
   @override
   @internal
   OZParsedContextRule parseContextRule(XdrSCVal scVal) {
@@ -313,26 +341,24 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
     final fields = <String, XdrSCVal>{};
     for (final entry in mapEntries) {
       final keySymbol = entry.key.sym;
-      if (keySymbol == null) continue;
+      if (keySymbol == null || !_contextRuleKeys.contains(keySymbol)) {
+        throw SmartAccountValidationException.invalidInput(
+          'contextRule',
+          'Unexpected context rule key: ${entry.key.sym ?? entry.key.discriminant}',
+        );
+      }
       fields[keySymbol] = entry.val;
     }
+    XdrSCVal requireField(String name) =>
+        fields[name] ??
+        (throw SmartAccountValidationException.invalidInput(
+          'contextRule',
+          'Missing required field: $name',
+        ));
 
-    final idField = fields['id'];
-    if (idField == null) {
-      throw SmartAccountValidationException.invalidInput(
-        'contextRule',
-        'Missing required field: id',
-      );
-    }
-    final id = _expectU32(idField, fieldName: 'id');
+    final id = _expectU32(requireField('id'), fieldName: 'id');
 
-    final nameField = fields['name'];
-    if (nameField == null) {
-      throw SmartAccountValidationException.invalidInput(
-        'contextRule',
-        'Missing required field: name',
-      );
-    }
+    final nameField = requireField('name');
     final name = nameField.str;
     if (name == null) {
       throw SmartAccountValidationException.invalidInput(
@@ -341,22 +367,15 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
       );
     }
 
-    final contextTypeField = fields['context_type'];
-    if (contextTypeField == null) {
-      throw SmartAccountValidationException.invalidInput(
-        'contextRule',
-        'Missing required field: context_type',
-      );
-    }
-    final contextType = _parseContextRuleType(contextTypeField);
+    final contextType = _parseContextRuleType(requireField('context_type'));
 
-    final signers = _parseSignersVec(fields['signers']);
+    final signers = _parseSignersVec(requireField('signers'));
     final signerIds = _parseU32Vec(
       fields['signer_ids'],
       fieldName: 'signer_ids',
     );
     final policies = _parseAddressVec(
-      fields['policies'],
+      requireField('policies'),
       fieldName: 'policies',
     );
     final policyIds = _parseU32Vec(
@@ -364,15 +383,10 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
       fieldName: 'policy_ids',
     );
 
-    int? validUntil;
-    final validUntilField = fields['valid_until'];
-    if (validUntilField != null) {
-      if (validUntilField.discriminant == XdrSCValType.SCV_VOID) {
-        validUntil = null;
-      } else {
-        validUntil = _expectU32(validUntilField, fieldName: 'valid_until');
-      }
-    }
+    final validUntilField = requireField('valid_until');
+    final validUntil = validUntilField.discriminant == XdrSCValType.SCV_VOID
+        ? null
+        : _expectU32(validUntilField, fieldName: 'valid_until');
 
     return OZParsedContextRule(
       id: id,
@@ -553,8 +567,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
     }
   }
 
-  List<OZSmartAccountSigner> _parseSignersVec(XdrSCVal? field) {
-    if (field == null) return const <OZSmartAccountSigner>[];
+  List<OZSmartAccountSigner> _parseSignersVec(XdrSCVal field) {
     final vec = field.vec;
     if (vec == null) {
       throw SmartAccountValidationException.invalidInput(
@@ -579,8 +592,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
         .toList(growable: false);
   }
 
-  List<String> _parseAddressVec(XdrSCVal? field, {required String fieldName}) {
-    if (field == null) return const <String>[];
+  List<String> _parseAddressVec(XdrSCVal field, {required String fieldName}) {
     final vec = field.vec;
     if (vec == null) {
       throw SmartAccountValidationException.invalidInput(
@@ -653,11 +665,18 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> updateName({
     required int id,
     required String name,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     final connected = await _kit.requireConnected();
 
@@ -676,25 +695,34 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
       hostFunction,
       selectedSigners,
       forceMethod,
+      resolveContextRuleIds,
+      mutationIntent: OZMutationIntent.admin,
     );
   }
 
-  /// Updates the expiration ledger of a context rule. Pass `null` to
+  /// Updates the last ledger at which a context rule applies. Pass `null` to
   /// remove the expiration (encoded on-chain as `Option::None`).
   ///
   /// Parameters:
   ///
   /// - [id]: on-chain id of the context rule.
-  /// - [validUntil]: ledger sequence number at which the rule stops
-  ///   applying; null means the rule never expires.
+  /// - [validUntil]: the last ledger at which the rule applies; null means
+  ///   the rule never expires.
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> updateValidUntil({
     required int id,
     int? validUntil,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     final connected = await _kit.requireConnected();
 
@@ -715,6 +743,8 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
       hostFunction,
       selectedSigners,
       forceMethod,
+      resolveContextRuleIds,
+      mutationIntent: OZMutationIntent.admin,
     );
   }
 
@@ -726,10 +756,17 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> removeContextRule({
     required int id,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     final connected = await _kit.requireConnected();
 
@@ -746,74 +783,110 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
       hostFunction,
       selectedSigners,
       forceMethod,
+      resolveContextRuleIds,
+      mutationIntent: OZMutationIntent.admin,
     );
   }
 
   // -------------------------------------------------------------------------
-  // Context-rule resolution (3-tier algorithm)
+  // Context-rule resolution
   // -------------------------------------------------------------------------
 
   /// Resolves the context-rule IDs that apply to [entry] under the
-  /// supplied [signers]. Fetches the active rule list before delegating
-  /// to the pre-fetched-rules overload.
+  /// supplied [signers] against the pre-fetched [contextRules]. With
+  /// [latestLedger], rules whose `validUntil` lies before that ledger are
+  /// left out.
   @override
   @internal
   Future<List<int>> resolveContextRuleIdsForEntry(
     XdrSorobanAuthorizationEntry entry,
     List<OZSmartAccountSigner> signers,
-    List<OZParsedContextRule> contextRules,
-  ) async {
-    if (contextRules.isEmpty) {
-      final rules = await listContextRules();
-      return resolveContextRuleIdsForEntryWithRules(entry, signers, rules);
-    }
-    return resolveContextRuleIdsForEntryWithRules(entry, signers, contextRules);
+    List<OZParsedContextRule> contextRules, {
+    required int? latestLedger,
+  }) async {
+    return resolveContextRuleIdsForEntryWithRules(
+      entry,
+      signers,
+      contextRules,
+      latestLedger: latestLedger,
+    );
   }
 
-  /// Synchronous 3-tier rule resolution against a pre-fetched
-  /// [rules] list.
+  /// Synchronous tiered rule resolution against a pre-fetched [rules] list.
   ///
   /// Algorithm:
   ///
+  /// - With [latestLedger], drop every rule whose `validUntil` lies before
+  ///   that ledger. A rule whose `validUntil` equals the latest ledger is
+  ///   still valid, as the contract judges it. Without [latestLedger] no
+  ///   rule is dropped.
   /// - Build the list of [OZContextRuleType]s from the auth entry's
   ///   invocation tree.
   /// - For each required type, filter the rules to those whose type
   ///   matches (Default matches anything; specific types require
   ///   equality).
-  /// - If exactly one candidate remains, use it.
+  /// - If exactly one candidate remains, use it, whatever its signers.
   /// - Tier 1: exact bidirectional signer-set match (same size, every
   ///   selected signer in rule, every rule signer in selected).
   /// - Tier 2: rule signers form a subset of selected, AND the rule
   ///   carries no policies.
-  /// - Tier 3: selected signers form a subset of rule (threshold
-  ///   scenarios where the user picks fewer signers than the rule).
+  /// - Within a tier, when its matches hold a rule whose type is not
+  ///   [OZContextRuleTypeDefault], the Default rules are dropped from that
+  ///   tier's matches. A rule for the exact context is preferred over a
+  ///   Default rule that matches equally, so the policies of the specific
+  ///   rule are checked.
+  /// - The first tier with exactly one remaining match decides. The
+  ///   preference holds per tier: when the specific rules of tier 1 tie,
+  ///   tier 2 can still choose a Default rule.
   /// - When no candidates match, throw with the "Add a Default rule"
-  ///   hint. When multiple candidates contain every selected signer,
-  ///   throw with the matching-rule-id list.
+  ///   hint and name the rules the first step dropped for the context.
+  ///   When several candidates match and no tier decides, throw with
+  ///   the candidate rule ids and ask the caller to pass the rule ids
+  ///   through `resolveContextRuleIds`.
   @internal
   List<int> resolveContextRuleIdsForEntryWithRules(
     XdrSorobanAuthorizationEntry entry,
     List<OZSmartAccountSigner> selectedSigners,
-    List<OZParsedContextRule> rules,
-  ) {
+    List<OZParsedContextRule> rules, {
+    required int? latestLedger,
+  }) {
     final contexts = _buildInvocationContextTypes(entry);
+    final activeRules = <OZParsedContextRule>[];
+    final expiredRules = <OZParsedContextRule>[];
+    for (final rule in rules) {
+      final validUntil = rule.validUntil;
+      if (latestLedger != null &&
+          validUntil != null &&
+          validUntil < latestLedger) {
+        expiredRules.add(rule);
+      } else {
+        activeRules.add(rule);
+      }
+    }
     return contexts
         .map(
-          (contextType) =>
-              _resolveSingleContext(contextType, selectedSigners, rules),
+          (contextType) => _resolveSingleContext(
+            contextType,
+            selectedSigners,
+            activeRules,
+            expiredRules,
+            latestLedger,
+          ),
         )
         .toList(growable: false);
   }
 
-  /// Resolves a single context type by walking the 3-tier match
-  /// hierarchy in order. Each tier helper returns the unique matching
-  /// rule's id when there is exactly one candidate, or `null` to defer
-  /// to the next tier. Disambiguation and "no match" diagnostics are
-  /// emitted from the calling site once every tier has been exhausted.
+  /// Resolves a single context type by walking the two tiers in order.
+  /// Each tier helper returns every rule it matches; a tier decides when
+  /// exactly one rule remains after [_preferSpecificRules]. The error for
+  /// "no candidate" and the error that asks for the rule ids are thrown
+  /// here once no tier has decided.
   int _resolveSingleContext(
     OZContextRuleType contextType,
     List<OZSmartAccountSigner> selectedSigners,
     List<OZParsedContextRule> rules,
+    List<OZParsedContextRule> expiredRules,
+    int? latestLedger,
   ) {
     final candidates = rules
         .where((rule) => _contextRuleTypeMatches(rule.contextType, contextType))
@@ -821,90 +894,90 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
 
     if (candidates.length == 1) return candidates[0].id;
 
-    final tier1 = _tier1Match(candidates, selectedSigners);
-    if (tier1 != null) return tier1;
+    final exactSignerMatches = _preferSpecificRules(
+      _tier1Matches(candidates, selectedSigners),
+    );
+    if (exactSignerMatches.length == 1) return exactSignerMatches.first.id;
 
-    final tier2 = _tier2Match(candidates, selectedSigners);
-    if (tier2 != null) return tier2;
-
-    final tier3 = _tier3Match(candidates, selectedSigners);
-    if (tier3 != null) return tier3;
+    final signerSubsetMatches = _preferSpecificRules(
+      _tier2Matches(candidates, selectedSigners),
+    );
+    if (signerSubsetMatches.length == 1) return signerSubsetMatches.first.id;
 
     if (candidates.isEmpty) {
+      final expiredIds = expiredRules
+          .where(
+            (rule) => _contextRuleTypeMatches(rule.contextType, contextType),
+          )
+          .map((rule) => rule.id.toString())
+          .join(', ');
+      // why: the public listing still returns expired rules, so the error
+      // says why they did not count.
+      final expiredNote = expiredIds.isEmpty
+          ? ''
+          : ' Automatic resolution left out the rules that expired before '
+                'ledger $latestLedger: $expiredIds.';
       throw SmartAccountValidationException.invalidInput(
         'contextRuleIds',
         'No context rule matches $contextType. Add a rule for this '
-            'context type or a Default rule.',
+            'context type or a Default rule.$expiredNote',
       );
     }
 
-    // Multiple candidates still contain all selected signers but none
-    // matched the tiered constraints unambiguously — surface their ids
-    // so the caller can pick a forced resolution.
-    final allMatching = _candidatesContainingAllSelected(
-      candidates,
-      selectedSigners,
-    );
-    if (allMatching.length > 1) {
-      final ids = allMatching.map((r) => r.id.toString()).join(', ');
-      throw SmartAccountValidationException.invalidInput(
-        'contextRuleIds',
-        'Selected signers match multiple context rules: $ids.',
-      );
-    }
-
+    final ids = candidates.map((r) => r.id.toString()).join(', ');
     throw SmartAccountValidationException.invalidInput(
       'contextRuleIds',
-      'No context rule contains all selected signers.',
+      'Unable to resolve a unique context rule for $contextType. '
+          'Pass the rule IDs through resolveContextRuleIds. '
+          'Matched ${candidates.length} rules: $ids.',
     );
   }
 
   /// Tier 1: exact bidirectional signer-set match (same size, every
   /// selected signer in rule, every rule signer in selected).
-  int? _tier1Match(
+  List<OZParsedContextRule> _tier1Matches(
     List<OZParsedContextRule> candidates,
     List<OZSmartAccountSigner> selectedSigners,
   ) {
-    final matches = candidates
+    return candidates
         .where((rule) {
           if (rule.signers.length != selectedSigners.length) return false;
           return _everySelectedInRule(rule, selectedSigners) &&
               _everyRuleSignerInSelected(rule, selectedSigners);
         })
         .toList(growable: false);
-    return matches.length == 1 ? matches.first.id : null;
   }
 
   /// Tier 2: rule signers form a subset of selected, AND the rule
   /// carries no policies.
-  int? _tier2Match(
+  List<OZParsedContextRule> _tier2Matches(
     List<OZParsedContextRule> candidates,
     List<OZSmartAccountSigner> selectedSigners,
   ) {
-    final matches = candidates
+    return candidates
         .where((rule) {
           if (rule.policies.isNotEmpty) return false;
           return _everyRuleSignerInSelected(rule, selectedSigners);
         })
         .toList(growable: false);
-    return matches.length == 1 ? matches.first.id : null;
   }
 
-  /// Tier 3: selected signers form a subset of rule (threshold
-  /// scenarios where the user picks fewer signers than the rule).
-  int? _tier3Match(
-    List<OZParsedContextRule> candidates,
-    List<OZSmartAccountSigner> selectedSigners,
+  /// Drops the Default rules from [matches], the matches of one tier, when
+  /// they hold a rule for the exact context. Within a tier a rule for the
+  /// exact context is preferred over a Default rule that matches equally,
+  /// so the policies of the specific rule are checked. A later tier can
+  /// still choose a Default rule.
+  List<OZParsedContextRule> _preferSpecificRules(
+    List<OZParsedContextRule> matches,
   ) {
-    final matches = _candidatesContainingAllSelected(
-      candidates,
-      selectedSigners,
-    );
-    return matches.length == 1 ? matches.first.id : null;
+    final specific = matches
+        .where((rule) => rule.contextType is! OZContextRuleTypeDefault)
+        .toList(growable: false);
+    return specific.isEmpty ? matches : specific;
   }
 
   /// Predicate: every signer in [selectedSigners] is present in
-  /// [rule.signers]. Used by Tier 1 and Tier 3.
+  /// [rule.signers]. Used by Tier 1.
   bool _everySelectedInRule(
     OZParsedContextRule rule,
     List<OZSmartAccountSigner> selectedSigners,
@@ -928,15 +1001,6 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
         (selected) => OZSmartAccountBuilders.signersEqual(ruleSigner, selected),
       ),
     );
-  }
-
-  List<OZParsedContextRule> _candidatesContainingAllSelected(
-    List<OZParsedContextRule> candidates,
-    List<OZSmartAccountSigner> selectedSigners,
-  ) {
-    return candidates
-        .where((rule) => _everySelectedInRule(rule, selectedSigners))
-        .toList(growable: false);
   }
 
   // -------------------------------------------------------------------------
@@ -1049,7 +1113,4 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
     if (ruleType is OZContextRuleTypeDefault) return true;
     return ruleType == requiredType;
   }
-
-  // -------------------------------------------------------------------------
-  // Routing helper
 }

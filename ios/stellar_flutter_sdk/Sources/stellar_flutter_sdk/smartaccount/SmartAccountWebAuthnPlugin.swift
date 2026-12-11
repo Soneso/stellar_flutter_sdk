@@ -588,13 +588,6 @@ private enum WebAuthnAttestationParser {
     /// Size of an uncompressed secp256r1 public key (`0x04 || X || Y`).
     static let uncompressedKeySize: Int = 65
 
-    /// 10-byte CBOR map prefix that begins an ES256 COSE key for secp256r1.
-    /// Encodes: `1:2, 3:-7, -1:1, -2: bstr(32)` header.
-    static let coseEs256KeyPrefix: [UInt8] = [
-        0xa5, 0x01, 0x02, 0x03, 0x26,
-        0x20, 0x01, 0x21, 0x58, 0x20,
-    ]
-
     /// CBOR-encoded `"authData"` text-string key (text string len 8 + ASCII).
     static let authDataKey: [UInt8] = [
         0x68, 0x61, 0x75, 0x74, 0x68, 0x44, 0x61, 0x74, 0x61,
@@ -661,10 +654,9 @@ private enum WebAuthnAttestationParser {
         guard coseStart < authData.count else { return nil }
         let coseSlice = Array(authData[coseStart..<authData.count])
 
-        if let key = extractByMapIteration(coseSlice) {
-            return key
-        }
-        return extractByPattern(coseSlice)
+        // The COSE key is read as a CBOR map; the Dart side checks the point
+        // on the curve.
+        return extractByMapIteration(coseSlice)
     }
 
     static func parseAuthenticatorFlags(
@@ -927,19 +919,6 @@ private enum WebAuthnAttestationParser {
         return buildUncompressedKey(x: xv, y: yv)
     }
 
-    private static func extractByPattern(_ data: [UInt8]) -> [UInt8]? {
-        guard let prefixIndex = findSubarray(data, needle: coseEs256KeyPrefix) else {
-            return nil
-        }
-        let xStart = prefixIndex + coseEs256KeyPrefix.count
-        let yStart = xStart + 32 + 3
-        let required = yStart + 32
-        guard data.count >= required else { return nil }
-        let xv = Array(data[xStart..<(xStart + 32)])
-        let yv = Array(data[yStart..<(yStart + 32)])
-        return buildUncompressedKey(x: xv, y: yv)
-    }
-
     private static func buildUncompressedKey(x: [UInt8], y: [UInt8]) -> [UInt8] {
         var out = [UInt8](repeating: 0, count: uncompressedKeySize)
         out[0] = 0x04
@@ -950,20 +929,5 @@ private enum WebAuthnAttestationParser {
             out[33 + i] = y[i]
         }
         return out
-    }
-
-    private static func findSubarray(_ haystack: [UInt8], needle: [UInt8]) -> Int? {
-        guard !needle.isEmpty, needle.count <= haystack.count else { return nil }
-        for i in 0...(haystack.count - needle.count) {
-            var match = true
-            for j in 0..<needle.count {
-                if haystack[i + j] != needle[j] {
-                    match = false
-                    break
-                }
-            }
-            if match { return i }
-        }
-        return nil
     }
 }

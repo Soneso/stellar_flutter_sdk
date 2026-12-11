@@ -24,16 +24,10 @@ import '../web_authn_provider.dart';
 /// COSE algorithm `-7`) keys and returns the public key as an
 /// uncompressed 65-byte secp256r1 point (`0x04 || X || Y`).
 ///
-/// Public-key extraction during registration runs three strategies in
-/// order:
-///
-/// 1. `response.getPublicKey()` returns SubjectPublicKeyInfo (SPKI); the
-///    final 65 bytes are the uncompressed secp256r1 point. Preferred
-///    because it is the most direct path.
-/// 2. Parse the CBOR-encoded authenticator data inside the attestation
-///    object and extract `(X, Y)` from the COSE key structure.
-/// 3. Pattern-match the raw attestation object bytes for the COSE ES256
-///    key prefix (`a5 01 02 03 26 20 01 21 58 20`) and extract `(X, Y)`.
+/// During registration the public key comes from `response.getPublicKey()`,
+/// a P-256 SubjectPublicKeyInfo. A browser without that method yields the
+/// COSE key of the authenticator data inside the attestation object. Both
+/// go through [SmartAccountUtils.extractPublicKeyFromRegistration].
 ///
 /// This provider is browser-only. On non-web targets the conditional
 /// export selects a stub that throws [UnsupportedError]. Construction
@@ -233,82 +227,44 @@ class BrowserWebAuthnProvider extends WebAuthnProvider {
   }
 
   // ---------------------------------------------------------------------------
-  // Public-key extraction (3 strategies)
+  // Public-key extraction
   // ---------------------------------------------------------------------------
 
   Uint8List _extractPublicKey(
     web.AuthenticatorAttestationResponse response,
     Uint8List attestationObjectBytes,
   ) {
-    final spkiKey = _tryGetPublicKeyFromResponse(response);
-    if (spkiKey != null) return spkiKey;
-
-    final authDataKey = _tryExtractFromAuthenticatorData(
-      attestationObjectBytes,
-    );
-    if (authDataKey != null) return authDataKey;
-
-    final patternKey = _tryExtractFromAttestationPattern(
-      attestationObjectBytes,
-    );
-    if (patternKey != null) return patternKey;
-
-    throw WebAuthnException.registrationFailed(
-      'Could not extract secp256r1 public key from attestation response. '
-      'None of the three extraction strategies succeeded.',
-    );
+    try {
+      return SmartAccountUtils.extractPublicKeyFromRegistration(
+        publicKey: _spkiFromResponse(response),
+        attestationObject: attestationObjectBytes,
+      );
+    } on SmartAccountException catch (e) {
+      throw WebAuthnException.registrationFailed(
+        'Could not extract a valid secp256r1 public key from the '
+        'registration response: ${e.message}',
+        cause: e,
+      );
+    }
   }
 
-  Uint8List? _tryGetPublicKeyFromResponse(
-    web.AuthenticatorAttestationResponse response,
-  ) {
+  /// Returns the SubjectPublicKeyInfo of `response.getPublicKey()`, or
+  /// `null` when the browser does not provide it.
+  Uint8List? _spkiFromResponse(web.AuthenticatorAttestationResponse response) {
     try {
       // why: older browsers expose `getPublicKey` only on a subset of
       // authenticator responses, and a small number of polyfills install a
       // non-callable shim. Verify the property is present, non-null AND
-      // callable (`typeof === "function"`) before invoking; otherwise fall
-      // through to attestation-object parsing.
+      // callable (`typeof === "function"`) before invoking.
       if (!response.has('getPublicKey')) return null;
       final getPublicKeyProp = response.getProperty<JSAny?>(
         'getPublicKey'.toJS,
       );
       if (getPublicKeyProp == null) return null;
       if (!getPublicKeyProp.typeofEquals('function')) return null;
-
       final spkiAny = response.getPublicKey();
       if (spkiAny == null) return null;
-
-      final spkiBytes = _bufferToBytes(spkiAny);
-      if (spkiBytes.isEmpty) return null;
-
-      return WebAuthnCborParser.extractPublicKeyFromSpki(spkiBytes);
-    } on Object {
-      return null;
-    }
-  }
-
-  Uint8List? _tryExtractFromAuthenticatorData(
-    Uint8List attestationObjectBytes,
-  ) {
-    try {
-      final authData =
-          WebAuthnCborParser.extractAuthenticatorDataFromAttestation(
-            attestationObjectBytes,
-          );
-      if (authData == null) return null;
-      return SmartAccountUtils.extractPublicKeyFromAuthenticatorData(authData);
-    } on Object {
-      return null;
-    }
-  }
-
-  Uint8List? _tryExtractFromAttestationPattern(
-    Uint8List attestationObjectBytes,
-  ) {
-    try {
-      return SmartAccountUtils.extractPublicKeyFromAttestationObject(
-        attestationObjectBytes,
-      );
+      return _bufferToBytes(spkiAny);
     } on Object {
       return null;
     }

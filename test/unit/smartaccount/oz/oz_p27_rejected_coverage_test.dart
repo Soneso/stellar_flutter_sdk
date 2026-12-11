@@ -200,7 +200,8 @@ _harness() async {
   final config = OZSmartAccountConfig(
     rpcUrl: 'https://soroban-testnet.stellar.org',
     networkPassphrase: Network.TESTNET.networkPassphrase,
-    accountWasmHash: '0' * 64,
+    accountWasmHash:
+        '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
     webauthnVerifierAddress: _contractA,
     webauthnProvider: provider,
   );
@@ -261,7 +262,6 @@ void main() {
         'submit_withDelegatesAuthEntry_throwsSigningFailed_mentionsAddressWithDelegates',
         () async {
           final h = await _harness();
-          h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
           // Simulate returns a WITH_DELEGATES entry.  The pipeline must throw
           // before attempting to sign it.
           h.soroban.simulateResponses.add(
@@ -312,7 +312,6 @@ void main() {
         'submitWithMultipleSigners_withDelegatesEntry_throwsSigningFailed',
         () async {
           final h = await _harness();
-          h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
           h.soroban.simulateResponses.add(
             _simResponseWithAuthEntry(
               entry: _makeWithDelegatesXdrEntry(_contractA),
@@ -370,7 +369,6 @@ void main() {
         () async {
           final h = await _harness();
 
-          h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
           // Simulation returns an ADDRESS_V2 entry for _contractA (the connected contract).
           h.soroban.simulateResponses.add(
             _simResponseWithAuthEntry(

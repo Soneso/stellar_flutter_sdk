@@ -2,11 +2,14 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
-import 'dart:collection';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:meta/meta.dart';
+
+import '../../soroban/contract_address_guard.dart';
 import '../../key_pair.dart';
+import '../../util.dart';
 import '../../xdr/xdr.dart';
 import '../core/smart_account_errors.dart';
 import 'oz_address_strkey.dart';
@@ -24,7 +27,7 @@ import 'oz_smart_account_types.dart';
 void requireContractAddress(String address, {required String fieldName}) {
   if (!StrKey.isValidContractId(address)) {
     throw SmartAccountInvalidAddress(
-      '$fieldName must be a valid contract address (C...), got: $address',
+      '$fieldName must be a valid contract address (C...), got: ${keyForMessage(address)}',
     );
   }
 }
@@ -81,7 +84,7 @@ void requireStellarAddress(String address, {required String fieldName}) {
       !StrKey.isValidContractId(address)) {
     throw SmartAccountInvalidAddress(
       '$fieldName must be a valid Stellar address (G... or C...), '
-      'got: $address',
+      'got: ${keyForMessage(address)}',
     );
   }
 }
@@ -180,6 +183,203 @@ Future<void> requireValidSigners(
   }
 }
 
+/// Exact names of smart-account functions that mutate wallet state or execute
+/// arbitrary calls on its behalf.
+const Set<String> _walletMutationFunctions = <String>{
+  'execute',
+  'upgrade',
+  'add_policy',
+  'remove_policy',
+  'add_signer',
+  'remove_signer',
+  'add_context_rule',
+  'remove_context_rule',
+  'batch_add_signer',
+  'update_context_rule_name',
+  'update_context_rule_valid_until',
+};
+
+/// Whether a signing operation runs on a generic signing path or on a
+/// dedicated admin path for smart-account mutations.
+@internal
+enum OZMutationIntent { generic, admin }
+
+/// Returns the strkey of [address] when it is an account or contract address,
+/// and throws [SmartAccountInvalidInput] for every other [XdrSCAddressType].
+@internal
+String requireAccountOrContractAddress(XdrSCAddress address, String field) {
+  switch (address.discriminant) {
+    case XdrSCAddressType.SC_ADDRESS_TYPE_ACCOUNT:
+    case XdrSCAddressType.SC_ADDRESS_TYPE_CONTRACT:
+      return address.toStrKey();
+    case XdrSCAddressType.SC_ADDRESS_TYPE_MUXED_ACCOUNT:
+      throw SmartAccountInvalidInput(
+        '$field has an unsupported address type: scAddressTypeMuxedAccount',
+      );
+    case XdrSCAddressType.SC_ADDRESS_TYPE_CLAIMABLE_BALANCE:
+      throw SmartAccountInvalidInput(
+        '$field has an unsupported address type: scAddressTypeClaimableBalance',
+      );
+    case XdrSCAddressType.SC_ADDRESS_TYPE_LIQUIDITY_POOL:
+      throw SmartAccountInvalidInput(
+        '$field has an unsupported address type: scAddressTypeLiquidityPool',
+      );
+    case XdrSCAddressType.SC_ADDRESS_TYPE_MUXED_CONTRACT:
+      throw SmartAccountInvalidInput(
+        '$field has an unsupported address type: scAddressTypeMuxedContract',
+      );
+    default:
+      throw SmartAccountInvalidInput(
+        '$field has an unsupported address type: '
+        '${address.discriminant.enumName()}',
+      );
+  }
+}
+
+/// Enforces that [entry] invokes a wallet mutation function on
+/// [walletContractId] only on an admin path whose [adminHostFunction] equals
+/// the root invocation.
+///
+/// Walks the invocation tree depth first and checks every contract-call target
+/// through [requireAccountOrContractAddress]. For a root `upgrade` call, also
+/// checks that the target WASM hash is a 32-byte hash in [acceptedWasmHashes]
+/// and that the operator is [walletContractId]. Makes no RPC request.
+@internal
+void requireWalletMutationIntent(
+  XdrSorobanAuthorizationEntry entry,
+  String walletContractId,
+  XdrHostFunction? adminHostFunction,
+  List<String> acceptedWasmHashes,
+) {
+  final mutations =
+      <({XdrInvokeContractArgs call, String functionName, int depth})>[];
+
+  // Depth-first pre-order decides which unsupported address fails first.
+  void visit(XdrSorobanAuthorizedInvocation invocation, int depth) {
+    final call = invocation.function.contractFn;
+    if (invocation.function.discriminant ==
+            XdrSorobanAuthorizedFunctionType
+                .SOROBAN_AUTHORIZED_FUNCTION_TYPE_CONTRACT_FN &&
+        call != null) {
+      final target = requireAccountOrContractAddress(
+        call.contractAddress,
+        'Authorized invocation target',
+      );
+      // A name whose bytes are not valid UTF-8 names none of these functions.
+      final functionName = XdrUtf8.tryDecode(call.functionNameBytes);
+      if (target == walletContractId &&
+          functionName != null &&
+          _walletMutationFunctions.contains(functionName)) {
+        mutations.add((call: call, functionName: functionName, depth: depth));
+      }
+    }
+    for (final sub in invocation.subInvocations) {
+      visit(sub, depth + 1);
+    }
+  }
+
+  visit(entry.rootInvocation, 0);
+
+  if (mutations.isEmpty) {
+    return;
+  }
+
+  if (adminHostFunction == null) {
+    throw const SmartAccountInvalidInput(
+      'Refusing a smart-account mutation on a generic signing path. '
+      'Use the dedicated admin signing method.',
+    );
+  }
+
+  if (mutations.length > 1 || mutations.first.depth != 0) {
+    throw const SmartAccountInvalidInput(
+      'Refusing nested or multiple smart-account mutations in one '
+      'authorization tree.',
+    );
+  }
+
+  final hostInvoke = adminHostFunction.invokeContract;
+  if (adminHostFunction.discriminant !=
+          XdrHostFunctionType.HOST_FUNCTION_TYPE_INVOKE_CONTRACT ||
+      hostInvoke == null) {
+    throw const SmartAccountInvalidInput(
+      'The admin authorization root does not match an invokeContract '
+      'transaction.',
+    );
+  }
+
+  final mutation = mutations.first;
+  if (!Util.constantTimeEquals(
+    _encodeInvokeContractArgs(mutation.call),
+    _encodeInvokeContractArgs(hostInvoke),
+  )) {
+    throw const SmartAccountInvalidInput(
+      'The admin authorization root does not match the transaction host '
+      'function.',
+    );
+  }
+
+  if (mutation.functionName == 'upgrade') {
+    _requireValidUpgradeTarget(
+      mutation.call,
+      walletContractId,
+      acceptedWasmHashes,
+    );
+  }
+}
+
+void _requireValidUpgradeTarget(
+  XdrInvokeContractArgs call,
+  String walletContractId,
+  List<String> acceptedWasmHashes,
+) {
+  final newWasmHashVal = call.args.isNotEmpty ? call.args[0] : null;
+  if (newWasmHashVal == null ||
+      newWasmHashVal.discriminant != XdrSCValType.SCV_BYTES ||
+      newWasmHashVal.bytes == null) {
+    throw const SmartAccountInvalidInput(
+      'The upgrade target must be a 32-byte WASM hash.',
+    );
+  }
+  final hashBytes = newWasmHashVal.bytes!.sCBytes;
+  if (hashBytes.length != 32) {
+    throw SmartAccountInvalidInput(
+      'newWasmHash must be a 32-byte hash (got ${hashBytes.length} bytes)',
+    );
+  }
+  final hashHex = Util.bytesToHex(hashBytes);
+  // Every accepted hash has a digest scheme; the config requires it.
+  if (!acceptedWasmHashes.contains(hashHex)) {
+    throw SmartAccountInvalidInput(
+      'newWasmHash $hashHex is not in `acceptedWasmHashes`, so the SDK would '
+      'refuse to connect to the wallet after the upgrade',
+    );
+  }
+  final operatorVal = call.args.length >= 2 ? call.args[1] : null;
+  if (operatorVal == null ||
+      operatorVal.discriminant != XdrSCValType.SCV_ADDRESS ||
+      operatorVal.address == null) {
+    throw const SmartAccountInvalidInput(
+      'The upgrade operator must be the wallet itself.',
+    );
+  }
+  final operatorAddress = requireAccountOrContractAddress(
+    operatorVal.address!,
+    'Upgrade operator',
+  );
+  if (operatorAddress != walletContractId) {
+    throw const SmartAccountInvalidInput(
+      'The upgrade operator must be the wallet itself.',
+    );
+  }
+}
+
+Uint8List _encodeInvokeContractArgs(XdrInvokeContractArgs args) {
+  final stream = XdrDataOutputStream();
+  XdrInvokeContractArgs.encode(stream, args);
+  return Uint8List.fromList(stream.bytes);
+}
+
 /// Wallet functions that add signers, with the index of the argument that
 /// holds them and whether that argument is a `Vec` of signers
 /// (stellar-accounts 0.8.0 signatures: `add_signer(context_rule_id,
@@ -194,20 +394,21 @@ const Map<String, ({int index, bool isList})> _signerAddingFunctions =
 
 /// Validates, with the rules of [requireValidSigners], every signer that an
 /// `add_signer`, `batch_add_signer` or `add_context_rule` call on the smart
-/// account [walletContractId] adds, anywhere in the invocation tree of
-/// [entry].
+/// account [walletContractId] adds, as the root call of [entry].
 ///
 /// The signing pipelines run this over each smart account entry before they
 /// ask any signer, so a transaction built from raw contract calls cannot add
 /// a Delegated signer that `OZSignerManager.addDelegated` or
-/// `OZContextRuleManager.addContextRule` refuses. The rules apply to the
-/// fields of each signer value as the contract stores them, without the
-/// checks of [OZDelegatedSigner] and [OZExternalSigner]: an External signer
-/// with empty key data or with a verifier that is no contract passes, as the
-/// contract and the smart-account-kit accept it, while a muxed contract
-/// address (W...) as a Delegated address or an External verifier fails, as
-/// the kit refuses it. A call without the signer argument is left to the
-/// contract, which rejects it.
+/// `OZContextRuleManager.addContextRule` refuses. The mutation guard runs
+/// first, so a signer-adding call on the smart account is the root. The rules
+/// apply to the fields of each signer value as the contract stores them,
+/// without the checks of [OZDelegatedSigner] and [OZExternalSigner]: an
+/// External signer with empty key data or with a verifier that is no contract
+/// passes, as the contract accepts it (the smart-account-kit accepts an
+/// account or a contract as verifier and refuses the other address types),
+/// while a muxed contract address (W...) as a Delegated address or an
+/// External verifier fails, as the kit refuses it. A call without the signer
+/// argument is left to the contract, which rejects it.
 ///
 /// Throws a [SmartAccountValidationException] when an added signer fails
 /// the rules, or when the signer list argument of `batch_add_signer` or
@@ -218,46 +419,40 @@ Future<void> requireValidAddedSigners(
   XdrSorobanAuthorizationEntry entry,
   String walletContractId,
 ) async {
+  final invocation = entry.rootInvocation;
+  final call = invocation.function.contractFn;
+  if (invocation.function.discriminant !=
+          XdrSorobanAuthorizedFunctionType
+              .SOROBAN_AUTHORIZED_FUNCTION_TYPE_CONTRACT_FN ||
+      call == null) {
+    return;
+  }
+  // A name whose bytes are not valid UTF-8 names none of these functions.
+  final String? functionName = XdrUtf8.tryDecode(call.functionNameBytes);
+  final position = _signerAddingFunctions[functionName];
+  if (position == null ||
+      OZAddressStrKey.fromXdr(call.contractAddress) != walletContractId ||
+      call.args.length <= position.index) {
+    return;
+  }
+
+  final argument = call.args[position.index];
+  final List<XdrSCVal> signerValues;
+  if (!position.isList) {
+    signerValues = <XdrSCVal>[argument];
+  } else if (argument.discriminant == XdrSCValType.SCV_VEC) {
+    signerValues = argument.vec ?? const <XdrSCVal>[];
+  } else {
+    throw SmartAccountValidationException.invalidInput(
+      'signers',
+      '$functionName on $walletContractId carries '
+          '${argument.discriminant.enumName()} at argument '
+          '${position.index}, where a Vec of signers is expected',
+    );
+  }
   final rules = _AddedSignerRules(walletContractId);
-  final pending = Queue<XdrSorobanAuthorizedInvocation>()
-    ..add(entry.rootInvocation);
-  while (pending.isNotEmpty) {
-    final invocation = pending.removeFirst();
-    pending.addAll(invocation.subInvocations);
-
-    final call = invocation.function.contractFn;
-    if (invocation.function.discriminant !=
-            XdrSorobanAuthorizedFunctionType
-                .SOROBAN_AUTHORIZED_FUNCTION_TYPE_CONTRACT_FN ||
-        call == null) {
-      continue;
-    }
-    // A name whose bytes are not valid UTF-8 names none of these functions.
-    final String? functionName = XdrUtf8.tryDecode(call.functionNameBytes);
-    final position = _signerAddingFunctions[functionName];
-    if (position == null ||
-        OZAddressStrKey.fromXdr(call.contractAddress) != walletContractId ||
-        call.args.length <= position.index) {
-      continue;
-    }
-
-    final argument = call.args[position.index];
-    final List<XdrSCVal> signerValues;
-    if (!position.isList) {
-      signerValues = <XdrSCVal>[argument];
-    } else if (argument.discriminant == XdrSCValType.SCV_VEC) {
-      signerValues = argument.vec ?? const <XdrSCVal>[];
-    } else {
-      throw SmartAccountValidationException.invalidInput(
-        'signers',
-        '$functionName on $walletContractId carries '
-            '${argument.discriminant.enumName()} at argument '
-            '${position.index}, where a Vec of signers is expected',
-      );
-    }
-    for (final value in signerValues) {
-      await _requireValidAddedSignerValue(value, rules);
-    }
+  for (final value in signerValues) {
+    await _requireValidAddedSignerValue(value, rules);
   }
 }
 

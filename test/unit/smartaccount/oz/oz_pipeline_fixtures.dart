@@ -3,22 +3,26 @@
 // found in the LICENSE file.
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart' as dio;
+import 'package:flutter_test/flutter_test.dart' show Matcher, isA, same;
 import 'package:stellar_flutter_sdk/src/account.dart';
 import 'package:stellar_flutter_sdk/src/key_pair.dart';
-import 'package:stellar_flutter_sdk/src/network.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/core/allow_credential.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/core/smart_account_errors.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/core/smart_account_utils.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/core/web_authn_provider.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_internal_pipeline_interfaces.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_smart_account_events.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_smart_account_types.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_storage_adapter.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_transaction_operations.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_wallet_operations.dart';
 import 'package:stellar_flutter_sdk/src/soroban/soroban_server.dart';
 import 'package:stellar_flutter_sdk/src/transaction.dart';
+import 'package:stellar_flutter_sdk/src/util.dart';
 import 'package:stellar_flutter_sdk/src/xdr/xdr.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart'
     show
@@ -27,13 +31,27 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart'
         OZInMemoryStorageAdapter,
         OZStorageAdapter,
         OZSmartAccountConfig,
+        OZDeployerSigner,
         OZExternalSignerManager,
         OZIndexerClient,
         OZRelayerClient,
         OZSmartAccountSigner,
         OZExternalWalletAdapter,
         OZParsedContextRule,
-        Network;
+        Network,
+        HostFunction,
+        InvokeHostFunctionOperation,
+        SACClient,
+        SmartAccountCredentialException,
+        StellarSDK,
+        MuxedAccount,
+        Memo,
+        OZContextRuleManager,
+        OZCredentialDeploymentStatus;
+
+import '../core/mock_webauthn_provider.dart' show p256GeneratorPublicKey;
+
+export '../core/mock_webauthn_provider.dart' show p256GeneratorPublicKey;
 
 /// Test fixture: a fake transaction-operations kit that supplies just enough
 /// surface to drive pipeline-level test cases without opening real network
@@ -53,12 +71,15 @@ class FakePipelineKit implements OZSmartAccountWalletKitInterface {
     OZTransactionOperations? transactionOperations,
     Object? multiSignerManager,
     OZExternalSignerManager? externalSigners,
-  }) : _config =
+    StellarSDK? horizon,
+  }) : horizon = horizon,
+       _config =
            config ??
            OZSmartAccountConfig(
              rpcUrl: 'https://soroban-testnet.stellar.org',
              networkPassphrase: Network.TESTNET.networkPassphrase,
-             accountWasmHash: '0' * 64, // placeholder 32-byte hex
+             accountWasmHash:
+                 '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
              webauthnVerifierAddress:
                  'CDCYWK73YTYFJZZSJ5V7EDFNHYBG4QN3VUNG2IGD27KJDDPNCZKBCBXK',
            ),
@@ -84,6 +105,8 @@ class FakePipelineKit implements OZSmartAccountWalletKitInterface {
   final SorobanServer _sorobanServer;
   final OZIndexerClient? _indexerClient;
   final OZRelayerClient? _relayerClient;
+  @override
+  final StellarSDK? horizon;
   final KeyPair _deployer;
   final OZWalletCredentialManagerInterface _credentialManager;
   final OZContextRuleManagerInterface _contextRuleManager;
@@ -126,16 +149,24 @@ class FakePipelineKit implements OZSmartAccountWalletKitInterface {
 
   String? _connectedCredentialId;
   String? _connectedContractId;
+  int _connectionGeneration = 0;
+  final List<String> droppedRefusedWallets = <String>[];
+  final List<String> removedSessionForCalls = <String>[];
+
+  /// Writes the connected state and raises the connection generation, as
+  /// every state write of the real kit does.
+  void _writeState(String? credentialId, String? contractId) {
+    _connectedCredentialId = credentialId;
+    _connectedContractId = contractId;
+    _connectionGeneration++;
+  }
 
   /// Sets the connected state directly without going through the wallet
   /// lifecycle, useful for validation tests.
   void setConnected({
     required String credentialId,
     required String contractId,
-  }) {
-    _connectedCredentialId = credentialId;
-    _connectedContractId = contractId;
-  }
+  }) => _writeState(credentialId, contractId);
 
   /// Allows tests to inject a freshly-rebuilt config (e.g. when toggling
   /// the WebAuthn provider on or off mid-test).
@@ -153,8 +184,7 @@ class FakePipelineKit implements OZSmartAccountWalletKitInterface {
   /// (independent of credential), and clears the session entry from storage.
   Future<void> disconnect() async {
     final priorContractId = _connectedContractId;
-    _connectedCredentialId = null;
-    _connectedContractId = null;
+    _writeState(null, null);
     try {
       await _storage.clearSession();
     } catch (_) {
@@ -195,8 +225,11 @@ class FakePipelineKit implements OZSmartAccountWalletKitInterface {
   @override
   OZStorageAdapter getStorage() => _storage;
 
+  void Function()? onRequireConnected;
+
   @override
   Future<OZConnectedState> requireConnected() async {
+    onRequireConnected?.call();
     final cid = _connectedCredentialId;
     final ctr = _connectedContractId;
     if (ctr == null) {
@@ -209,15 +242,63 @@ class FakePipelineKit implements OZSmartAccountWalletKitInterface {
   Future<void> setConnectedState({
     required String credentialId,
     required String contractId,
-  }) async {
-    _connectedCredentialId = credentialId;
-    _connectedContractId = contractId;
+  }) async => _writeState(credentialId, contractId);
+
+  @override
+  Future<void> setHeadlessConnectedState({required String contractId}) async =>
+      _writeState(null, contractId);
+
+  @override
+  Future<void> dropRefusedWallet(String contractId) async {
+    droppedRefusedWallets.add(contractId);
+    final cleared = _connectedContractId == contractId;
+    if (cleared) _writeState(null, null);
+    try {
+      await removeSessionIfFor(contractId);
+    } catch (_) {}
+    if (cleared) {
+      _events.emit(
+        OZSmartAccountEventWalletDisconnected(contractId: contractId),
+      );
+    }
   }
 
   @override
-  Future<void> setHeadlessConnectedState({required String contractId}) async {
-    _connectedCredentialId = null;
-    _connectedContractId = contractId;
+  Future<void> removeSessionIfFor(String contractId) async {
+    removedSessionForCalls.add(contractId);
+    final session = await _storage.getSession();
+    if (session?.contractId == contractId) {
+      await _storage.clearSession();
+    }
+  }
+
+  @override
+  Future<void> endConnection() async {
+    final endedContractId = _connectedContractId;
+    _writeState(null, null);
+    if (endedContractId != null) {
+      _events.emit(
+        OZSmartAccountEventWalletDisconnected(contractId: endedContractId),
+      );
+    }
+  }
+
+  @override
+  int get connectionGeneration => _connectionGeneration;
+
+  @override
+  Future<bool> endConnectionIf({
+    required int generation,
+    required String credentialId,
+    required String contractId,
+  }) async {
+    if (_connectionGeneration != generation ||
+        _connectedCredentialId != credentialId ||
+        _connectedContractId != contractId) {
+      return false;
+    }
+    _writeState(null, null);
+    return true;
   }
 
   @override
@@ -261,16 +342,29 @@ class FakePipelineKit implements OZSmartAccountWalletKitInterface {
 class StubCredentialManager implements OZWalletCredentialManagerInterface {
   final Map<String, OZStoredCredential> _store = {};
 
-  /// Records every `markDeploymentFailed` call so tests can assert on
-  /// failure propagation.
-  final List<({String credentialId, String error})> markedFailures =
-      <({String credentialId, String error})>[];
+  Object? createPendingError;
+  Object? getCredentialError;
+  Object? saveRecordError;
+
+  /// Thrown by `saveRecord` for a write that [recordedOutcomes] records.
+  Object? markError;
+  Object? deleteCredentialError;
+  void Function()? onDeleteCredential;
+
+  /// Records every record written through `saveNewRecord` and `saveRecord`,
+  /// in order.
+  final List<OZStoredCredential> savedRecords = <OZStoredCredential>[];
+
+  /// The `saveRecord` writes that marked a stored record failed or pending
+  /// with a changed status or error, in order.
+  final List<OZStoredCredential> recordedOutcomes = <OZStoredCredential>[];
 
   /// Records every `deleteCredential` call.
   final List<String> deletedCredentialIds = <String>[];
 
   @override
   Future<OZStoredCredential?> getCredential(String credentialId) async {
+    if (getCredentialError != null) throw getCredentialError!;
     return _store[credentialId];
   }
 
@@ -294,6 +388,7 @@ class StubCredentialManager implements OZWalletCredentialManagerInterface {
     String? deviceType,
     bool? backedUp,
   }) async {
+    if (createPendingError != null) throw createPendingError!;
     final c = OZStoredCredential(
       credentialId: credentialId,
       publicKey: publicKey,
@@ -308,31 +403,35 @@ class StubCredentialManager implements OZWalletCredentialManagerInterface {
   }
 
   @override
-  Future<void> markDeploymentFailed({
-    required String credentialId,
-    required String error,
-  }) async {
-    markedFailures.add((credentialId: credentialId, error: error));
-    final existing = _store[credentialId];
-    if (existing != null) {
-      _store[credentialId] = existing.copyWith(
-        deploymentStatus: OZCredentialDeploymentStatus.failed,
-        deploymentError: error,
-      );
+  Future<void> saveNewRecord(OZStoredCredential record) async {
+    if (createPendingError != null) throw createPendingError!;
+    if (_store.containsKey(record.credentialId)) {
+      throw SmartAccountCredentialException.alreadyExists(record.credentialId);
     }
+    savedRecords.add(record);
+    _store[record.credentialId] = record;
   }
 
   @override
-  Future<void> setPrimary(String credentialId) async {
-    final existing = _store[credentialId];
-    if (existing != null) {
-      _store[credentialId] = existing.copyWith(isPrimary: true);
+  Future<void> saveRecord(OZStoredCredential record) async {
+    if (saveRecordError != null) throw saveRecordError!;
+    savedRecords.add(record);
+    final previous = _store[record.credentialId];
+    if (previous != null &&
+        record.deploymentStatus != OZCredentialDeploymentStatus.deployed &&
+        (previous.deploymentStatus != record.deploymentStatus ||
+            previous.deploymentError != record.deploymentError)) {
+      recordedOutcomes.add(record);
+      if (markError != null) throw markError!;
     }
+    _store[record.credentialId] = record;
   }
 
   @override
   Future<void> deleteCredential({required String credentialId}) async {
     deletedCredentialIds.add(credentialId);
+    onDeleteCredential?.call();
+    if (deleteCredentialError != null) throw deleteCredentialError!;
     _store.remove(credentialId);
   }
 
@@ -374,13 +473,17 @@ class StubContextRuleManager implements OZContextRuleManagerInterface {
   Future<List<int>> resolveContextRuleIdsForEntry(
     XdrSorobanAuthorizationEntry entry,
     List<OZSmartAccountSigner> signers,
-    List<OZParsedContextRule> contextRules,
-  ) async {
+    List<OZParsedContextRule> contextRules, {
+    int? latestLedger,
+  }) async {
     return resolved;
   }
 
   @override
   Future<List<XdrSCVal>> getAllContextRules({int? maxScanId}) async => allRules;
+
+  @override
+  Future<int> getContextRulesCount() async => allRules.length;
 
   @override
   Future<XdrSCVal> getContextRule(int id) async {
@@ -593,7 +696,7 @@ class MockSorobanServer extends SorobanServer {
   }
 
   T _materialise<T>(Object v, String methodName) {
-    if (v is Object Function()) {
+    if (v is Object? Function()) {
       return v() as T;
     }
     if (v is Exception || v is Error) {
@@ -717,18 +820,81 @@ class MockSorobanServer extends SorobanServer {
   }
 }
 
+/// Queues on [mock] the answers one `fundWallet` run consumes after
+/// Friendbot: account lookups that return the requested account, so the
+/// temporary account resolves; a balance read of 1005 XLM; the transfer
+/// simulation with a source-account entry for `transfer` on
+/// [nativeTokenContract] and a resource fee of 100; the latest ledger 4000;
+/// the re-simulation with a resource fee of 120; the RPC send as [hash]; and
+/// a successful poll at ledger 4100.
+void queueFundWalletAnswers(
+  MockSorobanServer mock, {
+  required String nativeTokenContract,
+  required String hash,
+}) {
+  mock.getAccountDefault = () =>
+      Account(mock.getAccountCalls.last, BigInt.from(7));
+  final balance = Util.bigIntToI128ScVal(
+    BigInt.from(1005) * BigInt.from(Util.stroopsPerXlm),
+  );
+  final transferEntry = XdrSorobanAuthorizationEntry(
+    XdrSorobanCredentials.forSourceAccount(),
+    XdrSorobanAuthorizedInvocation(
+      XdrSorobanAuthorizedFunction.forInvokeContractArgs(
+        XdrInvokeContractArgs(
+          XdrSCAddress.forContractId(nativeTokenContract),
+          'transfer',
+          const <XdrSCVal>[],
+        ),
+      ),
+      const <XdrSorobanAuthorizedInvocation>[],
+    ),
+  );
+  mock.simulateResponses.addAll(<SimulateTransactionResponse>[
+    SimulateTransactionResponse(<String, dynamic>{})
+      ..results = <SimulateTransactionResult>[
+        SimulateTransactionResult(
+          balance.toBase64EncodedXdrString(),
+          <String>[],
+        ),
+      ],
+    SimulateTransactionResponse(<String, dynamic>{})
+      ..results = <SimulateTransactionResult>[
+        SimulateTransactionResult('', <String>[
+          transferEntry.toBase64EncodedXdrString(),
+        ]),
+      ]
+      ..minResourceFee = 100,
+    SimulateTransactionResponse(<String, dynamic>{})
+      ..results = <SimulateTransactionResult>[]
+      ..minResourceFee = 120,
+  ]);
+  mock.latestLedgerResponses.add(
+    GetLatestLedgerResponse(<String, dynamic>{})..sequence = 4000,
+  );
+  mock.sendResponses.add(
+    SendTransactionResponse(<String, dynamic>{})
+      ..hash = hash
+      ..status = SendTransactionResponse.STATUS_PENDING,
+  );
+  mock.pollResponses.add(
+    GetTransactionResponse(<String, dynamic>{})
+      ..status = GetTransactionResponse.STATUS_SUCCESS
+      ..ledger = 4100,
+  );
+}
+
 /// The WASM hash of the stellar-accounts 0.8.0 build, which signs the
 /// preimage digest.
 const String v080AccountWasmHash =
     'c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1';
 
-/// The answer to the instance read a signing operation makes for the wallet
-/// [contractId]: its persistent instance entry running [executable] (by
-/// default the all-zero WASM hash, which no table maps, so the wallet signs
-/// the legacy digest), reported at [latestLedger].
-GetLedgerEntriesResponse walletInstanceLedgerEntries(
-  String contractId, {
-  XdrContractExecutable? executable,
+/// The answer to the instance read for the wallet [contractId]: its
+/// persistent instance entry with [entryXdr] as the base64 ledger entry
+/// data, passed as given and not decoded here, reported at [latestLedger].
+GetLedgerEntriesResponse rawWalletInstanceLedgerEntries(
+  String contractId,
+  String entryXdr, {
   int latestLedger = 1000,
 }) {
   final contract = XdrSCAddress.forContractId(contractId);
@@ -738,6 +904,73 @@ GetLedgerEntriesResponse walletInstanceLedgerEntries(
       XdrSCVal.forLedgerKeyContractInstance(),
       XdrContractDataDurability.PERSISTENT,
     );
+  return GetLedgerEntriesResponse(<String, dynamic>{})
+    ..entries = <LedgerEntry>[
+      LedgerEntry(
+        instanceKey.toBase64EncodedXdrString(),
+        entryXdr,
+        latestLedger,
+        latestLedger + 1000,
+        null,
+      ),
+    ]
+    ..latestLedger = latestLedger;
+}
+
+/// The answer to an instance read that finds no contract, at [latestLedger].
+GetLedgerEntriesResponse noLedgerEntries({int latestLedger = 1000}) =>
+    GetLedgerEntriesResponse(<String, dynamic>{})
+      ..entries = const <LedgerEntry>[]
+      ..latestLedger = latestLedger;
+
+/// The error the SDK's decoder throws for [entryXdr] as ledger entry data.
+/// Throws [StateError] when [entryXdr] decodes.
+Object ledgerEntryDataDecodeError(String entryXdr) {
+  try {
+    XdrLedgerEntryData.fromBase64EncodedXdrString(entryXdr);
+  } catch (e) {
+    return e;
+  }
+  throw StateError('$entryXdr decodes as ledger entry data');
+}
+
+/// Matches the error a connect throws when the instance entry [entryXdr] of
+/// [contractId] does not decode: a [SmartAccountTransactionSubmissionFailed]
+/// with the lookup message, whose cause is the decoder's own error.
+Matcher instanceEntryDecodeFailed(String contractId, String entryXdr) {
+  final decodeError = ledgerEntryDataDecodeError(entryXdr);
+  return isA<SmartAccountTransactionSubmissionFailed>()
+      .having(
+        (e) => e.code,
+        'code',
+        SmartAccountErrorCode.transactionSubmissionFailed,
+      )
+      .having(
+        (e) => e.message,
+        'message',
+        'Transaction submission failed: '
+            'Contract lookup failed for $contractId: '
+            'failed to decode the instance entry',
+      )
+      .having(
+        (e) => e.cause,
+        'cause',
+        isA<Object>()
+            .having((c) => c.runtimeType, 'type', decodeError.runtimeType)
+            .having((c) => '$c', 'text', '$decodeError'),
+      );
+}
+
+/// The answer to the instance read a signing operation makes for the wallet
+/// [contractId]: its persistent instance entry running [executable] (by
+/// default the stellar-contracts 1e513890 build, which signs the legacy
+/// digest), reported at [latestLedger].
+GetLedgerEntriesResponse walletInstanceLedgerEntries(
+  String contractId, {
+  XdrContractExecutable? executable,
+  int latestLedger = 1000,
+}) {
+  final contract = XdrSCAddress.forContractId(contractId);
   final data = XdrLedgerEntryData(XdrLedgerEntryType.CONTRACT_DATA)
     ..contractData = XdrContractDataEntry(
       XdrExtensionPoint(0),
@@ -746,22 +979,21 @@ GetLedgerEntriesResponse walletInstanceLedgerEntries(
       XdrContractDataDurability.PERSISTENT,
       XdrSCVal.forContractInstance(
         XdrSCContractInstance(
-          executable ?? XdrContractExecutable.forWasm(Uint8List(32)),
+          executable ??
+              XdrContractExecutable.forWasm(
+                Util.hexToBytes(
+                  '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
+                ),
+              ),
           null,
         ),
       ),
     );
-  return GetLedgerEntriesResponse(<String, dynamic>{})
-    ..entries = <LedgerEntry>[
-      LedgerEntry(
-        instanceKey.toBase64EncodedXdrString(),
-        data.toBase64EncodedXdrString(),
-        latestLedger,
-        latestLedger + 1000,
-        null,
-      ),
-    ]
-    ..latestLedger = latestLedger;
+  return rawWalletInstanceLedgerEntries(
+    contractId,
+    data.toBase64EncodedXdrString(),
+    latestLedger: latestLedger,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -797,6 +1029,7 @@ class RecordingWebAuthnProvider implements WebAuthnProvider {
       );
     }
     final v = queue.removeAt(0);
+    if (v is Object Function()) return v() as T;
     if (v is Exception || v is Error) {
       throw v;
     }
@@ -868,11 +1101,13 @@ class RecordingRelayerClient extends OZRelayerClient {
 class _RecordingDioAdapter implements dio.HttpClientAdapter {
   _RecordingDioAdapter({
     required this.responseBody,
+    this.responseForBody,
     this.statusCode = 200,
     this.throwError,
   });
 
   String responseBody;
+  final String Function(String? body)? responseForBody;
   int statusCode;
   Object? throwError;
 
@@ -912,7 +1147,7 @@ class _RecordingDioAdapter implements dio.HttpClientAdapter {
       throw error;
     }
     return dio.ResponseBody.fromString(
-      responseBody,
+      responseForBody?.call(capturedBodies.last) ?? responseBody,
       statusCode,
       headers: <String, List<String>>{
         'content-type': <String>['application/json'],
@@ -953,13 +1188,589 @@ typedef RelayerHarness = ({
 
 RelayerHarness buildRelayerHarness({
   String responseBody = '{"success":true,"hash":"deadbeef","status":"SUCCESS"}',
+  String Function(String? body)? responseForBody,
   int statusCode = 200,
   Object? throwError,
 }) {
   final adapter = _RecordingDioAdapter(
     responseBody: responseBody,
+    responseForBody: responseForBody,
     statusCode: statusCode,
     throwError: throwError,
   );
   return (client: RecordingRelayerClient(adapter), adapter: adapter);
+}
+
+/// Derives a wallet address from its stored credential ID and deployer.
+String deriveWalletAddress(
+  String credentialId,
+  KeyPair deployer, {
+  String? networkPassphrase,
+}) => SmartAccountUtils.deriveContractAddress(
+  credentialId: base64Url.decode(base64Url.normalize(credentialId)),
+  deployerPublicKey: deployer.accountId,
+  networkPassphrase: networkPassphrase ?? Network.TESTNET.networkPassphrase,
+);
+
+/// Decodes the signed transaction sent in a relayer request body.
+Transaction decodeRelayerTransaction(String? body) =>
+    AbstractTransaction.fromEnvelopeXdrString(
+          (jsonDecode(body!) as Map<String, dynamic>)['xdr'] as String,
+        )
+        as Transaction;
+
+/// Builds a creation with explicitly chosen arguments for confirmation tests.
+Transaction buildCreationTransaction({
+  required Transaction submitted,
+  required XdrContractIDPreimage preimage,
+  required Uint8List wasmHash,
+  required List<XdrSCVal> constructorArgs,
+  int copies = 1,
+}) {
+  final function =
+      XdrHostFunction(XdrHostFunctionType.HOST_FUNCTION_TYPE_CREATE_CONTRACT_V2)
+        ..createContractV2 = XdrCreateContractArgsV2(
+          preimage,
+          XdrContractExecutable.forWasm(wasmHash),
+          constructorArgs,
+        );
+  return Transaction(
+    submitted.sourceAccount,
+    submitted.fee,
+    submitted.sequenceNumber,
+    List.generate(
+      copies,
+      (_) => InvokeHostFunctionOperation(HostFunction.fromXdr(function)),
+    ),
+    submitted.memo,
+    submitted.preconditions,
+    sorobanTransactionData: submitted.sorobanTransactionData,
+  );
+}
+
+/// Wraps a submitted creation with a distinct outer transaction hash.
+FeeBumpTransaction wrapDeploymentFeeBump(Transaction submitted) =>
+    FeeBumpTransactionBuilder(submitted)
+        .setBaseFee(submitted.fee + 100)
+        .setFeeAccount(submitted.sourceAccount.accountId)
+        .build();
+
+/// Matches the refusal of the shared default deployer [accountId] as the
+/// source or fee payer of a transaction envelope.
+Matcher sharedDeployerSourceRefused(String accountId) => _envelopeSourceRefused(
+  'The shared default deployer, whose key is public, $accountId',
+);
+
+/// Matches the refusal of the `deployerSigner` deployer [accountId] as the
+/// source or fee payer of a transaction envelope.
+Matcher signerDeployerSourceRefused(String accountId) =>
+    _envelopeSourceRefused('The `deployerSigner` deployer $accountId');
+
+/// Matches the refusal of the keypair [accountId] without a secret as the
+/// source or fee payer of a transaction envelope.
+Matcher secretlessSourceRefused(String accountId) =>
+    _envelopeSourceRefused('The deployer without a secret $accountId');
+
+Matcher _envelopeSourceRefused(String deployer) =>
+    isA<SmartAccountTransactionSubmissionFailed>()
+        .having((e) => e.code.code, 'code', 5003)
+        .having(
+          (e) => e.message,
+          'message',
+          'Transaction submission failed: $deployer cannot source or pay a '
+              'transaction. Use a relayer or a `deployerKeypair` with its '
+              'secret.',
+        );
+
+/// A deployer whose envelope the SDK refuses to source: the deployer
+/// keypair the kit returns, the [signer] its config carries, and the matcher
+/// of its refusal.
+typedef SignOnlyDeployer = ({
+  KeyPair deployer,
+  RecordingDeployerSigner? signer,
+  Matcher Function(String accountId) refused,
+});
+
+/// The kinds of [signOnlyDeployer].
+const signOnlyDeployerKinds = [
+  'shared deployer',
+  'deployerSigner deployer',
+  'deployer without secret',
+];
+
+/// The shared default deployer, a `deployerSigner` deployer or a deployer
+/// keypair without a secret, by its [kind] in [signOnlyDeployerKinds].
+Future<SignOnlyDeployer> signOnlyDeployer(String kind) async {
+  final key = KeyPair.random();
+  return switch (kind) {
+    'shared deployer' => (
+      deployer: await OZSmartAccountConfig.createDefaultDeployer(),
+      signer: null,
+      refused: sharedDeployerSourceRefused,
+    ),
+    'deployerSigner deployer' => (
+      deployer: KeyPair.fromAccountId(key.accountId),
+      signer: RecordingDeployerSigner(key),
+      refused: signerDeployerSourceRefused,
+    ),
+    _ => (
+      deployer: KeyPair.fromAccountId(key.accountId),
+      signer: null,
+      refused: secretlessSourceRefused,
+    ),
+  };
+}
+
+/// An [OZDeployerSigner] that signs with [keyPair] and records each call;
+/// [respond], when set, answers in its place.
+class RecordingDeployerSigner extends OZDeployerSigner {
+  RecordingDeployerSigner(this.keyPair, {String? address})
+    : address = address ?? keyPair.accountId;
+
+  final KeyPair keyPair;
+
+  @override
+  final String address;
+
+  final calls = <({String preimageXdr, OZSignAuthEntryOptions options})>[];
+
+  FutureOr<OZSignAuthEntryResult> Function(String preimageXdr)? respond;
+
+  /// The base64 signature of [keyPair] over the SHA-256 hash of the
+  /// [preimageXdr] bytes.
+  String sign(String preimageXdr) =>
+      base64Encode(keyPair.sign(Util.hash(base64Decode(preimageXdr))));
+
+  @override
+  Future<OZSignAuthEntryResult> signAuthEntry(
+    String preimageXdr, {
+    required OZSignAuthEntryOptions options,
+  }) async {
+    calls.add((preimageXdr: preimageXdr, options: options));
+    return await respond?.call(preimageXdr) ??
+        OZSignAuthEntryResult(signedAuthEntry: sign(preimageXdr));
+  }
+}
+
+/// Matches the failure for the missing fee-paying deployer account
+/// [accountId].
+Matcher feePayingAccountMissing(String accountId) =>
+    isA<SmartAccountTransactionSubmissionFailed>()
+        .having((e) => e.code.code, 'code', 5003)
+        .having(
+          (e) => e.message,
+          'message',
+          'Transaction submission failed: The fee-paying source account '
+              '$accountId must exist on-chain to submit this transaction. Use '
+              'a relayer (fee sponsoring) so a sponsor account sources fees, '
+              'or configure a dedicated `deployerKeypair` you control and '
+              'fund that account.',
+        );
+
+/// Matches a simulation request whose transaction was built from [accountId]
+/// with sequence [sequence] (the source account's sequence plus one).
+Matcher simulatedFrom(String accountId, int sequence) =>
+    isA<SimulateTransactionRequest>()
+        .having(
+          (r) => r.transaction.sourceAccount.accountId,
+          'source',
+          accountId,
+        )
+        .having(
+          (r) => r.transaction.sequenceNumber,
+          'sequence',
+          BigInt.from(sequence),
+        );
+
+/// Matches a simulation request built from the null placeholder account with
+/// sequence 0.
+final Matcher simulatedFromPlaceholder = simulatedFrom(
+  SACClient.READ_ONLY_SOURCE_ACCOUNT_ID,
+  1,
+);
+
+/// Matches the public cancellation failure and the original Dio cause.
+Matcher cancelledFailure(dio.DioException cause) =>
+    isA<SmartAccountTransactionSubmissionFailed>()
+        .having((e) => e.code.code, 'code', 5003)
+        .having(
+          (e) => e.message,
+          'message',
+          'Transaction submission failed: Operation cancelled',
+        )
+        .having((e) => e.cause, 'cause', same(cause));
+
+Future<Object?> captureError(Future<Object?> Function() call) async {
+  try {
+    await call();
+    return null;
+  } catch (e) {
+    return e;
+  }
+}
+
+Future<OZStoredSession> connectPrevious(
+  FakePipelineKit kit, {
+  required String contractId,
+}) async {
+  kit.setConnected(credentialId: 'previous', contractId: contractId);
+  final session = OZStoredSession(
+    credentialId: 'previous',
+    contractId: contractId,
+    connectedAt: 1,
+    expiresAt: 9999999999999,
+  );
+  await kit.getStorage().saveSession(session);
+  return session;
+}
+
+/// Keeps expired sessions visible so wallet expiration handling can be tested.
+class RecordingSessionStorage extends OZInMemoryStorageAdapter {
+  RecordingSessionStorage([this.onSave]);
+  final void Function()? onSave;
+  void Function()? onRead;
+  void Function()? onClear;
+  int clearAttempts = 0;
+  OZStoredSession? _recordedSession;
+
+  @override
+  Future<OZStoredSession?> getSession() async {
+    onRead?.call();
+    return _recordedSession;
+  }
+
+  @override
+  Future<void> clearSession() async {
+    clearAttempts++;
+    onClear?.call();
+    _recordedSession = null;
+  }
+
+  @override
+  Future<void> saveSession(OZStoredSession session) async {
+    onSave?.call();
+    _recordedSession = session;
+  }
+}
+
+/// Wallet operations whose polling and visibility waits advance a fake clock.
+class TestWalletOperations extends OZWalletOperations {
+  TestWalletOperations(OZSmartAccountWalletKitInterface kit)
+    : this._(kit, _PipelineClock());
+
+  TestWalletOperations._(
+    OZSmartAccountWalletKitInterface kit,
+    _PipelineClock clock,
+  ) : super.withTiming(kit, now: clock.now, delay: clock.delay);
+}
+
+class _PipelineClock {
+  DateTime _now = DateTime.utc(2026);
+
+  DateTime now() => _now;
+
+  Future<void> delay(Duration duration) async {
+    _now = _now.add(duration);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Wallet birth: creation transactions, indexer answers and context rules.
+// ---------------------------------------------------------------------------
+
+/// The WebAuthn verifier and account WASM of [FakePipelineKit]'s default
+/// configuration.
+const String fakeKitVerifier =
+    'CDCYWK73YTYFJZZSJ5V7EDFNHYBG4QN3VUNG2IGD27KJDDPNCZKBCBXK';
+const String fakeKitWasmHash =
+    '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a';
+
+/// The signer vector of an account constructor: one WebAuthn signer of
+/// [verifier] with the key data of [publicKey] and [credentialId].
+XdrSCVal webAuthnSignersScVal(
+  Uint8List publicKey,
+  Uint8List credentialId, {
+  String verifier = fakeKitVerifier,
+}) => XdrSCVal.forVec([
+  OZExternalSigner(
+    verifier,
+    Uint8List.fromList([...publicKey, ...credentialId]),
+  ).toScVal(),
+]);
+
+/// A transaction of [deployer] that creates the wallet of [credentialId] as
+/// the kit builds it, with each part replaceable to break the birth
+/// profile; [copies] repeats the creation.
+Transaction walletCreation({
+  required KeyPair deployer,
+  required Uint8List credentialId,
+  Uint8List? publicKey,
+  String wasmHash = fakeKitWasmHash,
+  List<XdrSCVal>? constructorArgs,
+  Uint8List? salt,
+  int copies = 1,
+}) {
+  final preimage =
+      XdrContractIDPreimage(
+          XdrContractIDPreimageType.CONTRACT_ID_PREIMAGE_FROM_ADDRESS,
+        )
+        ..fromAddress = XdrContractIDPreimageFromAddress(
+          XdrSCAddress.forAccountId(deployer.accountId),
+          XdrUint256(salt ?? SmartAccountUtils.getContractSalt(credentialId)),
+        );
+  final function =
+      XdrHostFunction(XdrHostFunctionType.HOST_FUNCTION_TYPE_CREATE_CONTRACT_V2)
+        ..createContractV2 = XdrCreateContractArgsV2(
+          preimage,
+          XdrContractExecutable.forWasm(Util.hexToBytes(wasmHash)),
+          constructorArgs ??
+              [
+                webAuthnSignersScVal(
+                  publicKey ?? p256GeneratorPublicKey(),
+                  credentialId,
+                ),
+                XdrSCVal.forMap(<XdrSCMapEntry>[]),
+              ],
+        );
+  return Transaction(
+    MuxedAccount.fromAccountId(deployer.accountId)!,
+    100,
+    BigInt.one,
+    List.generate(
+      copies,
+      (_) => InvokeHostFunctionOperation(HostFunction.fromXdr(function)),
+    ),
+    Memo.none(),
+    null,
+  );
+}
+
+/// The hash of [transaction] on testnet, as lowercase hex.
+String testnetHash(AbstractTransaction transaction) =>
+    Util.bytesToHex(transaction.hash(Network.TESTNET));
+
+/// The RPC answer for an applied [transaction].
+GetTransactionResponse transactionFound(
+  AbstractTransaction transaction, {
+  bool successful = true,
+  int? ledger = 50,
+}) => GetTransactionResponse(<String, dynamic>{})
+  ..status = successful
+      ? GetTransactionResponse.STATUS_SUCCESS
+      : GetTransactionResponse.STATUS_FAILED
+  ..envelopeXdr = transaction.toEnvelopeXdrBase64()
+  ..ledger = ledger;
+
+/// The RPC answer for a transaction it does not hold.
+GetTransactionResponse transactionNotFound() =>
+    GetTransactionResponse(<String, dynamic>{})
+      ..status = GetTransactionResponse.STATUS_NOT_FOUND;
+
+/// A schema-2 indexer answer for [credentialId] holding [contracts].
+String indexerAnswer(
+  Uint8List credentialId, {
+  List<Map<String, Object?>> contracts = const [],
+  bool complete = true,
+  int indexedThroughLedger = 1000,
+  List<String>? incompleteReasons,
+}) => jsonEncode({
+  'schema': 2,
+  'complete': complete,
+  'indexed_through_ledger': indexedThroughLedger,
+  'credentialId': Util.bytesToHex(credentialId),
+  'contracts': contracts,
+  'count': contracts.length,
+  if (incompleteReasons != null) 'incompleteReasons': incompleteReasons,
+});
+
+/// A complete indexer candidate for [contractId] created by [creationHash]
+/// in [creationLedger].
+Map<String, Object?> indexerCandidate(
+  String contractId, {
+  required String creationHash,
+  int creationLedger = 50,
+  String birthWasmHash = fakeKitWasmHash,
+}) => {
+  'contract_id': contractId,
+  'context_rule_count': 1,
+  'external_signer_count': 1,
+  'delegated_signer_count': 0,
+  'native_signer_count': 0,
+  'first_seen_ledger': creationLedger,
+  'last_seen_ledger': creationLedger,
+  'context_rule_ids': [0],
+  'birth_wasm_hash': birthWasmHash,
+  'creation_transaction_hash': creationHash,
+  'creation_ledger': creationLedger,
+  'current_wasm_hash': fakeKitWasmHash,
+  'derived_address': true,
+  'collision': false,
+  'incomplete': false,
+};
+
+/// The contract call a simulation [request] makes.
+XdrInvokeContractArgs simulatedInvocation(SimulateTransactionRequest request) =>
+    (request.transaction.operations.single as InvokeHostFunctionOperation)
+        .function
+        .toXdr()
+        .invokeContract!;
+
+/// A context rule as `get_context_rule` returns it.
+XdrSCVal contextRuleScVal({
+  int id = 0,
+  required List<XdrSCVal> signers,
+  int? validUntil,
+}) => XdrSCVal.forMap([
+  XdrSCMapEntry(
+    XdrSCVal.forSymbol('context_type'),
+    XdrSCVal.forVec([XdrSCVal.forSymbol('Default')]),
+  ),
+  XdrSCMapEntry(XdrSCVal.forSymbol('id'), XdrSCVal.forU32(id)),
+  XdrSCMapEntry(XdrSCVal.forSymbol('name'), XdrSCVal.forString('default')),
+  XdrSCMapEntry(XdrSCVal.forSymbol('policies'), XdrSCVal.forVec([])),
+  XdrSCMapEntry(XdrSCVal.forSymbol('policy_ids'), XdrSCVal.forVec([])),
+  XdrSCMapEntry(XdrSCVal.forSymbol('signer_ids'), XdrSCVal.forVec([])),
+  XdrSCMapEntry(XdrSCVal.forSymbol('signers'), XdrSCVal.forVec(signers)),
+  XdrSCMapEntry(
+    XdrSCVal.forSymbol('valid_until'),
+    validUntil == null ? XdrSCVal.forVoid() : XdrSCVal.forU32(validUntil),
+  ),
+]);
+
+/// A simulation that returns [value] at [latestLedger].
+SimulateTransactionResponse simulationReturning(
+  XdrSCVal value, {
+  int latestLedger = 1000,
+}) => SimulateTransactionResponse(<String, dynamic>{})
+  ..results = [SimulateTransactionResult(value.toBase64EncodedXdrString(), [])]
+  ..latestLedger = latestLedger;
+
+/// A simulation that fails with [error] at [latestLedger].
+SimulateTransactionResponse simulationFailing(
+  String error, {
+  int latestLedger = 1000,
+}) => SimulateTransactionResponse(<String, dynamic>{})
+  ..resultError = error
+  ..latestLedger = latestLedger;
+
+/// A wallet whose birth signer is the passkey [credentialId], created by
+/// [deployer] as the kit creates it, with the answers a verified connect
+/// reads queued on demand.
+class ConnectableWallet {
+  ConnectableWallet({KeyPair? deployer, Uint8List? credentialId})
+    : deployer = deployer ?? KeyPair.random(),
+      credentialId =
+          credentialId ??
+          Uint8List.fromList(utf8.encode('connectable-passkey'));
+
+  final KeyPair deployer;
+  final Uint8List credentialId;
+
+  /// The credential ID as the SDK stores it.
+  String get credentialIdB64 =>
+      base64Url.encode(credentialId).replaceAll('=', '');
+
+  Uint8List get publicKey => p256GeneratorPublicKey();
+
+  String get contractId => SmartAccountUtils.deriveContractAddress(
+    credentialId: credentialId,
+    deployerPublicKey: deployer.accountId,
+    networkPassphrase: Network.TESTNET.networkPassphrase,
+  );
+
+  Transaction get creation =>
+      walletCreation(deployer: deployer, credentialId: credentialId);
+
+  /// The record of the birth signer approved on this device.
+  OZStoredCredential approvedRecord() => OZStoredCredential(
+    credentialId: credentialIdB64,
+    publicKey: publicKey,
+    contractId: contractId,
+    deploymentStatus: OZCredentialDeploymentStatus.deployed,
+    birthWasmHash: fakeKitWasmHash,
+    isPrimary: true,
+  );
+
+  /// The indexer answer that names the wallet's creation.
+  String get indexerBody => indexerAnswer(
+    credentialId,
+    contracts: [
+      indexerCandidate(contractId, creationHash: testnetHash(creation)),
+    ],
+  );
+
+  /// A passkey assertion of the wallet's passkey with a minimal DER
+  /// signature; the simulated verifier decides whether it verifies.
+  WebAuthnAuthenticationResult assertion() => WebAuthnAuthenticationResult(
+    credentialId: credentialId,
+    authenticatorData: Uint8List(37),
+    clientDataJSON: Uint8List.fromList(utf8.encode('{}')),
+    signature: Uint8List.fromList([0x30, 6, 2, 1, 1, 2, 1, 1]),
+  );
+
+  /// Queues the read of the wallet's instance, running [executable].
+  void queueInstance(
+    MockSorobanServer rpc, {
+    XdrContractExecutable? executable,
+    int latestLedger = 1000,
+  }) => rpc.ledgerEntriesResponses.add(
+    walletInstanceLedgerEntries(
+      contractId,
+      executable: executable,
+      latestLedger: latestLedger,
+    ),
+  );
+
+  /// Queues the RPC answer for the wallet's creation transaction.
+  void queueCreation(MockSorobanServer rpc) =>
+      rpc.getTransactionResponses.add(transactionFound(creation));
+
+  /// Queues rule 0 holding the passkey, expiring at [validUntil].
+  void queueRule(MockSorobanServer rpc, {int? validUntil}) =>
+      rpc.simulateResponses.add(
+        simulationReturning(
+          contextRuleScVal(
+            signers: webAuthnSignersScVal(publicKey, credentialId).vec!,
+            validUntil: validUntil,
+          ),
+        ),
+      );
+
+  /// Queues the verifier's answer for an assertion.
+  void queueVerifier(MockSorobanServer rpc, {bool verified = true}) => rpc
+      .simulateResponses
+      .add(simulationReturning(XdrSCVal.forBool(verified)));
+
+  /// Queues every answer of a first connect on a device without a record:
+  /// instance, creation, rule and verifier.
+  void queueFirstConnect(MockSorobanServer rpc) {
+    queueInstance(rpc);
+    queueCreation(rpc);
+    queueRule(rpc);
+    queueVerifier(rpc);
+  }
+
+  /// A kit whose configured deployer created the wallet, with a real
+  /// context-rule parser and an indexer that names the creation.
+  FakePipelineKit kit({
+    required MockSorobanServer rpc,
+    OZStorageAdapter? storage,
+    OZWalletCredentialManagerInterface? credentialManager,
+    WebAuthnProvider? webauthnProvider,
+  }) {
+    final kit = FakePipelineKit(
+      sorobanServer: rpc,
+      deployer: deployer,
+      storage: storage,
+      credentialManager: credentialManager,
+      indexerClient: buildIndexerHarness(responseBody: indexerBody).client,
+      contextRuleManager: OZContextRuleManager(FakePipelineKit()),
+    );
+    if (webauthnProvider != null) {
+      kit.replaceConfig(
+        kit.config.copyWith(webauthnProvider: webauthnProvider),
+      );
+    }
+    return kit;
+  }
 }

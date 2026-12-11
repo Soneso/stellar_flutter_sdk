@@ -8,7 +8,7 @@ const String _validPassphrase = 'Test SDF Network ; September 2015';
 const String _publicPassphrase =
     'Public Global Stellar Network ; September 2015';
 const String _validWasmHash =
-    'a000000000000000000000000000000000000000000000000000000000000000';
+    '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a';
 const String _validVerifier =
     'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM';
 
@@ -61,7 +61,7 @@ void main() {
       );
     });
 
-    test('testWebauthnVerifierAddress_startsWithGThrows', () {
+    test('testWebauthnVerifierAddress_rejectsNonContractKeys', () {
       expect(
         () => OZSmartAccountConfig(
           rpcUrl: _validRpcUrl,
@@ -71,6 +71,19 @@ void main() {
         ),
         throwsA(isA<SmartAccountInvalidConfig>()),
       );
+
+      final input = KeyPair.random().secretSeed;
+
+      Object? failure;
+      try {
+        _validConfig(webauthnVerifierAddress: input);
+      } catch (e) {
+        failure = e;
+      }
+      expect(failure.runtimeType == SmartAccountInvalidConfig, isTrue);
+      final error = failure as SmartAccountInvalidConfig;
+      expect(error.message.contains(input), isFalse);
+      expect(error.message.contains('a secret seed (S...)'), isTrue);
     });
 
     test('testWebauthnVerifierAddress_tooShortThrows', () {
@@ -151,6 +164,18 @@ void main() {
           rpcUrl: _validRpcUrl,
           networkPassphrase: _validPassphrase,
           accountWasmHash: 'abcdef',
+          webauthnVerifierAddress: _validVerifier,
+        ),
+        throwsA(isA<SmartAccountInvalidConfig>()),
+      );
+    });
+
+    test('testAccountWasmHash_unmappedHashThrows', () {
+      expect(
+        () => OZSmartAccountConfig(
+          rpcUrl: _validRpcUrl,
+          networkPassphrase: _validPassphrase,
+          accountWasmHash: 'f' * 64,
           webauthnVerifierAddress: _validVerifier,
         ),
         throwsA(isA<SmartAccountInvalidConfig>()),
@@ -943,6 +968,634 @@ void main() {
       expect(a.hashCode, equals(b.hashCode));
     });
   });
+
+  group('acceptedWasmHashes', () {
+    const hash1e51 =
+        '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a';
+    const hash073 =
+        '203e2970d9fed24fb5fca2e0aeebb3c1e4648b76dd6601567178e6474c9fec6f';
+    const hash080 =
+        'c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1';
+    final unmappedHash = 'f' * 64;
+
+    OZSmartAccountConfig makeConfig({
+      String accountWasmHash = hash1e51,
+      Map<String, OZAuthDigestScheme> authDigestSchemes =
+          const <String, OZAuthDigestScheme>{},
+      List<String>? acceptedWasmHashes,
+    }) => OZSmartAccountConfig(
+      rpcUrl: _validRpcUrl,
+      networkPassphrase: _validPassphrase,
+      accountWasmHash: accountWasmHash,
+      webauthnVerifierAddress: _validVerifier,
+      authDigestSchemes: authDigestSchemes,
+      acceptedWasmHashes: acceptedWasmHashes,
+    );
+
+    test('default resolves to lowercase accountWasmHash alone', () {
+      final config = makeConfig(accountWasmHash: hash1e51.toUpperCase());
+
+      expect(config.acceptedWasmHashes, const <String>[hash1e51]);
+      expect(
+        () => config.acceptedWasmHashes.add(hash073),
+        throwsUnsupportedError,
+      );
+    });
+
+    test('explicit empty list throws SmartAccountInvalidConfig', () {
+      expect(
+        () => makeConfig(acceptedWasmHashes: const <String>[]),
+        throwsA(
+          isA<SmartAccountInvalidConfig>().having(
+            (e) => e.message,
+            'message',
+            'Invalid configuration: acceptedWasmHashes must not be empty; '
+                'omit it to accept only accountWasmHash',
+          ),
+        ),
+      );
+    });
+
+    test('invalid hex entries throw naming the entry', () {
+      for (final bad in <String>['a' * 63, 'g' * 64]) {
+        expect(
+          () => makeConfig(acceptedWasmHashes: <String>[hash1e51, bad]),
+          throwsA(
+            isA<SmartAccountInvalidConfig>().having(
+              (e) => e.message,
+              'message',
+              'Invalid configuration: acceptedWasmHashes entry must be a '
+                  '64-character hex string (SHA-256 of WASM), got: $bad',
+            ),
+          ),
+        );
+      }
+    });
+
+    test(
+      'uppercase and mixed-case entries normalize and collapse duplicates',
+      () {
+        final mixed =
+            '${hash073.substring(0, 32).toUpperCase()}${hash073.substring(32)}';
+        final config = makeConfig(
+          acceptedWasmHashes: <String>[
+            hash1e51.toUpperCase(),
+            mixed,
+            hash1e51,
+            hash073.toUpperCase(),
+          ],
+        );
+
+        expect(config.acceptedWasmHashes, const <String>[hash1e51, hash073]);
+        expect(config.acceptedCodeSchemes, const <String, OZAuthDigestScheme>{
+          hash1e51: OZAuthDigestScheme.legacyConcat,
+          hash073: OZAuthDigestScheme.legacyConcat,
+        });
+      },
+    );
+
+    test('list without accountWasmHash throws naming accountWasmHash', () {
+      expect(
+        () => makeConfig(
+          accountWasmHash: hash1e51.toUpperCase(),
+          acceptedWasmHashes: const <String>[hash073, hash080],
+        ),
+        throwsA(
+          isA<SmartAccountInvalidConfig>().having(
+            (e) => e.message,
+            'message',
+            'Invalid configuration: acceptedWasmHashes must contain '
+                'accountWasmHash ($hash1e51)',
+          ),
+        ),
+      );
+    });
+
+    test('unmapped entry throws unless mapped in authDigestSchemes', () {
+      expect(
+        () => makeConfig(acceptedWasmHashes: <String>[hash1e51, unmappedHash]),
+        throwsA(
+          isA<SmartAccountInvalidConfig>().having(
+            (e) => e.message,
+            'message',
+            'Invalid configuration: acceptedWasmHashes entry $unmappedHash '
+                'has no digest scheme; add it to authDigestSchemes',
+          ),
+        ),
+      );
+
+      final mapped = makeConfig(
+        acceptedWasmHashes: <String>[hash1e51, unmappedHash],
+        authDigestSchemes: <String, OZAuthDigestScheme>{
+          unmappedHash: OZAuthDigestScheme.preimageV1,
+        },
+      );
+      expect(mapped.acceptedWasmHashes, <String>[hash1e51, unmappedHash]);
+      expect(
+        mapped.acceptedCodeSchemes[unmappedHash],
+        OZAuthDigestScheme.preimageV1,
+      );
+    });
+
+    test(
+      'built-in table maps 1b5f4534, 203e2970 and c514d35e without config',
+      () {
+        final c1 = makeConfig(accountWasmHash: hash1e51);
+        final c2 = makeConfig(accountWasmHash: hash073);
+        final c3 = makeConfig(accountWasmHash: hash080);
+
+        expect(
+          c1.acceptedCodeSchemes[hash1e51],
+          OZAuthDigestScheme.legacyConcat,
+        );
+        expect(
+          c2.acceptedCodeSchemes[hash073],
+          OZAuthDigestScheme.legacyConcat,
+        );
+        expect(c3.acceptedCodeSchemes[hash080], OZAuthDigestScheme.preimageV1);
+      },
+    );
+
+    test('builder and copyWith pass acceptedWasmHashes through', () {
+      final built = OZSmartAccountConfig.builder(
+        rpcUrl: _validRpcUrl,
+        networkPassphrase: _validPassphrase,
+        accountWasmHash: hash1e51,
+        webauthnVerifierAddress: _validVerifier,
+      ).acceptedWasmHashes(const <String>[hash1e51, hash073]).build();
+
+      expect(built.acceptedWasmHashes, const <String>[hash1e51, hash073]);
+      expect(
+        built.copyWith(timeoutInSeconds: 45).acceptedWasmHashes,
+        const <String>[hash1e51, hash073],
+      );
+      expect(
+        built
+            .copyWith(acceptedWasmHashes: const <String>[hash1e51, hash080])
+            .acceptedWasmHashes,
+        const <String>[hash1e51, hash080],
+      );
+    });
+
+    test('builder setting a list then null builds the default', () {
+      final built =
+          OZSmartAccountConfig.builder(
+                rpcUrl: _validRpcUrl,
+                networkPassphrase: _validPassphrase,
+                accountWasmHash: hash1e51,
+                webauthnVerifierAddress: _validVerifier,
+              )
+              .acceptedWasmHashes(const <String>[hash1e51, hash073])
+              .acceptedWasmHashes(null)
+              .build();
+
+      expect(built.acceptedWasmHashes, const <String>[hash1e51]);
+      expect(built, equals(makeConfig(accountWasmHash: hash1e51)));
+    });
+
+    test(
+      'copyWith follows accountWasmHash when omitted, validates explicit list',
+      () {
+        final implicitConfig = makeConfig(accountWasmHash: hash1e51);
+        final copiedImplicit = implicitConfig.copyWith(
+          accountWasmHash: hash080,
+        );
+        expect(copiedImplicit.acceptedWasmHashes, const <String>[hash080]);
+        expect(
+          copiedImplicit.acceptedCodeSchemes,
+          const <String, OZAuthDigestScheme>{
+            hash080: OZAuthDigestScheme.preimageV1,
+          },
+        );
+
+        final explicitConfig = makeConfig(
+          accountWasmHash: hash1e51,
+          acceptedWasmHashes: const <String>[hash1e51, hash073],
+        );
+        expect(
+          () => explicitConfig.copyWith(accountWasmHash: hash080),
+          throwsA(
+            isA<SmartAccountInvalidConfig>().having(
+              (e) => e.message,
+              'message',
+              'Invalid configuration: acceptedWasmHashes must contain '
+                  'accountWasmHash ($hash080)',
+            ),
+          ),
+        );
+      },
+    );
+
+    test('equality and hashCode compare resolved acceptedWasmHashes', () {
+      final defaultConfig = makeConfig(accountWasmHash: hash1e51);
+      final explicitUpper = makeConfig(
+        accountWasmHash: hash1e51,
+        acceptedWasmHashes: <String>[hash1e51.toUpperCase()],
+      );
+      final wider = makeConfig(
+        accountWasmHash: hash1e51,
+        acceptedWasmHashes: const <String>[hash1e51, hash073],
+      );
+
+      expect(defaultConfig, equals(explicitUpper));
+      expect(defaultConfig.hashCode, equals(explicitUpper.hashCode));
+      expect(defaultConfig == wider, isFalse);
+    });
+  });
+
+  group('birth profile configuration', () {
+    const hash1e51 =
+        '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a';
+    final unmappedHash = 'f' * 64;
+    final policy = StrKey.encodeContractId(Uint8List(32));
+    final policySet = <String, OZPolicyInstallParams>{
+      policy: const OZSimpleThresholdPolicyParams(threshold: 1),
+    };
+
+    OZSmartAccountConfig makeConfig({
+      String networkPassphrase = _validPassphrase,
+      List<String>? acceptedBirthWasmHashes,
+      List<String> acceptedDeployers = const <String>[],
+      List<Map<String, OZPolicyInstallParams>> acceptedPolicySets =
+          const <Map<String, OZPolicyInstallParams>>[],
+      OZHorizonUrl horizonUrl = const OZHorizonUrlNetworkDefault(),
+    }) => OZSmartAccountConfig(
+      rpcUrl: _validRpcUrl,
+      networkPassphrase: networkPassphrase,
+      accountWasmHash: hash1e51.toUpperCase(),
+      webauthnVerifierAddress: _validVerifier,
+      acceptedBirthWasmHashes: acceptedBirthWasmHashes,
+      acceptedDeployers: acceptedDeployers,
+      acceptedPolicySets: acceptedPolicySets,
+      horizonUrl: horizonUrl,
+    );
+
+    Matcher invalidConfig(String message) => throwsA(
+      isA<SmartAccountInvalidConfig>().having(
+        (e) => e.message,
+        'message',
+        'Invalid configuration: $message',
+      ),
+    );
+
+    test('defaults', () {
+      final config = makeConfig();
+      expect(config.acceptedBirthWasmHashes, const <String>[hash1e51]);
+      expect(config.acceptedDeployers, isEmpty);
+      expect(config.acceptedPolicySets, isEmpty);
+      expect(config.encodedAcceptedPolicySets, isEmpty);
+      expect(config.horizonUrl, const OZHorizonUrlNetworkDefault());
+    });
+
+    test('acceptedBirthWasmHashes needs no digest scheme and normalizes', () {
+      final config = makeConfig(
+        acceptedBirthWasmHashes: <String>[
+          unmappedHash.toUpperCase(),
+          hash1e51,
+          unmappedHash,
+        ],
+      );
+      expect(config.acceptedBirthWasmHashes, <String>[unmappedHash, hash1e51]);
+      expect(config.acceptedWasmHashes, const <String>[hash1e51]);
+    });
+
+    test('acceptedBirthWasmHashes refuses an empty or invalid list', () {
+      expect(
+        () => makeConfig(acceptedBirthWasmHashes: const <String>[]),
+        invalidConfig(
+          'acceptedBirthWasmHashes must not be empty; omit it to accept only '
+          'accountWasmHash',
+        ),
+      );
+      expect(
+        () => makeConfig(acceptedBirthWasmHashes: <String>[hash1e51, 'a' * 63]),
+        invalidConfig(
+          'acceptedBirthWasmHashes entry must be a 64-character hex string '
+          '(SHA-256 of WASM), got: ${'a' * 63}',
+        ),
+      );
+      expect(
+        () => makeConfig(acceptedBirthWasmHashes: <String>[unmappedHash]),
+        invalidConfig(
+          'acceptedBirthWasmHashes must contain accountWasmHash ($hash1e51)',
+        ),
+      );
+      final seed = KeyPair.random().secretSeed;
+      expect(
+        () => makeConfig(acceptedBirthWasmHashes: <String>[seed]),
+        throwsA(
+          isA<SmartAccountInvalidConfig>().having(
+            (e) => e.message,
+            'message',
+            allOf(contains('a secret seed (S...)'), isNot(contains(seed))),
+          ),
+        ),
+      );
+    });
+
+    test('acceptedDeployers takes account addresses only', () {
+      final deployer = KeyPair.random().accountId;
+      expect(makeConfig(acceptedDeployers: [deployer]).acceptedDeployers, [
+        deployer,
+      ]);
+      expect(
+        () => makeConfig(acceptedDeployers: [deployer, _validVerifier]),
+        invalidConfig(
+          'acceptedDeployers entry must be an account (G...) address, got: '
+          'a contract (C...) address: $_validVerifier',
+        ),
+      );
+      final seed = KeyPair.random().secretSeed;
+      expect(
+        () => makeConfig(acceptedDeployers: [seed]),
+        throwsA(
+          isA<SmartAccountInvalidConfig>().having(
+            (e) => e.message,
+            'message',
+            allOf(contains('a secret seed (S...)'), isNot(contains(seed))),
+          ),
+        ),
+      );
+    });
+
+    test('acceptedPolicySets are validated and encoded at construction', () {
+      final config = makeConfig(
+        acceptedPolicySets: [<String, OZPolicyInstallParams>{}, policySet],
+      );
+      expect(
+        config.encodedAcceptedPolicySets.map(OZPolicyManager.scValToXdrBytes),
+        [
+          OZPolicyManager.scValToXdrBytes(
+            XdrSCVal.forMap(const <XdrSCMapEntry>[]),
+          ),
+          OZPolicyManager.scValToXdrBytes(
+            OZPolicyManager.policiesToScVal({
+              policy: policySet[policy]!.toScVal(),
+            }),
+          ),
+        ],
+      );
+      expect(
+        () => makeConfig(
+          acceptedPolicySets: [
+            policySet,
+            <String, OZPolicyInstallParams>{
+              policy: const OZSimpleThresholdPolicyParams(threshold: 0),
+            },
+          ],
+        ),
+        throwsA(
+          isA<SmartAccountInvalidConfig>().having(
+            (e) => e.message,
+            'message',
+            startsWith('Invalid configuration: acceptedPolicySets[1]: '),
+          ),
+        ),
+      );
+    });
+
+    test('horizonUrl resolves the network default, disabled and custom', () {
+      expect(
+        makeConfig().effectiveHorizonUrl(),
+        'https://horizon-testnet.stellar.org',
+      );
+      expect(
+        makeConfig(networkPassphrase: _publicPassphrase).effectiveHorizonUrl(),
+        'https://horizon.stellar.org',
+      );
+      expect(
+        makeConfig(
+          networkPassphrase: 'Standalone Network ; February 2017',
+        ).effectiveHorizonUrl(),
+        isNull,
+      );
+      expect(
+        makeConfig(
+          horizonUrl: const OZHorizonUrlDisabled(),
+        ).effectiveHorizonUrl(),
+        isNull,
+      );
+      expect(
+        makeConfig(
+          horizonUrl: const OZHorizonUrlCustom('https://history.example/'),
+        ).effectiveHorizonUrl(),
+        'https://history.example',
+      );
+      expect(
+        makeConfig(
+          horizonUrl: const OZHorizonUrlCustom('http://localhost:8000'),
+        ).effectiveHorizonUrl(),
+        'http://localhost:8000',
+      );
+    });
+
+    test('a custom horizonUrl uses the indexer URL rule', () {
+      expect(
+        () => makeConfig(
+          horizonUrl: const OZHorizonUrlCustom('http://history.example'),
+        ),
+        invalidConfig(
+          'Horizon URL must use HTTPS (or http://localhost for development): '
+          'http://history.example',
+        ),
+      );
+      expect(
+        () => makeConfig(horizonUrl: const OZHorizonUrlCustom('https://')),
+        invalidConfig('Horizon URL must include a host: https://'),
+      );
+    });
+
+    test('builder, copyWith and equality carry the new fields', () {
+      final deployer = KeyPair.random().accountId;
+      const custom = OZHorizonUrlCustom('https://history.example');
+      final built =
+          OZSmartAccountConfig.builder(
+                rpcUrl: _validRpcUrl,
+                networkPassphrase: _validPassphrase,
+                accountWasmHash: hash1e51.toUpperCase(),
+                webauthnVerifierAddress: _validVerifier,
+              )
+              .acceptedBirthWasmHashes([hash1e51, unmappedHash])
+              .acceptedDeployers([deployer])
+              .acceptedPolicySets([policySet])
+              .horizonUrl(custom)
+              .build();
+      final direct = makeConfig(
+        acceptedBirthWasmHashes: [hash1e51, unmappedHash],
+        acceptedDeployers: [deployer],
+        acceptedPolicySets: [policySet],
+        horizonUrl: custom,
+      );
+      expect(built, direct);
+      expect(built.hashCode, direct.hashCode);
+      expect(
+        built.copyWith(timeoutInSeconds: 45).copyWith(timeoutInSeconds: 30),
+        direct,
+      );
+
+      for (final changed in [
+        built.copyWith(acceptedBirthWasmHashes: [hash1e51]),
+        built.copyWith(acceptedDeployers: const <String>[]),
+        built.copyWith(acceptedPolicySets: const []),
+        built.copyWith(horizonUrl: const OZHorizonUrlDisabled()),
+      ]) {
+        expect(changed == direct, isFalse);
+      }
+      // New instances, so equality does not rest on one canonical constant.
+      final disabled = makeConfig(horizonUrl: OZHorizonUrlDisabled());
+      final disabledAgain = makeConfig(horizonUrl: OZHorizonUrlDisabled());
+      expect(disabled, disabledAgain);
+      expect(disabled.hashCode, disabledAgain.hashCode);
+      expect(disabled == makeConfig(), isFalse);
+      final url = 'https://a.example';
+      expect(OZHorizonUrlCustom(url), OZHorizonUrlCustom(url));
+      expect(
+        OZHorizonUrlCustom(url).hashCode,
+        OZHorizonUrlCustom(url).hashCode,
+      );
+      expect(OZHorizonUrlCustom(url) == OZHorizonUrlCustom('$url/x'), isFalse);
+    });
+  });
+
+  group('deployerSigner', () {
+    final address = KeyPair.random().accountId;
+    OZSmartAccountConfig Function(OZDeployerSigner?, KeyPair?) via(
+      String entry,
+    ) =>
+        (signer, keypair) => switch (entry) {
+          'constructor' => OZSmartAccountConfig(
+            rpcUrl: _validRpcUrl,
+            networkPassphrase: _validPassphrase,
+            accountWasmHash: _validWasmHash,
+            webauthnVerifierAddress: _validVerifier,
+            deployerKeypair: keypair,
+            deployerSigner: signer,
+          ),
+          'builder' => OZSmartAccountConfig.builder(
+            rpcUrl: _validRpcUrl,
+            networkPassphrase: _validPassphrase,
+            accountWasmHash: _validWasmHash,
+            webauthnVerifierAddress: _validVerifier,
+          ).deployerKeypair(keypair).deployerSigner(signer).build(),
+          _ => _validConfig().copyWith(
+            deployerKeypair: keypair,
+            deployerSigner: signer,
+          ),
+        };
+
+    Matcher invalid(String details) => isA<SmartAccountInvalidConfig>().having(
+      (e) => e.message,
+      'message',
+      'Invalid configuration: $details',
+    );
+
+    for (final entry in ['constructor', 'builder', 'copyWith']) {
+      test('$entry refuses deployerKeypair with deployerSigner', () {
+        expect(
+          () => via(entry)(_TestDeployerSigner(address), KeyPair.random()),
+          throwsA(
+            invalid(
+              'deployerKeypair and deployerSigner are mutually exclusive; '
+              'set one of them',
+            ),
+          ),
+        );
+      });
+
+      test('$entry refuses a signer address that is not a G-address', () {
+        final seed = KeyPair.random().secretSeed;
+        final muxed = StrKey.encodeStellarMuxedAccountId(Uint8List(40));
+        final contract = StrKey.encodeContractId(Uint8List(32));
+        final muxedContract = StrKey.encodeMuxedContractId(Uint8List(40));
+        for (final (value, shown) in [
+          (muxed, 'a muxed account (M...) address: $muxed'),
+          (contract, 'a contract (C...) address: $contract'),
+          (muxedContract, 'a muxed contract (W...) address: $muxedContract'),
+          (seed, 'a secret seed (S...)'),
+        ]) {
+          expect(
+            () => via(entry)(_TestDeployerSigner(value), null),
+            throwsA(
+              invalid(
+                'deployerSigner.address must be an account (G...) address, '
+                'got: $shown',
+              ),
+            ),
+          );
+        }
+      });
+
+      test('$entry carries the signer and resolves a deployer without a '
+          'secret', () async {
+        final signer = _TestDeployerSigner(address);
+        final config = via(entry)(signer, null);
+
+        expect(config.deployerSigner, same(signer));
+        final deployer = await config.effectiveDeployer();
+        expect(deployer.accountId, address);
+        expect(deployer.canSign(), isFalse);
+
+        final kit = OZSmartAccountKit.create(config: config);
+        try {
+          final first = await kit.getDeployer();
+          expect(first.accountId, address);
+          expect(first.canSign(), isFalse);
+          expect(await kit.getDeployer(), same(first));
+        } finally {
+          await kit.close();
+        }
+      });
+    }
+
+    test('copyWith keeps or clears the signer', () {
+      final signer = _TestDeployerSigner(address);
+      final config = _validConfig().copyWith(deployerSigner: signer);
+
+      expect(config.copyWith(timeoutInSeconds: 5).deployerSigner, same(signer));
+      expect(
+        config
+            .copyWith(deployerSigner: null, setDeployerSigner: true)
+            .deployerSigner,
+        isNull,
+      );
+    });
+
+    test('equality compares the signer by identity', () {
+      final signer = _TestDeployerSigner(address);
+      final config = _validConfig().copyWith(deployerSigner: signer);
+      final copy = config.copyWith(timeoutInSeconds: config.timeoutInSeconds);
+      final other = _validConfig().copyWith(
+        deployerSigner: _TestDeployerSigner(address),
+      );
+
+      expect(_TestDeployerSigner(address), _TestDeployerSigner(address));
+      expect(copy, config);
+      expect(copy.hashCode, config.hashCode);
+      expect(other == config, isFalse);
+      expect(other == _validConfig(), isFalse);
+    });
+  });
+}
+
+/// An [OZDeployerSigner] whose instances all compare equal, so that config
+/// equality must compare signers by identity to tell them apart.
+class _TestDeployerSigner extends OZDeployerSigner {
+  _TestDeployerSigner(this.address);
+
+  @override
+  final String address;
+
+  @override
+  Future<OZSignAuthEntryResult> signAuthEntry(
+    String preimageXdr, {
+    required OZSignAuthEntryOptions options,
+  }) => throw UnsupportedError('not used in config tests');
+
+  @override
+  bool operator ==(Object other) => other is _TestDeployerSigner;
+
+  @override
+  int get hashCode => 0;
 }
 
 /// Minimal [OZExternalEd25519SignerAdapter] stub used to test equality and

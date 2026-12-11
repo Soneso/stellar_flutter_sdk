@@ -5,6 +5,7 @@
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_validation.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 import 'oz_pipeline_fixtures.dart';
@@ -24,9 +25,9 @@ const String _credentialId = 'aGVsbG8tcG9saWN5LW1hbmFnZXI';
 const String _validG1 =
     'GDUKMGUGDZQK6YHYA5Z6AY2G4XDSZPSZ3SW5UN3ARVMO6QSRDWP5YLEX';
 
-/// Recording transaction operations double. Captures every `submit()`
-/// call so tests can assert on routing arguments without driving
-/// the full Soroban RPC pipeline.
+/// Recording transaction operations double. Captures every `submit()` and
+/// `submitWithIntent()` call so tests can assert on routing arguments without
+/// driving the full Soroban RPC pipeline.
 class RecordingTransactionOperations extends OZTransactionOperations {
   RecordingTransactionOperations(super.kit);
 
@@ -36,6 +37,7 @@ class RecordingTransactionOperations extends OZTransactionOperations {
       XdrHostFunction hostFunction,
       List<XdrSorobanAuthorizationEntry> auth,
       OZSubmissionMethod? forceMethod,
+      OZMutationIntent mutationIntent,
     })
   >
   submitCalls =
@@ -44,17 +46,18 @@ class RecordingTransactionOperations extends OZTransactionOperations {
           XdrHostFunction hostFunction,
           List<XdrSorobanAuthorizationEntry> auth,
           OZSubmissionMethod? forceMethod,
+          OZMutationIntent mutationIntent,
         })
       >[];
 
-  /// Result returned from every `submit()` invocation.
+  /// Result returned from every `submit()` / `submitWithIntent()` invocation.
   OZTransactionResult result = const OZTransactionResult(
     success: true,
     hash: 'recorded-tx',
   );
 
-  /// When non-null, `submit()` raises this error instead of returning
-  /// [result]. Used by failure-propagation tests.
+  /// When non-null, raises this error instead of returning [result]. Used by
+  /// failure-propagation tests.
   Object? errorToThrow;
 
   @override
@@ -64,11 +67,31 @@ class RecordingTransactionOperations extends OZTransactionOperations {
     OZSubmissionMethod? forceMethod,
     dynamic resolveContextRuleIds,
     dynamic cancelToken,
+  }) => submitWithIntent(
+    hostFunction: hostFunction,
+    auth: auth,
+    forceMethod: forceMethod,
+    resolveContextRuleIds: resolveContextRuleIds,
+    cancelToken: cancelToken,
+    mutationIntent: OZMutationIntent.generic,
+  );
+
+  @override
+  Future<OZTransactionResult> submitWithIntent({
+    required XdrHostFunction hostFunction,
+    required List<XdrSorobanAuthorizationEntry> auth,
+    OZSubmissionMethod? forceMethod,
+    dynamic resolveContextRuleIds,
+    dynamic cancelToken,
+    required OZMutationIntent mutationIntent,
+    dynamic onSubmitted,
+    dynamic onOutcome,
   }) async {
     submitCalls.add((
       hostFunction: hostFunction,
       auth: auth,
       forceMethod: forceMethod,
+      mutationIntent: mutationIntent,
     ));
     final err = errorToThrow;
     if (err != null) {
@@ -80,8 +103,9 @@ class RecordingTransactionOperations extends OZTransactionOperations {
 }
 
 /// Recording multi-signer manager double. Captures every
-/// `submitWithMultipleSigners()` call so tests can assert on routing
-/// arguments when `selectedSigners` is non-empty.
+/// `submitWithMultipleSigners()` and `submitWithMultipleSignersWithIntent()`
+/// call so tests can assert on routing arguments when `selectedSigners` is
+/// non-empty.
 class RecordingMultiSignerManager extends OZMultiSignerManager {
   RecordingMultiSignerManager(super.kit);
 
@@ -90,6 +114,7 @@ class RecordingMultiSignerManager extends OZMultiSignerManager {
       XdrHostFunction hostFunction,
       List<OZSelectedSigner> selectedSigners,
       OZSubmissionMethod? forceMethod,
+      OZMutationIntent mutationIntent,
     })
   >
   calls =
@@ -98,6 +123,7 @@ class RecordingMultiSignerManager extends OZMultiSignerManager {
           XdrHostFunction hostFunction,
           List<OZSelectedSigner> selectedSigners,
           OZSubmissionMethod? forceMethod,
+          OZMutationIntent mutationIntent,
         })
       >[];
 
@@ -112,11 +138,29 @@ class RecordingMultiSignerManager extends OZMultiSignerManager {
     required List<OZSelectedSigner> selectedSigners,
     OZSubmissionMethod? forceMethod,
     OZResolveContextRuleIds? resolveContextRuleIds,
+  }) => submitWithMultipleSignersWithIntent(
+    hostFunction: hostFunction,
+    selectedSigners: selectedSigners,
+    forceMethod: forceMethod,
+    resolveContextRuleIds: resolveContextRuleIds,
+    mutationIntent: OZMutationIntent.generic,
+  );
+
+  @override
+  Future<OZTransactionResult> submitWithMultipleSignersWithIntent({
+    required XdrHostFunction hostFunction,
+    required List<OZSelectedSigner> selectedSigners,
+    OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
+    required OZMutationIntent mutationIntent,
+    dynamic onSubmitted,
+    dynamic onOutcome,
   }) async {
     calls.add((
       hostFunction: hostFunction,
       selectedSigners: selectedSigners,
       forceMethod: forceMethod,
+      mutationIntent: mutationIntent,
     ));
     return result;
   }
@@ -217,6 +261,7 @@ void main() {
 
       expect(h.recordingOps.submitCalls.length, equals(1));
       final call = h.recordingOps.submitCalls.single;
+      expect(call.mutationIntent, equals(OZMutationIntent.admin));
       final decoded = _decodeInvoke(call.hostFunction);
       expect(decoded.fn, equals('add_policy'));
       expect(decoded.contractIdHex, equals(_contractIdHex(_accountContract)));
@@ -264,6 +309,10 @@ void main() {
           threshold: 1,
         );
         expect(h.recordingOps.submitCalls.length, equals(1));
+        expect(
+          h.recordingOps.submitCalls.single.mutationIntent,
+          equals(OZMutationIntent.admin),
+        );
         expect(h.recordingMulti.calls, isEmpty);
       },
     );
@@ -279,6 +328,10 @@ void main() {
           selectedSigners: const <OZSelectedSigner>[OZSelectedSignerPasskey()],
         );
         expect(h.recordingMulti.calls.length, equals(1));
+        expect(
+          h.recordingMulti.calls.single.mutationIntent,
+          equals(OZMutationIntent.admin),
+        );
         expect(h.recordingOps.submitCalls, isEmpty);
         expect(h.recordingMulti.calls.single.selectedSigners.length, equals(1));
       },
@@ -328,6 +381,7 @@ void main() {
         threshold: 50,
       );
       final call = h.recordingOps.submitCalls.single;
+      expect(call.mutationIntent, equals(OZMutationIntent.admin));
       final decoded = _decodeInvoke(call.hostFunction);
       expect(decoded.fn, equals('add_policy'));
       expect(decoded.args.length, equals(3));
@@ -352,6 +406,7 @@ void main() {
         threshold: 50,
       );
       final call = h.recordingOps.submitCalls.single;
+      expect(call.mutationIntent, equals(OZMutationIntent.admin));
       final decoded = _decodeInvoke(call.hostFunction);
       final innerMap = decoded.args[2].map![0].val.map!;
       // Two same-shape delegated-signer keys: fixed-width payloads, so the
@@ -418,6 +473,10 @@ void main() {
           selectedSigners: const <OZSelectedSigner>[OZSelectedSignerPasskey()],
         );
         expect(h.recordingMulti.calls.length, equals(1));
+        expect(
+          h.recordingMulti.calls.single.mutationIntent,
+          equals(OZMutationIntent.admin),
+        );
         expect(h.recordingOps.submitCalls, isEmpty);
       },
     );
@@ -491,6 +550,7 @@ void main() {
           periodLedgers: 17280,
         );
         final call = h.recordingOps.submitCalls.single;
+        expect(call.mutationIntent, equals(OZMutationIntent.admin));
         final decoded = _decodeInvoke(call.hostFunction);
         // Install-params map carries period_ledgers + spending_limit.
         final installParams = decoded.args[2].map!;
@@ -517,6 +577,7 @@ void main() {
         decimals: 6,
       );
       final call = h.recordingOps.submitCalls.single;
+      expect(call.mutationIntent, equals(OZMutationIntent.admin));
       final decoded = _decodeInvoke(call.hostFunction);
       final installParams = decoded.args[2].map!;
       final limitEntry = installParams.firstWhere(
@@ -575,6 +636,10 @@ void main() {
           selectedSigners: const <OZSelectedSigner>[OZSelectedSignerPasskey()],
         );
         expect(h.recordingMulti.calls.length, equals(1));
+        expect(
+          h.recordingMulti.calls.single.mutationIntent,
+          equals(OZMutationIntent.admin),
+        );
         expect(h.recordingOps.submitCalls, isEmpty);
       },
     );
@@ -618,6 +683,7 @@ void main() {
         installParams: OZRawPolicyParams(XdrSCVal.forSymbol('custom-payload')),
       );
       final call = h.recordingOps.submitCalls.single;
+      expect(call.mutationIntent, equals(OZMutationIntent.admin));
       final decoded = _decodeInvoke(call.hostFunction);
       expect(decoded.fn, equals('add_policy'));
       expect(decoded.args.length, equals(3));
@@ -639,6 +705,10 @@ void main() {
           ),
         );
         expect(h.recordingOps.submitCalls.length, equals(1));
+        expect(
+          h.recordingOps.submitCalls.single.mutationIntent,
+          equals(OZMutationIntent.admin),
+        );
         expect(h.recordingMulti.calls, isEmpty);
       },
     );
@@ -656,6 +726,10 @@ void main() {
           selectedSigners: const <OZSelectedSigner>[OZSelectedSignerPasskey()],
         );
         expect(h.recordingMulti.calls.length, equals(1));
+        expect(
+          h.recordingMulti.calls.single.mutationIntent,
+          equals(OZMutationIntent.admin),
+        );
         expect(h.recordingOps.submitCalls, isEmpty);
       },
     );
@@ -678,9 +752,9 @@ void main() {
           policyAddress: _policyContractA,
           installParams: params,
         );
-        final typedArg = _decodeInvoke(
-          typedKit.recordingOps.submitCalls.single.hostFunction,
-        ).args[2];
+        final typedCall = typedKit.recordingOps.submitCalls.single;
+        expect(typedCall.mutationIntent, equals(OZMutationIntent.admin));
+        final typedArg = _decodeInvoke(typedCall.hostFunction).args[2];
 
         final rawKit = _buildKit();
         await OZPolicyManager(rawKit.kit).addPolicy(
@@ -688,9 +762,9 @@ void main() {
           policyAddress: _policyContractA,
           installParams: OZRawPolicyParams(params.toScVal()),
         );
-        final rawArg = _decodeInvoke(
-          rawKit.recordingOps.submitCalls.single.hostFunction,
-        ).args[2];
+        final rawCall = rawKit.recordingOps.submitCalls.single;
+        expect(rawCall.mutationIntent, equals(OZMutationIntent.admin));
+        final rawArg = _decodeInvoke(rawCall.hostFunction).args[2];
 
         expect(
           OZPolicyManager.scValToXdrBytes(typedArg),
@@ -722,6 +796,7 @@ void main() {
           h.kit,
         ).removePolicy(contextRuleId: 11, policyId: 22);
         final call = h.recordingOps.submitCalls.single;
+        expect(call.mutationIntent, equals(OZMutationIntent.admin));
         final decoded = _decodeInvoke(call.hostFunction);
         expect(decoded.fn, equals('remove_policy'));
         expect(decoded.contractIdHex, equals(_contractIdHex(_accountContract)));
@@ -739,6 +814,10 @@ void main() {
           h.kit,
         ).removePolicy(contextRuleId: 1, policyId: 1);
         expect(h.recordingOps.submitCalls.length, equals(1));
+        expect(
+          h.recordingOps.submitCalls.single.mutationIntent,
+          equals(OZMutationIntent.admin),
+        );
         expect(h.recordingMulti.calls, isEmpty);
       },
     );
@@ -753,6 +832,10 @@ void main() {
           selectedSigners: const <OZSelectedSigner>[OZSelectedSignerPasskey()],
         );
         expect(h.recordingMulti.calls.length, equals(1));
+        expect(
+          h.recordingMulti.calls.single.mutationIntent,
+          equals(OZMutationIntent.admin),
+        );
         expect(h.recordingOps.submitCalls, isEmpty);
       },
     );
@@ -842,6 +925,7 @@ void main() {
       );
 
       final call = h.recordingOps.submitCalls.single;
+      expect(call.mutationIntent, equals(OZMutationIntent.admin));
       final decoded = _decodeInvoke(call.hostFunction);
       expect(decoded.fn, equals('remove_policy'));
       expect(decoded.args[0].u32!.uint32, equals(7));
@@ -887,6 +971,7 @@ void main() {
 
         // Single submit with remove_policy invocation, args[0]==3 args[1]==55.
         final call = h.recordingOps.submitCalls.single;
+        expect(call.mutationIntent, equals(OZMutationIntent.admin));
         final decoded = _decodeInvoke(call.hostFunction);
         expect(decoded.fn, equals('remove_policy'));
         expect(decoded.args[0].u32!.uint32, equals(3));

@@ -119,6 +119,30 @@ void main() {
       expect(retrieved.backedUp, isTrue);
     });
 
+    test('testCopyWithSetsAndClearsNewFields', () {
+      final credential = _fullCredential().copyWith(
+        contextRuleId: 0,
+        birthWasmHash: 'cd' * 32,
+        deploymentTransactionHash: 'ef' * 32,
+      );
+      expect(credential.contextRuleId, 0);
+      expect(credential.birthWasmHash, 'cd' * 32);
+      expect(credential.copyWith(), credential);
+      expect(credential.copyWith().hashCode, credential.hashCode);
+      expect(credential.copyWith(contextRuleId: 1), isNot(credential));
+      expect(credential.copyWith(birthWasmHash: 'aa' * 32), isNot(credential));
+
+      final cleared = credential.copyWith(
+        setContextRuleId: true,
+        setBirthWasmHash: true,
+        setDeploymentTransactionHash: true,
+      );
+      expect(cleared.contextRuleId, isNull);
+      expect(cleared.birthWasmHash, isNull);
+      expect(cleared.deploymentTransactionHash, isNull);
+      expect(cleared.nickname, credential.nickname);
+    });
+
     test('testSaveCredentialWithMinimalFields', () async {
       final adapter = _newAdapter();
       final credential = _minimalCredential();
@@ -265,6 +289,45 @@ void main() {
       final updated = await adapter.get('cred-full-001');
       expect(updated, isNotNull);
       expect(updated!.transports, ['ble', 'nfc']);
+    });
+
+    test('a change to a passed or returned record leaves the stored record '
+        'unchanged', () async {
+      final adapter = _newAdapter();
+      final transports = ['internal', 'usb'];
+      final passed = OZStoredCredential(
+        credentialId: 'cred-copy',
+        publicKey: _testPublicKey(seed: 3),
+        contractId: _testContractId,
+        transports: transports,
+      );
+      await adapter.save(passed);
+      passed.publicKey[1] = 0xFF;
+      transports.add('nfc');
+
+      Future<List<OZStoredCredential>> reads() async => [
+        (await adapter.get('cred-copy'))!,
+        (await adapter.getByContract(_testContractId)).single,
+        (await adapter.getAll()).single,
+      ];
+      for (final read in await reads()) {
+        expect(read.publicKey, _testPublicKey(seed: 3));
+        expect(read.transports, ['internal', 'usb']);
+        read.publicKey[1] = 0xFF;
+        read.transports!.add('ble');
+      }
+      for (final read in await reads()) {
+        expect(read.publicKey, _testPublicKey(seed: 3));
+        expect(read.transports, ['internal', 'usb']);
+      }
+
+      final updateTransports = ['hybrid'];
+      await adapter.update(
+        'cred-copy',
+        OZStoredCredentialUpdate(transports: updateTransports),
+      );
+      updateTransports.add('usb');
+      expect((await adapter.get('cred-copy'))!.transports, ['hybrid']);
     });
 
     test('testUpdateCredentialDeviceTypeAndBackedUp', () async {
@@ -554,7 +617,7 @@ void main() {
       expect(await adapter.getSession(), isNull);
     });
 
-    test('testExpiredSessionAutoClearedOnGetSession', () async {
+    test('testExpiredSessionIsReturnedAndKept', () async {
       final adapter = _newAdapter();
       const session = OZStoredSession(
         credentialId: 'cred-expired',
@@ -565,17 +628,12 @@ void main() {
       await adapter.saveSession(session);
 
       final result = await adapter.getSession();
+      expect(result, session);
+      expect(result!.isExpired, isTrue);
       expect(
-        result,
-        isNull,
-        reason: 'Expired session should be auto-cleared and return null',
-      );
-
-      final secondResult = await adapter.getSession();
-      expect(
-        secondResult,
-        isNull,
-        reason: 'Session should remain cleared after auto-eviction',
+        await adapter.getSession(),
+        session,
+        reason: 'The kit clears an expired session, not the adapter',
       );
     });
 
@@ -594,7 +652,7 @@ void main() {
       expect(result!.credentialId, 'cred-valid');
     });
 
-    test('testClearCredentialsDoesNotAffectSession', () async {
+    test('testClearRemovesCredentialsAndSession', () async {
       final adapter = _newAdapter();
       await adapter.save(_fullCredential());
       await adapter.saveSession(
@@ -615,8 +673,8 @@ void main() {
       );
       expect(
         await adapter.getSession(),
-        isNotNull,
-        reason: 'Session should not be affected by clear()',
+        isNull,
+        reason: 'clear() removes the session as the other adapters do',
       );
     });
 
@@ -1155,34 +1213,12 @@ void main() {
       expect(await storage.getSession(), isNull);
     });
 
-    test('testExpiredSession_autoClearedOnGet', () async {
-      final storage = OZInMemoryStorageAdapter();
-
-      const expiredSession = OZStoredSession(
-        credentialId: 'expired-cred',
-        contractId: 'CBCD1234AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
-        connectedAt: 1000,
-        expiresAt: 2000,
-      );
-      await storage.saveSession(expiredSession);
-
-      final result = await storage.getSession();
-      expect(result, isNull, reason: 'Expired session should return null');
-
-      final secondResult = await storage.getSession();
-      expect(
-        secondResult,
-        isNull,
-        reason: 'Expired session should remain cleared',
-      );
-    });
-
     test('testConfigSessionExpiryMs_default', () {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: 'Test SDF Network ; September 2015',
         accountWasmHash:
-            'a000000000000000000000000000000000000000000000000000000000000000',
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _validVerifier,
       );
 
@@ -1195,7 +1231,7 @@ void main() {
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: 'Test SDF Network ; September 2015',
         accountWasmHash:
-            'a000000000000000000000000000000000000000000000000000000000000000',
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _validVerifier,
         sessionExpiryMs: oneDayMs,
       );
@@ -1272,7 +1308,7 @@ void main() {
     const String _validVerifier =
         'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM';
     const String _validWasmHash =
-        'a000000000000000000000000000000000000000000000000000000000000000';
+        '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a';
     const String _kitContractId =
         'CDCYWK73YTYFJZZSJ5V7EDFNHYBG4QN3VUNG2IGD27KJDDPNCZKBCBXK';
 
@@ -1533,9 +1569,7 @@ void main() {
       } on SmartAccountWalletNotConnected catch (e) {
         expect(
           e.message,
-          equals(
-            'No wallet connected. Call createWallet() or connectWallet() first.',
-          ),
+          equals('No wallet connected. Call connectWallet() first.'),
         );
       }
 
@@ -1554,9 +1588,7 @@ void main() {
       } on SmartAccountWalletNotConnected catch (e) {
         expect(
           e.message,
-          equals(
-            'No wallet connected. Call createWallet() or connectWallet() first.',
-          ),
+          equals('No wallet connected. Call connectWallet() first.'),
         );
       }
     });
@@ -1794,23 +1826,6 @@ void main() {
       final adapter = OZInMemoryStorageAdapter();
       final session = await adapter.getSession();
       expect(session, isNull);
-    });
-
-    test('getSession_expiredSession_returnsNullAndClears', () async {
-      final adapter = OZInMemoryStorageAdapter();
-      await adapter.saveSession(
-        OZStoredSession(
-          credentialId: 'cred',
-          contractId: 'contract',
-          connectedAt: 1000,
-          expiresAt: 1001, // well past
-        ),
-      );
-      final session = await adapter.getSession();
-      expect(session, isNull);
-      // Verify session is cleared by second call also returning null.
-      final again = await adapter.getSession();
-      expect(again, isNull);
     });
   });
 }

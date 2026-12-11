@@ -10,6 +10,7 @@ import 'dart:typed_data';
 import 'package:meta/meta.dart';
 import 'package:web/web.dart' as web;
 
+import '../../../soroban/contract_address_guard.dart';
 import '../../core/smart_account_errors.dart';
 import '../oz_storage_adapter.dart';
 
@@ -284,8 +285,8 @@ class OZIndexedDBStorageAdapter implements OZStorageAdapter {
           cause: e is Exception ? e : Exception(e.toString()),
         );
       }
-      if (result == null || !result.isA<JSObject>()) return null;
-      return _jsToCredential(result as JSObject);
+      if (result == null) return null;
+      return _decodeCredential(result, 'credential:$credentialId');
     });
   }
 
@@ -304,11 +305,14 @@ class OZIndexedDBStorageAdapter implements OZStorageAdapter {
         );
       } on Object catch (e) {
         throw SmartAccountStorageException.readFailed(
-          'credentials:contractId=$contractId',
+          'credentials:contractId=${keyForMessage(contractId)}',
           cause: e is Exception ? e : Exception(e.toString()),
         );
       }
-      return _jsArrayToCredentials(results);
+      return _jsArrayToCredentials(
+        results,
+        'credentials:contractId=${keyForMessage(contractId)}',
+      );
     });
   }
 
@@ -330,7 +334,7 @@ class OZIndexedDBStorageAdapter implements OZStorageAdapter {
           cause: e is Exception ? e : Exception(e.toString()),
         );
       }
-      return _jsArrayToCredentials(results);
+      return _jsArrayToCredentials(results, 'credentials:all');
     });
   }
 
@@ -372,10 +376,10 @@ class OZIndexedDBStorageAdapter implements OZStorageAdapter {
           cause: e is Exception ? e : Exception(e.toString()),
         );
       }
-      if (result == null || !result.isA<JSObject>()) {
+      if (result == null) {
         throw SmartAccountCredentialException.notFound(credentialId);
       }
-      final existing = _jsToCredential(result as JSObject);
+      final existing = _decodeCredential(result, 'credential:$credentialId');
       final updated = existing.applyUpdate(updates);
       final obj = _credentialToJs(updated);
       try {
@@ -458,13 +462,15 @@ class OZIndexedDBStorageAdapter implements OZStorageAdapter {
           cause: e is Exception ? e : Exception(e.toString()),
         );
       }
-      if (result == null || !result.isA<JSObject>()) return null;
-      final session = _jsToSession(result as JSObject);
-      if (session.isExpired) {
-        await _clearSessionUnlocked(database);
-        return null;
+      if (result == null) return null;
+      try {
+        return _jsToSession(_requireJsObject(result));
+      } on Object catch (e) {
+        throw SmartAccountStorageException.readFailed(
+          'session',
+          cause: e is Exception ? e : Exception(e.toString()),
+        );
       }
-      return session;
     });
   }
 
@@ -625,11 +631,17 @@ class OZIndexedDBStorageAdapter implements OZStorageAdapter {
       credential.deploymentStatus.name.toJS,
     );
     obj.setProperty(
+      'deploymentTransactionHash'.toJS,
+      credential.deploymentTransactionHash?.toJS,
+    );
+    obj.setProperty(
       'deploymentError'.toJS,
       credential.deploymentError == null
           ? null
           : credential.deploymentError!.toJS,
     );
+    obj.setProperty('contextRuleId'.toJS, credential.contextRuleId?.toJS);
+    obj.setProperty('birthWasmHash'.toJS, credential.birthWasmHash?.toJS);
     obj.setProperty('createdAt'.toJS, credential.createdAt.toJS);
     obj.setProperty(
       'lastUsedAt'.toJS,
@@ -670,10 +682,28 @@ class OZIndexedDBStorageAdapter implements OZStorageAdapter {
       'deploymentStatus'.toJS,
     )).toDart;
     final deploymentStatus = _statusFromName(statusName);
+    final deploymentHashRaw = obj.getProperty<JSAny?>(
+      'deploymentTransactionHash'.toJS,
+    );
+    final deploymentTransactionHash = deploymentHashRaw is JSString
+        ? deploymentHashRaw.toDart
+        : null;
     final deploymentErrorRaw = obj.getProperty<JSAny?>('deploymentError'.toJS);
     final deploymentError = deploymentErrorRaw is JSString
         ? deploymentErrorRaw.toDart
         : null;
+    // A wrong type here throws: reading it as absent would turn a verified
+    // record into an unverified one.
+    final contextRuleIdRaw = obj.getProperty<JSAny?>('contextRuleId'.toJS);
+    if (contextRuleIdRaw != null && !contextRuleIdRaw.isA<JSNumber>()) {
+      throw const FormatException('contextRuleId is not a number');
+    }
+    final contextRuleId = (contextRuleIdRaw as JSNumber?)?.toDartInt;
+    final birthWasmHashRaw = obj.getProperty<JSAny?>('birthWasmHash'.toJS);
+    if (birthWasmHashRaw != null && !birthWasmHashRaw.isA<JSString>()) {
+      throw const FormatException('birthWasmHash is not a string');
+    }
+    final birthWasmHash = (birthWasmHashRaw as JSString?)?.toDart;
     final createdAt = _jsToInt(obj.getProperty<JSAny?>('createdAt'.toJS))!;
     final lastUsedAt = _jsToInt(obj.getProperty<JSAny?>('lastUsedAt'.toJS));
     final nicknameRaw = obj.getProperty<JSAny?>('nickname'.toJS);
@@ -696,6 +726,9 @@ class OZIndexedDBStorageAdapter implements OZStorageAdapter {
       contractId: contractId,
       deploymentStatus: deploymentStatus,
       deploymentError: deploymentError,
+      deploymentTransactionHash: deploymentTransactionHash,
+      contextRuleId: contextRuleId,
+      birthWasmHash: birthWasmHash,
       createdAt: createdAt,
       lastUsedAt: lastUsedAt,
       nickname: nickname,
@@ -766,17 +799,37 @@ class OZIndexedDBStorageAdapter implements OZStorageAdapter {
     );
   }
 
-  List<OZStoredCredential> _jsArrayToCredentials(JSAny? value) {
+  List<OZStoredCredential> _jsArrayToCredentials(JSAny? value, String key) {
     if (value == null || !value.isA<JSArray>()) {
       return const <OZStoredCredential>[];
     }
     final array = (value as JSArray).toDart;
-    final result = List<OZStoredCredential>.generate(
+    return List<OZStoredCredential>.generate(
       array.length,
-      (i) => _jsToCredential(array[i] as JSObject),
+      (i) => _decodeCredential(array[i], key),
       growable: false,
     );
-    return result;
+  }
+
+  /// Decodes a stored credential record. Throws
+  /// [SmartAccountStorageReadFailed] naming [key] when the record cannot be
+  /// decoded.
+  OZStoredCredential _decodeCredential(JSAny? value, String key) {
+    try {
+      return _jsToCredential(_requireJsObject(value));
+    } on Object catch (e) {
+      throw SmartAccountStorageException.readFailed(
+        key,
+        cause: e is Exception ? e : Exception(e.toString()),
+      );
+    }
+  }
+
+  JSObject _requireJsObject(JSAny? value) {
+    if (value == null || !value.isA<JSObject>()) {
+      throw const FormatException('IndexedDB record is not an object');
+    }
+    return value as JSObject;
   }
 
   OZCredentialDeploymentStatus _statusFromName(String name) {

@@ -58,7 +58,7 @@ class OZRelayerErrorCodes {
 
 /// Response from the OpenZeppelin smart-account relayer service.
 ///
-/// The relayer wraps transactions with fee bumps and submits them to Stellar,
+/// The relayer pays the fees and submits transactions to Stellar,
 /// enabling gasless onboarding for users with empty wallets.
 class OZRelayerResponse {
   /// Constructs a relayer response.
@@ -135,7 +135,7 @@ class OZRelayerResponse {
 /// Two submission modes are supported:
 ///
 /// 1. **Host function + auth entries** — [send] submits transaction
-///    components separately for the relayer to assemble, fee-bump, and
+///    components separately for the relayer to assemble, pay for, and
 ///    submit.
 /// 2. **Signed transaction envelope** — [sendXdr] submits a complete
 ///    signed envelope for the relayer to fee-bump and submit.
@@ -209,8 +209,8 @@ class OZRelayerClient {
 
   /// Submits a transaction using a host function and authorization entries.
   ///
-  /// The relayer constructs a full transaction from these components, wraps
-  /// it with a fee bump, and submits it to the Stellar network. All
+  /// The relayer constructs a full transaction from these components, pays
+  /// the fees, and submits it to the Stellar network. All
   /// failures are surfaced in the returned [OZRelayerResponse]; this method
   /// does not throw.
   ///
@@ -226,14 +226,31 @@ class OZRelayerClient {
     List<XdrSorobanAuthorizationEntry> authEntries, {
     int? perRequestTimeoutMs,
     dio.CancelToken? cancelToken,
+  }) async => (await sendClassified(
+    hostFunction,
+    authEntries,
+    perRequestTimeoutMs: perRequestTimeoutMs,
+    cancelToken: cancelToken,
+  )).response;
+
+  /// Performs [send] and also tells whether its outcome is uncertain.
+  @internal
+  Future<OZRelayerSendResult> sendClassified(
+    XdrHostFunction hostFunction,
+    List<XdrSorobanAuthorizationEntry> authEntries, {
+    int? perRequestTimeoutMs,
+    dio.CancelToken? cancelToken,
   }) async {
     String funcBase64;
     try {
       funcBase64 = hostFunction.toBase64EncodedXdrString();
     } catch (e) {
-      return OZRelayerResponse(
-        success: false,
-        error: 'Failed to encode host function to XDR: $e',
+      return (
+        response: OZRelayerResponse(
+          success: false,
+          error: 'Failed to encode host function to XDR: $e',
+        ),
+        uncertain: false,
       );
     }
     final authBase64 = <String>[];
@@ -242,9 +259,12 @@ class OZRelayerClient {
         authBase64.add(entry.toBase64EncodedXdrString());
       }
     } catch (e) {
-      return OZRelayerResponse(
-        success: false,
-        error: 'Failed to encode auth entry to XDR: $e',
+      return (
+        response: OZRelayerResponse(
+          success: false,
+          error: 'Failed to encode auth entry to XDR: $e',
+        ),
+        uncertain: false,
       );
     }
     final payload = <String, dynamic>{'func': funcBase64, 'auth': authBase64};
@@ -254,9 +274,9 @@ class OZRelayerClient {
   /// Submits a complete signed transaction envelope.
   ///
   /// Use this for transactions that require source-account authorization
-  /// (e.g. deployment). The relayer fee-bumps the signed transaction,
-  /// preserving the inner signature. All failures are surfaced in the
-  /// returned [OZRelayerResponse]; this method does not throw.
+  /// (e.g. deployment with a custom deployer). The relayer fee-bumps the
+  /// signed transaction, preserving the inner signature. All failures are
+  /// surfaced in the returned [OZRelayerResponse]; this method does not throw.
   ///
   /// The optional [perRequestTimeoutMs] overrides the client-level default
   /// timeout for this request only.
@@ -269,14 +289,29 @@ class OZRelayerClient {
     XdrTransactionEnvelope transactionEnvelope, {
     int? perRequestTimeoutMs,
     dio.CancelToken? cancelToken,
+  }) async => (await sendXdrClassified(
+    transactionEnvelope,
+    perRequestTimeoutMs: perRequestTimeoutMs,
+    cancelToken: cancelToken,
+  )).response;
+
+  /// Performs [sendXdr] and also tells whether its outcome is uncertain.
+  @internal
+  Future<OZRelayerSendResult> sendXdrClassified(
+    XdrTransactionEnvelope transactionEnvelope, {
+    int? perRequestTimeoutMs,
+    dio.CancelToken? cancelToken,
   }) async {
     String xdrBase64;
     try {
       xdrBase64 = transactionEnvelope.toBase64EncodedXdrString();
     } catch (e) {
-      return OZRelayerResponse(
-        success: false,
-        error: 'Failed to encode transaction envelope to XDR: $e',
+      return (
+        response: OZRelayerResponse(
+          success: false,
+          error: 'Failed to encode transaction envelope to XDR: $e',
+        ),
+        uncertain: false,
       );
     }
     final payload = <String, dynamic>{'xdr': xdrBase64};
@@ -316,12 +351,16 @@ class OZRelayerClient {
     );
   }
 
-  Future<OZRelayerResponse> _performRequest(
+  /// Posts [payload]. The outcome is uncertain when no HTTP answer arrives:
+  /// the relayer may have submitted the transaction.
+  Future<OZRelayerSendResult> _performRequest(
     Map<String, dynamic> payload,
     int? perRequestTimeoutMs,
     dio.CancelToken? cancelToken,
   ) async {
     dio.Response<String> response;
+    OZRelayerSendResult uncertain(OZRelayerResponse failure) =>
+        (response: failure, uncertain: true);
     try {
       dio.Options effectiveOptions = _requestOptions;
       if (perRequestTimeoutMs != null) {
@@ -339,29 +378,38 @@ class OZRelayerClient {
       );
     } on dio.DioException catch (e) {
       if (e.type == dio.DioExceptionType.cancel) {
-        return const OZRelayerResponse(
-          success: false,
-          error: 'Request cancelled',
+        return uncertain(
+          const OZRelayerResponse(success: false, error: 'Request cancelled'),
         );
       }
       if (isDioTimeout(e)) {
-        return const OZRelayerResponse(
-          success: false,
-          error: 'Relayer request timed out',
-          errorCode: OZRelayerErrorCodes.timeout,
+        return uncertain(
+          const OZRelayerResponse(
+            success: false,
+            error: 'Relayer request timed out',
+            errorCode: OZRelayerErrorCodes.timeout,
+          ),
         );
       }
-      return OZRelayerResponse(
-        success: false,
-        error: dioErrorMessage(e, defaultText: 'Relayer request failed'),
+      return uncertain(
+        OZRelayerResponse(
+          success: false,
+          error: dioErrorMessage(e, defaultText: 'Relayer request failed'),
+        ),
       );
     } catch (e) {
-      return OZRelayerResponse(
-        success: false,
-        error: genericErrorMessage(e, defaultText: 'Relayer request failed'),
+      return uncertain(
+        OZRelayerResponse(
+          success: false,
+          error: genericErrorMessage(e, defaultText: 'Relayer request failed'),
+        ),
       );
     }
+    return (response: _readAnswer(response), uncertain: false);
+  }
 
+  /// Reads the relayer's HTTP answer, a success or a refusal.
+  OZRelayerResponse _readAnswer(dio.Response<String> response) {
     final body = response.data ?? '';
     if (body.length > OZConstants.maxRelayerResponseBytes) {
       return OZRelayerResponse(
@@ -439,6 +487,12 @@ class OZRelayerClient {
     );
   }
 }
+
+/// The answer of a relayer submission and whether its outcome is uncertain:
+/// the request timed out, was cancelled or failed in transport, so the
+/// relayer may have submitted the transaction.
+@internal
+typedef OZRelayerSendResult = ({OZRelayerResponse response, bool uncertain});
 
 /// Reads the relayer error code from the parsed [responseJson] in the
 /// following lookup order:

@@ -5,6 +5,7 @@
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_validation.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 import 'mock_oz_multi_signer_manager.dart';
@@ -183,6 +184,7 @@ OZParsedContextRule _rule({
   OZContextRuleType contextType = const OZContextRuleTypeDefault(),
   List<OZSmartAccountSigner> signers = const <OZSmartAccountSigner>[],
   List<String> policies = const <String>[],
+  int? validUntil,
 }) => OZParsedContextRule(
   id: id,
   contextType: contextType,
@@ -191,6 +193,7 @@ OZParsedContextRule _rule({
   signerIds: const <int>[],
   policies: policies,
   policyIds: const <int>[],
+  validUntil: validUntil,
 );
 
 void main() {
@@ -338,6 +341,10 @@ void main() {
           name: 'default-rule',
           signers: <OZSmartAccountSigner>[_delegated(_accountAddress)],
         );
+        expect(
+          h.txOps.submitCalls.single.mutationIntent,
+          OZMutationIntent.admin,
+        );
         final args =
             h.txOps.submitCalls.single.hostFunction.invokeContract!.args;
         expect(args[0].vec![0].sym, 'Default');
@@ -352,6 +359,7 @@ void main() {
         name: 'call',
         signers: <OZSmartAccountSigner>[_delegated(_accountAddress)],
       );
+      expect(h.txOps.submitCalls.single.mutationIntent, OZMutationIntent.admin);
       final args = h.txOps.submitCalls.single.hostFunction.invokeContract!.args;
       expect(args[0].vec![0].sym, 'CallContract');
       expect(args[0].vec![1].discriminant, XdrSCValType.SCV_ADDRESS);
@@ -401,6 +409,10 @@ void main() {
         final h = _buildHarness();
         final mgr = OZContextRuleManager(h.kit);
         await mgr.removeContextRule(id: 8);
+        expect(
+          h.txOps.submitCalls.single.mutationIntent,
+          OZMutationIntent.admin,
+        );
         final args =
             h.txOps.submitCalls.single.hostFunction.invokeContract!.args;
         expect(args.length, 1);
@@ -466,6 +478,7 @@ void main() {
       );
 
       expect(h.txOps.submitCalls, hasLength(1));
+      expect(h.txOps.submitCalls.single.mutationIntent, OZMutationIntent.admin);
     });
 
     test('addContextRule encodes typed policy params via toScVal', () async {
@@ -478,6 +491,10 @@ void main() {
         signers: <OZSmartAccountSigner>[OZDelegatedSigner(_accountAddress)],
         policies: <String, OZPolicyInstallParams>{_verifierContract: params},
       );
+      expect(
+        hTyped.txOps.submitCalls.single.mutationIntent,
+        OZMutationIntent.admin,
+      );
       final typedPolicies =
           hTyped.txOps.submitCalls.single.hostFunction.invokeContract!.args[4];
 
@@ -489,6 +506,10 @@ void main() {
         policies: <String, OZPolicyInstallParams>{
           _verifierContract: OZRawPolicyParams(params.toScVal()),
         },
+      );
+      expect(
+        hRaw.txOps.submitCalls.single.mutationIntent,
+        OZMutationIntent.admin,
       );
       final rawPolicies =
           hRaw.txOps.submitCalls.single.hostFunction.invokeContract!.args[4];
@@ -520,6 +541,10 @@ void main() {
       );
 
       expect(mockMulti.submitWithMultipleSignersCalls, hasLength(1));
+      expect(
+        mockMulti.submitWithMultipleSignersCalls.single.mutationIntent,
+        OZMutationIntent.admin,
+      );
     });
 
     test('removeContextRule_withSelectedSigners_routesToMultiSigner', () async {
@@ -538,6 +563,10 @@ void main() {
       );
 
       expect(mockMulti.submitWithMultipleSignersCalls, hasLength(1));
+      expect(
+        mockMulti.submitWithMultipleSignersCalls.single.mutationIntent,
+        OZMutationIntent.admin,
+      );
     });
   });
 
@@ -565,31 +594,24 @@ void main() {
   });
 
   group('OZContextRuleManager resolveContextRuleIdsForEntry', () {
-    test(
-      'emptyContextRules_delegatesToListContextRules_thenThrowsIfNoMatch',
-      () async {
-        // When contextRules is empty, the manager calls listContextRules first.
-        // With 0 active rules, resolveContextRuleIdsForEntry ends up calling
-        // resolveContextRuleIdsForEntryWithRules with an empty list, which
-        // throws SmartAccountValidationException for any auth entry that requires a rule.
-        final h = _buildHarness();
-        // First simulate call = count (0), no rules fetched.
-        h.txOps.simulateAndExtractResultDefault = XdrSCVal.forU32(0);
-        final mgr = OZContextRuleManager(h.kit);
+    test('emptyContextRules_throwsWithoutFetchingRules', () async {
+      // An empty rule list holds no candidate. The manager resolves against
+      // the supplied list and does not fetch the rules itself.
+      final h = _buildHarness();
+      final mgr = OZContextRuleManager(h.kit);
 
-        final entry = _makeSourceAccountEntry();
-        await expectLater(
-          mgr.resolveContextRuleIdsForEntry(
-            entry,
-            <OZSmartAccountSigner>[],
-            const <
-              OZParsedContextRule
-            >[], // empty → delegates to listContextRules → returns empty
-          ),
-          throwsA(isA<SmartAccountInvalidInput>()),
-        );
-      },
-    );
+      final entry = _makeSourceAccountEntry();
+      await expectLater(
+        mgr.resolveContextRuleIdsForEntry(
+          entry,
+          <OZSmartAccountSigner>[],
+          const <OZParsedContextRule>[],
+          latestLedger: null,
+        ),
+        throwsA(isA<SmartAccountInvalidInput>()),
+      );
+      expect(h.txOps.simulateAndExtractResultCalls, isEmpty);
+    });
 
     test('noMatchingContextRule_throwsInvalidInput', () {
       final h = _buildHarness();
@@ -616,6 +638,7 @@ void main() {
         _makeSourceAccountEntry(),
         <OZSmartAccountSigner>[],
         <OZParsedContextRule>[rule],
+        latestLedger: null,
       );
       // Default rule with one candidate → returns its id.
       expect(result, isNotEmpty);
@@ -651,25 +674,44 @@ void main() {
       expect(rules, hasLength(1));
     });
 
-    test('simulationFailed_gaps_areSkipped', () async {
+    test('removed rules are skipped', () async {
       final h = _buildHarness();
-      var callIndex = 0;
+      final rule = contextRuleScVal(id: 2, signers: const []);
       h.txOps.simulateAndExtractResultOverride = (hostFn) {
-        callIndex++;
-        if (callIndex == 1) {
-          // First call: count query returns 1.
+        final args = hostFn.invokeContract!;
+        if (args.functionName == 'get_context_rules_count') {
           return XdrSCVal.forU32(1);
         }
-        // Second call (getContextRule): throw SmartAccountTransactionSimulationFailed.
-        throw SmartAccountTransactionException.simulationFailed(
-          'no rule at this id',
+        if (args.args.single.u32!.uint32 == 2) return rule;
+        throw SmartAccountTransactionException.simulationFailedFor(
+          'Simulation error',
+          simulationFailing('HostError: Error(Contract, #3000)'),
         );
       };
       final mgr = OZContextRuleManager(h.kit);
 
-      // With count=1 but every getContextRule call failing, result is empty.
-      final rules = await mgr.getAllContextRules(maxScanId: 3);
-      expect(rules, isEmpty);
+      final rules = await mgr.getAllContextRules(maxScanId: 5);
+      expect(rules, [rule]);
+    });
+
+    test('a failed rule read other than a missing rule throws', () async {
+      final h = _buildHarness();
+      final failure = SmartAccountTransactionException.simulationFailedFor(
+        'Simulation error',
+        simulationFailing('HostError: Error(Contract, #3001)'),
+      );
+      h.txOps.simulateAndExtractResultOverride = (hostFn) {
+        if (hostFn.invokeContract!.functionName == 'get_context_rules_count') {
+          return XdrSCVal.forU32(1);
+        }
+        throw failure;
+      };
+      final mgr = OZContextRuleManager(h.kit);
+
+      await expectLater(
+        mgr.getAllContextRules(maxScanId: 3),
+        throwsA(same(failure)),
+      );
     });
   });
 
@@ -695,6 +737,7 @@ void main() {
           XdrSCVal.forSymbol('policy_ids'),
           XdrSCVal.forVec(const <XdrSCVal>[]),
         ),
+        XdrSCMapEntry(XdrSCVal.forSymbol('valid_until'), XdrSCVal.forVoid()),
       ]);
     }
 
@@ -775,6 +818,7 @@ void main() {
           XdrSCVal.forSymbol('policy_ids'),
           XdrSCVal.forVec(const <XdrSCVal>[]),
         ),
+        XdrSCMapEntry(XdrSCVal.forSymbol('valid_until'), XdrSCVal.forVoid()),
       ]);
     }
 
@@ -914,6 +958,7 @@ void main() {
           XdrSCVal.forSymbol('policy_ids'),
           XdrSCVal.forVec(const <XdrSCVal>[]),
         ),
+        XdrSCMapEntry(XdrSCVal.forSymbol('valid_until'), XdrSCVal.forVoid()),
       ]);
     }
 
@@ -944,9 +989,8 @@ void main() {
   });
 
   group('resolveContextRuleIdsForEntry prefetched-rules path', () {
-    test('non-empty contextRules bypasses listContextRules', () async {
-      // Covers line 734: when contextRules is non-empty the manager resolves
-      // directly against the supplied list without fetching.
+    test('non-empty contextRules resolve without fetching', () async {
+      // The manager resolves against the supplied list without fetching.
       final h = _buildHarness();
       final mgr = OZContextRuleManager(h.kit);
       final rule = _rule(id: 42);
@@ -955,46 +999,55 @@ void main() {
         _makeSourceAccountEntry(),
         const <OZSmartAccountSigner>[],
         <OZParsedContextRule>[rule],
+        latestLedger: null,
       );
       expect(ids, <int>[42]);
-      // No simulation happened — the prefetched list short-circuited the fetch.
+      // No simulation happened.
       expect(h.txOps.simulateAndExtractResultCalls, isEmpty);
     });
   });
 
   group('resolveContextRuleIdsForEntryWithRules no-match diagnostics', () {
-    test('multiple Default candidates with no selected signers throws '
-        'no-signer-match', () {
-      // Two Default candidates so the single-candidate fast path is skipped.
-      // With no selected signers, tier 1/2/3 all return null (each tier has
-      // 2 matches, not 1), candidates is non-empty so the "Add a Default
-      // rule" branch is skipped, and _candidatesContainingAllSelected
-      // returns both (vacuously) -> the "multiple context rules" branch.
-      final h = _buildHarness();
-      final mgr = OZContextRuleManager(h.kit);
-      expect(
-        () => mgr.resolveContextRuleIdsForEntryWithRules(
-          _makeSourceAccountEntry(),
-          const <OZSmartAccountSigner>[],
-          <OZParsedContextRule>[_rule(id: 1), _rule(id: 2)],
-        ),
-        throwsA(isA<SmartAccountInvalidInput>()),
-      );
-    });
+    test(
+      'multiple Default candidates that tie in both tiers throw and list both ids',
+      () {
+        // Two Default candidates so the single-candidate fast path is skipped.
+        // With no selected signers both rules match the exact tier and the
+        // rule-subset tier, so no tier decides and the resolver asks for the
+        // rule IDs.
+        final h = _buildHarness();
+        final mgr = OZContextRuleManager(h.kit);
+        expect(
+          () => mgr.resolveContextRuleIdsForEntryWithRules(
+            _makeSourceAccountEntry(),
+            const <OZSmartAccountSigner>[],
+            <OZParsedContextRule>[_rule(id: 1), _rule(id: 2)],
+            latestLedger: null,
+          ),
+          throwsA(
+            isA<SmartAccountInvalidInput>().having(
+              (e) => e.message,
+              'message',
+              equals(
+                'Invalid input for contextRuleIds: Unable to resolve a unique context rule for ${const OZContextRuleTypeCallContract(_validContractId)}. Pass the rule IDs through resolveContextRuleIds. Matched 2 rules: 1, 2.',
+              ),
+            ),
+          ),
+        );
+      },
+    );
 
-    test('multiple candidates none containing all selected signers throws '
-        'no-rule-contains-all', () {
-      // Covers the final throw (no candidate contains every selected signer).
-      // Two Default candidates, each carrying a DISTINCT signer, and a
-      // selected-signer set whose members are not all in any single rule.
+    test('multiple candidates that match no tier throw', () {
+      // Two Default candidates, each carrying a distinct signer, and a
+      // selected-signer set that matches neither rule exactly.
       final h = _buildHarness();
       final mgr = OZContextRuleManager(h.kit);
       final signerA = _delegated(_accountAddress);
       final signerB = _delegated(_verifierContract);
-      // Rule 1 has signerA + a policy (so tier2 excluded), rule 2 has signerB
-      // + a policy. Selected = {A, B}: tier1 size mismatch (1 vs 2), tier2
-      // excluded by policies, tier3/_candidatesContainingAllSelected empty
-      // because neither rule contains BOTH A and B -> final throw.
+      // Rule 1 has signerA + a policy, rule 2 has signerB + a policy.
+      // Selected = {A, B}: the exact tier misses on size (1 vs 2) and the
+      // rule-subset tier excludes both rules by their policies, so no tier
+      // decides.
       expect(
         () => mgr.resolveContextRuleIdsForEntryWithRules(
           _makeSourceAccountEntry(),
@@ -1011,8 +1064,417 @@ void main() {
               policies: <String>[_verifierContract],
             ),
           ],
+          latestLedger: null,
         ),
-        throwsA(isA<SmartAccountInvalidInput>()),
+        throwsA(
+          isA<SmartAccountInvalidInput>().having(
+            (e) => e.message,
+            'message',
+            equals(
+              'Invalid input for contextRuleIds: Unable to resolve a unique context rule for ${const OZContextRuleTypeCallContract(_validContractId)}. Pass the rule IDs through resolveContextRuleIds. Matched 2 rules: 1, 2.',
+            ),
+          ),
+        ),
+      );
+    });
+
+    test('a tie in the rule-subset tier throws and lists every candidate', () {
+      // Tier 1 has no match and tier 2 ties between two contract-specific
+      // rules. The Default rule carries a policy and matches no tier.
+      final h = _buildHarness();
+      final mgr = OZContextRuleManager(h.kit);
+      final signerA = _delegated(_accountAddress);
+      final signerB = _delegated(_verifierContract);
+      final signerC = _delegated(_validContractId);
+      expect(
+        () => mgr.resolveContextRuleIdsForEntryWithRules(
+          _makeSourceAccountEntry(),
+          <OZSmartAccountSigner>[signerA, signerB],
+          <OZParsedContextRule>[
+            _rule(
+              id: 1,
+              contextType: const OZContextRuleTypeCallContract(
+                _validContractId,
+              ),
+              signers: <OZSmartAccountSigner>[signerA],
+            ),
+            _rule(
+              id: 2,
+              contextType: const OZContextRuleTypeCallContract(
+                _validContractId,
+              ),
+              signers: <OZSmartAccountSigner>[signerB],
+            ),
+            _rule(
+              id: 3,
+              signers: <OZSmartAccountSigner>[signerA, signerB, signerC],
+              policies: <String>[_verifierContract],
+            ),
+          ],
+          latestLedger: null,
+        ),
+        throwsA(
+          isA<SmartAccountInvalidInput>().having(
+            (e) => e.message,
+            'message',
+            equals(
+              'Invalid input for contextRuleIds: Unable to resolve a unique context rule for ${const OZContextRuleTypeCallContract(_validContractId)}. Pass the rule IDs through resolveContextRuleIds. Matched 3 rules: 1, 2, 3.',
+            ),
+          ),
+        ),
+      );
+    });
+  });
+
+  group('resolveContextRuleIdsForEntryWithRules specific rule before Default', () {
+    test(
+      'exact match on a Default and a specific rule picks the specific rule',
+      () {
+        final h = _buildHarness();
+        final mgr = OZContextRuleManager(h.kit);
+        final signerA = _delegated(_accountAddress);
+        final ids = mgr.resolveContextRuleIdsForEntryWithRules(
+          _makeSourceAccountEntry(),
+          <OZSmartAccountSigner>[signerA],
+          <OZParsedContextRule>[
+            _rule(id: 1, signers: <OZSmartAccountSigner>[signerA]),
+            _rule(
+              id: 2,
+              contextType: const OZContextRuleTypeCallContract(
+                _validContractId,
+              ),
+              signers: <OZSmartAccountSigner>[signerA],
+              policies: <String>[_verifierContract],
+            ),
+          ],
+          latestLedger: null,
+        );
+        expect(ids, <int>[2]);
+      },
+    );
+
+    test(
+      'rule subset on a Default and a specific rule picks the specific rule',
+      () {
+        final h = _buildHarness();
+        final mgr = OZContextRuleManager(h.kit);
+        final signerA = _delegated(_accountAddress);
+        final signerB = _delegated(_verifierContract);
+        final ids = mgr.resolveContextRuleIdsForEntryWithRules(
+          _makeSourceAccountEntry(),
+          <OZSmartAccountSigner>[signerA, signerB],
+          <OZParsedContextRule>[
+            _rule(id: 1, signers: <OZSmartAccountSigner>[signerA]),
+            _rule(
+              id: 2,
+              contextType: const OZContextRuleTypeCallContract(
+                _validContractId,
+              ),
+              signers: <OZSmartAccountSigner>[signerB],
+            ),
+          ],
+          latestLedger: null,
+        );
+        expect(ids, <int>[2]);
+      },
+    );
+
+    test('two specific rules that both match throw and list both ids', () {
+      final h = _buildHarness();
+      final mgr = OZContextRuleManager(h.kit);
+      final signerA = _delegated(_accountAddress);
+      final signerB = _delegated(_verifierContract);
+      final signerC = _delegated(
+        'GBVRV25F7XA5I2L3ILSA6XW3OCWLKGGLG4OP2EHKTWC5IHQ3EV26FQLS',
+      );
+      expect(
+        () => mgr.resolveContextRuleIdsForEntryWithRules(
+          _makeSourceAccountEntry(),
+          <OZSmartAccountSigner>[signerA, signerB],
+          <OZParsedContextRule>[
+            _rule(
+              id: 21,
+              contextType: const OZContextRuleTypeCallContract(
+                _validContractId,
+              ),
+              signers: <OZSmartAccountSigner>[signerA, signerB, signerC],
+              policies: <String>[_verifierContract],
+            ),
+            _rule(
+              id: 22,
+              contextType: const OZContextRuleTypeCallContract(
+                _validContractId,
+              ),
+              signers: <OZSmartAccountSigner>[signerA, signerB, signerC],
+              policies: <String>[_verifierContract],
+            ),
+          ],
+          latestLedger: null,
+        ),
+        throwsA(
+          isA<SmartAccountInvalidInput>().having(
+            (e) => e.message,
+            'message',
+            equals(
+              'Invalid input for contextRuleIds: Unable to resolve a unique context rule for ${const OZContextRuleTypeCallContract(_validContractId)}. Pass the rule IDs through resolveContextRuleIds. Matched 2 rules: 21, 22.',
+            ),
+          ),
+        ),
+      );
+    });
+
+    test('only Default rules match resolves among them', () {
+      final h = _buildHarness();
+      final mgr = OZContextRuleManager(h.kit);
+      final signerA = _delegated(_accountAddress);
+      final signerB = _delegated(_verifierContract);
+      final signerC = _delegated(
+        'GBVRV25F7XA5I2L3ILSA6XW3OCWLKGGLG4OP2EHKTWC5IHQ3EV26FQLS',
+      );
+      final ids = mgr.resolveContextRuleIdsForEntryWithRules(
+        _makeSourceAccountEntry(),
+        <OZSmartAccountSigner>[signerA, signerB],
+        <OZParsedContextRule>[
+          _rule(id: 1, signers: <OZSmartAccountSigner>[signerA]),
+          _rule(
+            id: 2,
+            signers: <OZSmartAccountSigner>[signerA, signerB, signerC],
+            policies: <String>[_verifierContract],
+          ),
+        ],
+        latestLedger: null,
+      );
+      expect(ids, <int>[1]);
+    });
+
+    test(
+      'specific rules tie on the exact match and the rule-subset tier picks the Default rule without policies',
+      () {
+        final h = _buildHarness();
+        final mgr = OZContextRuleManager(h.kit);
+        final signerA = _delegated(_accountAddress);
+        final ids = mgr.resolveContextRuleIdsForEntryWithRules(
+          _makeSourceAccountEntry(),
+          <OZSmartAccountSigner>[signerA],
+          <OZParsedContextRule>[
+            _rule(id: 1, signers: <OZSmartAccountSigner>[signerA]),
+            _rule(
+              id: 2,
+              contextType: const OZContextRuleTypeCallContract(
+                _validContractId,
+              ),
+              signers: <OZSmartAccountSigner>[signerA],
+              policies: <String>[_verifierContract],
+            ),
+            _rule(
+              id: 3,
+              contextType: const OZContextRuleTypeCallContract(
+                _validContractId,
+              ),
+              signers: <OZSmartAccountSigner>[signerA],
+              policies: <String>[_validContractId],
+            ),
+          ],
+          latestLedger: null,
+        );
+        expect(ids, <int>[1]);
+      },
+    );
+
+    test(
+      'specific rules tie and one specific rule matches a later tier picks that rule',
+      () {
+        final h = _buildHarness();
+        final mgr = OZContextRuleManager(h.kit);
+        final signerA = _delegated(_accountAddress);
+        final signerB = _delegated(_verifierContract);
+        final ids = mgr.resolveContextRuleIdsForEntryWithRules(
+          _makeSourceAccountEntry(),
+          <OZSmartAccountSigner>[signerA, signerB],
+          <OZParsedContextRule>[
+            _rule(id: 1, signers: <OZSmartAccountSigner>[signerA, signerB]),
+            _rule(
+              id: 2,
+              contextType: const OZContextRuleTypeCallContract(
+                _validContractId,
+              ),
+              signers: <OZSmartAccountSigner>[signerA, signerB],
+              policies: <String>[_verifierContract],
+            ),
+            _rule(
+              id: 3,
+              contextType: const OZContextRuleTypeCallContract(
+                _validContractId,
+              ),
+              signers: <OZSmartAccountSigner>[signerA, signerB],
+              policies: <String>[_validContractId],
+            ),
+            _rule(
+              id: 4,
+              contextType: const OZContextRuleTypeCallContract(
+                _validContractId,
+              ),
+              signers: <OZSmartAccountSigner>[signerA],
+            ),
+          ],
+          latestLedger: null,
+        );
+        expect(ids, <int>[4]);
+      },
+    );
+
+    test(
+      'a Default rule that matches an earlier tier than a specific rule is picked',
+      () {
+        final h = _buildHarness();
+        final mgr = OZContextRuleManager(h.kit);
+        final signerA = _delegated(_accountAddress);
+        final signerB = _delegated(_verifierContract);
+        final ids = mgr.resolveContextRuleIdsForEntryWithRules(
+          _makeSourceAccountEntry(),
+          <OZSmartAccountSigner>[signerA, signerB],
+          <OZParsedContextRule>[
+            _rule(id: 1, signers: <OZSmartAccountSigner>[signerA, signerB]),
+            _rule(
+              id: 2,
+              contextType: const OZContextRuleTypeCallContract(
+                _validContractId,
+              ),
+              signers: <OZSmartAccountSigner>[signerA],
+            ),
+          ],
+          latestLedger: null,
+        );
+        expect(ids, <int>[1]);
+      },
+    );
+
+    test('a rule whose validUntil equals the latest ledger is still valid', () {
+      final h = _buildHarness();
+      final mgr = OZContextRuleManager(h.kit);
+      final signerA = _delegated(_accountAddress);
+      final ids = mgr.resolveContextRuleIdsForEntryWithRules(
+        _makeSourceAccountEntry(),
+        <OZSmartAccountSigner>[signerA],
+        <OZParsedContextRule>[
+          _rule(
+            id: 1,
+            contextType: const OZContextRuleTypeCallContract(_validContractId),
+            signers: <OZSmartAccountSigner>[signerA],
+            validUntil: 100,
+          ),
+          _rule(id: 2, signers: <OZSmartAccountSigner>[signerA]),
+        ],
+        latestLedger: 100,
+      );
+      expect(ids, <int>[1]);
+    });
+
+    test(
+      'a rule whose validUntil lies before the latest ledger is dropped before the choice',
+      () {
+        final h = _buildHarness();
+        final mgr = OZContextRuleManager(h.kit);
+        final signerA = _delegated(_accountAddress);
+        final ids = mgr.resolveContextRuleIdsForEntryWithRules(
+          _makeSourceAccountEntry(),
+          <OZSmartAccountSigner>[signerA],
+          <OZParsedContextRule>[
+            _rule(
+              id: 1,
+              contextType: const OZContextRuleTypeCallContract(
+                _validContractId,
+              ),
+              signers: <OZSmartAccountSigner>[signerA],
+              validUntil: 100,
+            ),
+            _rule(id: 2, signers: <OZSmartAccountSigner>[signerA]),
+          ],
+          latestLedger: 101,
+        );
+        expect(ids, <int>[2]);
+      },
+    );
+
+    test('without a latest ledger no rule is dropped', () {
+      final h = _buildHarness();
+      final mgr = OZContextRuleManager(h.kit);
+      final signerA = _delegated(_accountAddress);
+      final ids = mgr.resolveContextRuleIdsForEntryWithRules(
+        _makeSourceAccountEntry(),
+        <OZSmartAccountSigner>[signerA],
+        <OZParsedContextRule>[
+          _rule(
+            id: 1,
+            contextType: const OZContextRuleTypeCallContract(_validContractId),
+            signers: <OZSmartAccountSigner>[signerA],
+            validUntil: 1,
+          ),
+          _rule(id: 2, signers: <OZSmartAccountSigner>[signerA]),
+        ],
+        latestLedger: null,
+      );
+      expect(ids, <int>[1]);
+    });
+
+    test('an expired rule is no candidate', () {
+      final h = _buildHarness();
+      final mgr = OZContextRuleManager(h.kit);
+      final signerA = _delegated(_accountAddress);
+      expect(
+        () => mgr.resolveContextRuleIdsForEntryWithRules(
+          _makeSourceAccountEntry(),
+          <OZSmartAccountSigner>[signerA],
+          <OZParsedContextRule>[
+            _rule(
+              id: 1,
+              signers: <OZSmartAccountSigner>[signerA],
+              validUntil: 99,
+            ),
+          ],
+          latestLedger: 100,
+        ),
+        throwsA(
+          isA<SmartAccountInvalidInput>().having(
+            (e) => e.message,
+            'message',
+            equals(
+              'Invalid input for contextRuleIds: No context rule matches ${const OZContextRuleTypeCallContract(_validContractId)}. Add a rule for this context type or a Default rule. Automatic resolution left out the rules that expired before ledger 100: 1.',
+            ),
+          ),
+        ),
+      );
+    });
+
+    test('an expired rule for another context is not named', () {
+      final h = _buildHarness();
+      final mgr = OZContextRuleManager(h.kit);
+      final signerA = _delegated(_accountAddress);
+      expect(
+        () => mgr.resolveContextRuleIdsForEntryWithRules(
+          _makeSourceAccountEntry(),
+          <OZSmartAccountSigner>[signerA],
+          <OZParsedContextRule>[
+            _rule(
+              id: 1,
+              contextType: const OZContextRuleTypeCallContract(
+                _verifierContract,
+              ),
+              signers: <OZSmartAccountSigner>[signerA],
+              validUntil: 99,
+            ),
+          ],
+          latestLedger: 100,
+        ),
+        throwsA(
+          isA<SmartAccountInvalidInput>().having(
+            (e) => e.message,
+            'message',
+            equals(
+              'Invalid input for contextRuleIds: No context rule matches ${const OZContextRuleTypeCallContract(_validContractId)}. Add a rule for this context type or a Default rule.',
+            ),
+          ),
+        ),
       );
     });
   });
@@ -1030,6 +1492,7 @@ void main() {
         <OZParsedContextRule>[
           _rule(id: 5, contextType: OZContextRuleTypeCreateContract(hash)),
         ],
+        latestLedger: null,
       );
       expect(ids, <int>[5]);
     });
@@ -1045,6 +1508,7 @@ void main() {
         <OZParsedContextRule>[
           _rule(id: 6, contextType: OZContextRuleTypeCreateContract(hash)),
         ],
+        latestLedger: null,
       );
       expect(ids, <int>[6]);
     });
@@ -1066,6 +1530,7 @@ void main() {
           ),
           _rule(id: 8, contextType: OZContextRuleTypeCreateContract(hash)),
         ],
+        latestLedger: null,
       );
       expect(ids, <int>[7, 8]);
     });
@@ -1079,6 +1544,7 @@ void main() {
           _makeCreateAssetEntry(),
           const <OZSmartAccountSigner>[],
           <OZParsedContextRule>[_rule(id: 9)],
+          latestLedger: null,
         ),
         throwsA(isA<SmartAccountInvalidInput>()),
       );
@@ -1112,6 +1578,7 @@ void main() {
               ),
             ),
           ],
+          latestLedger: null,
         );
         expect(ids, <int>[12]);
       },
@@ -1138,6 +1605,7 @@ void main() {
               contextType: OZContextRuleTypeCreateContract(_wasmHash(1)),
             ),
           ],
+          latestLedger: null,
         );
         expect(ids, <int>[13]);
       },
@@ -1165,6 +1633,7 @@ void main() {
           entry,
           const <OZSmartAccountSigner>[],
           <OZParsedContextRule>[_rule(id: 10)],
+          latestLedger: null,
         ),
         throwsA(isA<SmartAccountInvalidInput>()),
       );
@@ -1189,6 +1658,7 @@ void main() {
           entry,
           const <OZSmartAccountSigner>[],
           <OZParsedContextRule>[_rule(id: 11)],
+          latestLedger: null,
         ),
         throwsA(isA<SmartAccountInvalidInput>()),
       );

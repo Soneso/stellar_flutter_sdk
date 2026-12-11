@@ -4,7 +4,7 @@
 
 // Live gate for signing on OpenZeppelin stellar-accounts wallets on testnet.
 //
-// Every case deploys a wallet of its own from a Friendbot-funded deployer,
+// Signing cases deploy a wallet of their own from a Friendbot-funded deployer,
 // with one signer on the Default rule, and funds it with native asset through
 // the asset contract before it signs. A case passes only when the network
 // accepts the signatures the SDK produced, so a passing transfer proves that
@@ -43,10 +43,16 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pointycastle/export.dart' as pc;
+import 'package:dio/dio.dart' as dio;
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_wallet_provenance.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 import '../../../tests_util.dart';
+import '../../../unit/smartaccount/oz/mock_dio_adapter.dart';
 import '../../../unit/smartaccount/oz/oz_auth_digest_fixtures.dart';
+import '../../../unit/smartaccount/oz/oz_pipeline_fixtures.dart'
+    show indexerAnswer, indexerCandidate;
+import 'oz_indexer_probe.dart';
 
 /// An account build with the spending-limit policy its rules use.
 class _AccountBuild {
@@ -63,12 +69,14 @@ const String _webauthnVerifier =
 const String _ed25519Verifier =
     'CAW2Z46INPO5VIJEILMYSSEOLBVJIIII5GOE3TN5EUURSRM2FJCF7AJ6';
 const String _relayerUrl =
-    'https://smart-account-relayer-proxy.soneso.workers.dev';
+    'https://smart-account-relayer-proxy-next.soneso.workers.dev';
 
 const String _v080WasmHash =
     'c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1';
 const String _v080SpendingLimit =
     'CC3CEYQAP6NPNFIYSWL5MVZRCPJZGWX4XO7WDEJOUVGO2FZX5OONYPA5';
+const String _v080ThresholdPolicy =
+    'CAZ2WFUDXGX265LOEARFEOYYUL6F4BYWXZLGUAWZNJY3MRFPNLSZVS4S';
 const String _v070WasmHash =
     '86b49fe03f7df0ad1c2a28bd8361b923ab57096e09f397f92f0c00ae3bd06d28';
 const String _v070SpendingLimit =
@@ -97,11 +105,125 @@ final BigInt _spendingLimitStroops = BigInt.from(100000000);
 const int _spendingPeriodLedgers = 17280;
 
 const Timeout _liveTimeout = Timeout(Duration(minutes: 9));
+const Timeout _indexerWaitTimeout = Timeout(Duration(minutes: 70));
 
 final Network _network = Network.TESTNET;
 final Random _random = Random.secure();
 
 void main() {
+  test(
+    'shared default deployer through v0.11.0 relayer',
+    timeout: _liveTimeout,
+    () async {
+      final kit = _kit(
+        _v080,
+        null,
+        webauthnProvider: _SoftwareP256WebAuthnProvider(),
+        relayerUrl: _relayerUrl,
+      );
+      try {
+        final created = await kit.walletOperations.createWallet(
+          autoSubmit: true,
+        );
+        expect(created.transactionHash, isNotEmpty);
+        expect(created.signedTransactionXdr, isNull);
+        expect(created.relayerPayload, isNotNull);
+        final instance = await kit.walletOperations.waitForContractVisibleToRpc(
+          created.contractId,
+          null,
+        );
+        expect(
+          Util.bytesToHex(
+            instance
+                .ledgerEntryDataXdr
+                .contractData!
+                .val
+                .instance!
+                .executable
+                .wasmHash!
+                .hash,
+          ),
+          _v080WasmHash,
+        );
+        _result(
+          'shared-relayer-deploy',
+          _v080,
+          created.contractId,
+          hash: created.transactionHash,
+        );
+      } finally {
+        await kit.close();
+      }
+    },
+  );
+  test(
+    'deployerSigner deployer through v0.11.0 relayer',
+    timeout: _liveTimeout,
+    () async {
+      final deployer = KeyPair.fromSecretSeedList(
+        Util.hash(
+          Uint8List.fromList(
+            utf8.encode('soneso-smart-account-deployer-signer-test'),
+          ),
+        ),
+      );
+      expect(
+        deployer.accountId,
+        'GDQPJLYUUOATPPYMSLTSTVVW4N3XV73CDY3YH4EPFC34I5EISQYWT5PS',
+      );
+      final server = SorobanServer(_rpcUrl);
+      try {
+        if (await server.getAccount(deployer.accountId) == null) {
+          await fundTestAccountAndAwaitVisibility(
+            deployer.accountId,
+            rpc: server,
+          );
+        }
+      } finally {
+        server.close();
+      }
+      final kit = _kit(
+        _v080,
+        null,
+        deployerSigner: _LocalDeployerSigner(deployer),
+        webauthnProvider: _SoftwareP256WebAuthnProvider(),
+        relayerUrl: _relayerUrl,
+      );
+      try {
+        final created = await kit.walletOperations.createWallet(
+          autoSubmit: true,
+        );
+        expect(created.transactionHash, isNotEmpty);
+        expect(created.signedTransactionXdr, isNull);
+        final instance = await kit.walletOperations.waitForContractVisibleToRpc(
+          created.contractId,
+          null,
+        );
+        final contractData = instance.ledgerEntryDataXdr.contractData!;
+        expect(
+          StrKey.encodeContractIdHex(
+            Address.fromXdr(contractData.contract).contractId!,
+          ),
+          created.contractId,
+        );
+        expect(
+          Util.bytesToHex(contractData.val.instance!.executable.wasmHash!.hash),
+          _v080WasmHash,
+        );
+        expect(kit.isConnected, isTrue);
+        expect(kit.contractId, created.contractId);
+        _result(
+          'deployer-signer-relayer-deploy',
+          _v080,
+          created.contractId,
+          hash: created.transactionHash,
+        );
+      } finally {
+        await kit.close();
+      }
+    },
+  );
+
   // 0.8.0 cases
 
   test('v080 case A', timeout: _liveTimeout, () => _caseA(_v080));
@@ -138,6 +260,30 @@ void main() {
   // Relayer proxy and indexer
 
   test('smoke relayer and indexer', timeout: _liveTimeout, _smoke);
+
+  test(
+    'verified passkey connect',
+    timeout: _indexerWaitTimeout,
+    _verifiedConnect,
+  );
+
+  test(
+    'passkey sync, addition and confirmation',
+    timeout: _indexerWaitTimeout,
+    _passkeyLifecycle,
+  );
+
+  test(
+    'code identity refuses an unaccepted build and accepts a listed build',
+    timeout: _liveTimeout,
+    _codeIdentity,
+  );
+
+  test(
+    'admin call renames a rule after the generic call is refused',
+    timeout: _liveTimeout,
+    _adminCallRenamesRule,
+  );
 }
 
 // Cases
@@ -596,10 +742,9 @@ Future<void> _smoke() async {
     await passkeyKit.close();
   }
 
-  // An Ed25519 wallet deployed through the relayer and one transfer through
-  // it.
+  // The proxy sponsors only passkey wallet deployments, so this Ed25519 wallet
+  // deploys through the RPC and its transfer runs through the relayer.
   final ed25519Kit = _kit(_v080, deployer, relayerUrl: _relayerUrl);
-  final relayer = OZRelayerClient(_relayerUrl);
   final String ed25519Wallet;
   try {
     final publicKey = ed25519Kit.externalSigners.addEd25519FromRawKey(
@@ -608,7 +753,7 @@ Future<void> _smoke() async {
     );
     ed25519Wallet = await _deployWallet(deployer, _v080, <OZSmartAccountSigner>[
       OZExternalSigner(_ed25519Verifier, publicKey),
-    ], relayer: relayer);
+    ]);
     await ed25519Kit.walletOperations.connectToContract(ed25519Wallet);
     await ed25519Kit.transactionOperations.fundWallet(
       nativeTokenContract: _nativeAssetContract(),
@@ -626,7 +771,6 @@ Future<void> _smoke() async {
     );
     _requireSuccess('smoke-relayer-transfer', _v080, ed25519Wallet, transfer);
   } finally {
-    await relayer.close();
     await ed25519Kit.close();
   }
 
@@ -635,6 +779,11 @@ Future<void> _smoke() async {
   final indexer = OZIndexerClient.forNetwork(_network.networkPassphrase);
   expect(indexer, isNotNull, reason: 'testnet must have a default indexer');
   try {
+    final skipReason = await probeTestnetIndexer();
+    if (skipReason != null) {
+      markTestSkipped(skipReason);
+      return;
+    }
     await _awaitIndexed(
       'smoke-indexer-address',
       ed25519Wallet,
@@ -651,6 +800,514 @@ Future<void> _smoke() async {
     );
   } finally {
     await indexer!.close();
+  }
+}
+
+/// A wallet created through the relayer with an accepted policy set is
+/// approved on the creating device. A second device with empty storage
+/// connects by prompt, verifying the birth through the indexer and the
+/// history and the assertion through the verifier, and stores its approval.
+/// A restore there reads neither history nor an assertion. A tampered
+/// assertion is refused. The birth verifies by the inner and the outer hash
+/// of the relayer's fee bump, from RPC and from Horizon, and an unknown hash
+/// on Horizon reads as unavailable.
+Future<void> _verifiedConnect() async {
+  final skipReason = await probeTestnetIndexer();
+  if (skipReason != null) {
+    markTestSkipped(skipReason);
+    return;
+  }
+  final deployer = await _fundedAccount();
+  final provider = _SoftwareP256WebAuthnProvider();
+  // The spending limit is refused on the Default rule; the threshold policy
+  // of the 0.8.0 testnet deployment fits it.
+  const policies = <String, OZPolicyInstallParams>{
+    _v080ThresholdPolicy: OZSimpleThresholdPolicyParams(threshold: 1),
+  };
+  OZSmartAccountKit device({OZStorageAdapter? storage, SorobanServer? rpc}) =>
+      _kit(
+        _v080,
+        deployer,
+        webauthnProvider: provider,
+        relayerUrl: _relayerUrl,
+        acceptedPolicySets: [policies],
+        storage: storage,
+        sorobanServer: rpc,
+      );
+
+  final creating = device();
+  final OZCreateWalletResult created;
+  try {
+    created = await creating.walletOperations.createWallet(
+      userName: 'Verified connect',
+      autoSubmit: true,
+      policies: policies,
+    );
+    _result(
+      'verified-create',
+      _v080,
+      created.contractId,
+      hash: created.transactionHash,
+    );
+    _expectApproved(
+      await creating.credentialManager.getCredential(created.credentialId),
+      created.contractId,
+    );
+  } finally {
+    await creating.close();
+  }
+
+  await _awaitCandidate(created);
+
+  final storage = OZInMemoryStorageAdapter();
+  final connectRpc = _HistoryRpc();
+  final second = device(storage: storage, rpc: connectRpc);
+  try {
+    final connected = await second.walletOperations.connectWallet(
+      options: const OZConnectWalletOptions(prompt: true),
+    );
+    expect(
+      (connected! as OZConnectWalletConnected).contractId,
+      created.contractId,
+    );
+    expect(connectRpc.getTransactionCalls, greaterThan(0));
+    _expectApproved(
+      await second.credentialManager.getCredential(created.credentialId),
+      created.contractId,
+    );
+    _result('verified-connect-prompt', _v080, created.contractId);
+  } finally {
+    await second.close();
+  }
+
+  final restoreRpc = _HistoryRpc();
+  final restoring = device(storage: storage, rpc: restoreRpc);
+  final promptsBefore = provider.authenticateCalls;
+  try {
+    final restored = await restoring.walletOperations.connectWallet();
+    expect((restored! as OZConnectWalletConnected).restoredFromSession, isTrue);
+    expect(provider.authenticateCalls, promptsBefore);
+    expect(restoreRpc.getTransactionCalls, 0);
+    _result('verified-restore', _v080, created.contractId);
+  } finally {
+    await restoring.close();
+  }
+
+  provider.tamperChallenge = true;
+  final third = device(storage: OZInMemoryStorageAdapter());
+  try {
+    await expectLater(
+      third.walletOperations.connectWallet(
+        options: const OZConnectWalletOptions(prompt: true),
+      ),
+      throwsA(isA<SmartAccountWalletOwnershipUnverified>()),
+    );
+    _result(
+      'verified-tampered-assertion',
+      _v080,
+      created.contractId,
+      error: 'refused as expected',
+    );
+  } finally {
+    provider.tamperChallenge = false;
+    await third.close();
+  }
+
+  final credentialId = base64Url.decode(
+    base64Url.normalize(created.credentialId),
+  );
+  final inner = Util.bytesToHex(
+    AbstractTransaction.fromEnvelopeXdrString(
+      created.signedTransactionXdr!,
+    ).hash(_network),
+  );
+  final outer = created.transactionHash!.toLowerCase();
+  expect(outer, isNot(inner), reason: 'a relayer creation is a fee bump');
+  var latest = 0;
+  for (final horizon in [false, true]) {
+    final kit = _provenanceKit(
+      deployer,
+      _HistoryRpc(forget: horizon),
+      policies,
+    );
+    try {
+      final provenance = OZWalletProvenance(kit);
+      latest = (await provenance.readInstances([
+        created.contractId,
+      ])).latestLedger;
+      for (final hash in [inner, outer]) {
+        final birth = await provenance.verifyBirth(
+          contractId: created.contractId,
+          credentialId: credentialId,
+          publicKey: null,
+          localHash: hash,
+          latestLedger: latest,
+        );
+        expect(birth.birthWasmHash, _v080WasmHash);
+        print(
+          'RESULT case=verified-birth-${horizon ? 'horizon' : 'rpc'}-'
+          '${hash == inner ? 'inner' : 'outer'} wallet=${created.contractId} '
+          'tx=$hash',
+        );
+      }
+    } finally {
+      await kit.close();
+    }
+  }
+
+  final unknownHash = Util.bytesToHex(_randomBytes(32));
+  final indexer = OZIndexerClient.withDio(
+    'https://indexer.invalid',
+    dio.Dio()
+      ..httpClientAdapter = MockDioAdapter.json(
+        indexerAnswer(
+          credentialId,
+          indexedThroughLedger: latest,
+          contracts: [
+            indexerCandidate(
+              created.contractId,
+              creationHash: unknownHash,
+              creationLedger: latest - 1,
+              birthWasmHash: _v080WasmHash,
+            ),
+          ],
+        ),
+      ),
+  );
+  final unknownKit = _provenanceKit(
+    deployer,
+    _HistoryRpc(forget: true),
+    policies,
+    indexer: indexer,
+  );
+  try {
+    await expectLater(
+      OZWalletProvenance(unknownKit).verifyBirth(
+        contractId: created.contractId,
+        credentialId: credentialId,
+        publicKey: null,
+        localHash: null,
+        latestLedger: latest,
+      ),
+      throwsA(
+        isA<SmartAccountWalletProvenanceUnverified>().having(
+          (e) => e.reason,
+          'reason',
+          SmartAccountWalletProvenanceReason.creationHistoryUnavailable,
+        ),
+      ),
+    );
+    print(
+      'RESULT case=verified-birth-horizon-unknown wallet=${created.contractId} '
+      'tx=$unknownHash unavailable',
+    );
+  } finally {
+    await unknownKit.close();
+  }
+}
+
+Future<void> _passkeyLifecycle() async {
+  final skipReason = await probeTestnetIndexer();
+  if (skipReason != null) {
+    markTestSkipped(skipReason);
+    return;
+  }
+  final deployer = await _fundedAccount();
+  final provider = _SoftwareP256WebAuthnProvider();
+  OZSmartAccountKit device(OZStorageAdapter storage) => _kit(
+    _v080,
+    deployer,
+    webauthnProvider: provider,
+    relayerUrl: _relayerUrl,
+    storage: storage,
+  );
+
+  final storage = OZInMemoryStorageAdapter();
+  final first = device(storage);
+  final OZCreateWalletResult created;
+  final OZAddPasskeySignerResult added;
+  try {
+    created = await first.walletOperations.createWallet(
+      userName: 'Passkey lifecycle',
+      autoSubmit: true,
+    );
+    _result(
+      'lifecycle-create',
+      _v080,
+      created.contractId,
+      hash: created.transactionHash,
+    );
+
+    expect(await first.credentialManager.sync(created.credentialId), isTrue);
+    _result('lifecycle-sync-approved', _v080, created.contractId);
+
+    added = await first.signerManager.addNewPasskeySigner(
+      contextRuleId: 0,
+      userName: 'Added passkey',
+    );
+    expect(added.transactionResult.success, isTrue);
+    final addedRecord = await first.credentialManager.getCredential(
+      added.credentialId,
+    );
+    _expectApproved(addedRecord, created.contractId);
+    expect(addedRecord!.contextRuleId, 0);
+    _result(
+      'lifecycle-add',
+      _v080,
+      created.contractId,
+      hash: added.transactionResult.hash,
+    );
+
+    final promptsBefore = provider.authenticateCalls;
+    final connected = await first.walletOperations.connectWallet(
+      options: OZConnectWalletOptions(credentialId: added.credentialId),
+    );
+    expect(
+      (connected! as OZConnectWalletConnected).contractId,
+      created.contractId,
+    );
+    expect(provider.authenticateCalls, promptsBefore);
+    _result('lifecycle-connect-added', _v080, created.contractId);
+  } finally {
+    await first.close();
+  }
+
+  await _awaitCandidate(created);
+
+  final unapproved = device(OZInMemoryStorageAdapter());
+  try {
+    await unapproved.credentialManager.saveCredential(
+      credentialId: created.credentialId,
+      publicKey: created.publicKey,
+      contractId: created.contractId,
+    );
+    expect(
+      await unapproved.credentialManager.sync(created.credentialId),
+      isTrue,
+    );
+    final record = await unapproved.credentialManager.getCredential(
+      created.credentialId,
+    );
+    expect(record!.deploymentStatus, OZCredentialDeploymentStatus.pending);
+    _result('lifecycle-sync-unapproved', _v080, created.contractId);
+  } finally {
+    await unapproved.close();
+  }
+
+  final second = device(OZInMemoryStorageAdapter());
+  try {
+    await second.walletOperations.connectWallet(
+      options: const OZConnectWalletOptions(prompt: true),
+    );
+    final confirmed = await second.signerManager.confirmPasskeySigner(
+      credentialId: added.credentialId,
+    );
+    _expectApproved(confirmed, created.contractId);
+    expect(confirmed.contextRuleId, 0);
+    _result('lifecycle-confirm', _v080, created.contractId);
+
+    final promptsBefore = provider.authenticateCalls;
+    final connected = await second.walletOperations.connectWallet(
+      options: OZConnectWalletOptions(credentialId: added.credentialId),
+    );
+    expect(
+      (connected! as OZConnectWalletConnected).contractId,
+      created.contractId,
+    );
+    expect(provider.authenticateCalls, promptsBefore);
+    _result('lifecycle-connect-confirmed', _v080, created.contractId);
+  } finally {
+    await second.close();
+  }
+}
+
+void _expectApproved(OZStoredCredential? record, String contractId) {
+  expect(record!.deploymentStatus, OZCredentialDeploymentStatus.deployed);
+  expect(record.birthWasmHash, _v080WasmHash);
+  expect(record.contractId, contractId);
+}
+
+/// Polls the indexer until it holds the complete creation of the wallet of
+/// [created] in a ledger it has indexed, at most 60 minutes.
+Future<void> _awaitCandidate(OZCreateWalletResult created) async {
+  final indexer = OZIndexerClient.forNetwork(_network.networkPassphrase)!;
+  OZCredentialLookupResponse? last;
+  try {
+    // The testnet indexer has needed from under two minutes to over 30
+    // minutes to complete a birth; the SDK never retries.
+    final deadline = DateTime.now().add(const Duration(minutes: 60));
+    while (DateTime.now().isBefore(deadline)) {
+      last = await indexer.lookupByCredentialId(created.credentialId);
+      final candidate = last.contracts
+          .where((c) => c.contractId == created.contractId)
+          .firstOrNull;
+      final ledger = candidate?.creationLedger;
+      if (candidate?.incomplete == false &&
+          ledger != null &&
+          last.indexedThroughLedger >= ledger) {
+        print(
+          'RESULT case=verified-indexed wallet=${created.contractId} '
+          'ledger=$ledger indexedThrough=${last.indexedThroughLedger}',
+        );
+        return;
+      }
+      await Future<void>.delayed(const Duration(seconds: 15));
+    }
+  } finally {
+    await indexer.close();
+  }
+  fail(
+    'the indexer must hold the complete creation of ${created.contractId}, '
+    'last answer: ${last == null ? null : jsonEncode(last.toJson())}',
+  );
+}
+
+/// A kit for the birth verification routines of the wallets of [deployer].
+OZSmartAccountKit _provenanceKit(
+  KeyPair deployer,
+  SorobanServer rpc,
+  Map<String, OZPolicyInstallParams> policies, {
+  OZIndexerClient? indexer,
+}) => OZSmartAccountKit.forTesting(
+  config: OZSmartAccountConfig(
+    rpcUrl: _rpcUrl,
+    networkPassphrase: _network.networkPassphrase,
+    accountWasmHash: _v080WasmHash,
+    webauthnVerifierAddress: _webauthnVerifier,
+    deployerKeypair: deployer,
+    acceptedPolicySets: [policies],
+  ),
+  storage: OZInMemoryStorageAdapter(),
+  relayerClient: null,
+  indexerClient: indexer,
+  externalSigners: OZExternalSignerManager(
+    networkPassphrase: _network.networkPassphrase,
+  ),
+  sorobanServer: rpc,
+  horizon: StellarSDK('https://horizon-testnet.stellar.org'),
+);
+
+/// The testnet RPC, counting transaction reads; with [forget] it holds no
+/// transaction, so history reads go to Horizon.
+class _HistoryRpc extends SorobanServer {
+  _HistoryRpc({this.forget = false}) : super(_rpcUrl);
+
+  final bool forget;
+  int getTransactionCalls = 0;
+
+  @override
+  Future<GetTransactionResponse> getTransaction(String transactionHash) {
+    getTransactionCalls++;
+    if (forget) {
+      return Future.value(
+        GetTransactionResponse(<String, dynamic>{})
+          ..status = GetTransactionResponse.STATUS_NOT_FOUND,
+      );
+    }
+    return super.getTransaction(transactionHash);
+  }
+}
+
+Future<void> _codeIdentity() async {
+  final deployer = await _fundedAccount();
+  final ed25519Key = KeyPair.random();
+  final walletId = await _deployWallet(deployer, _v070, <OZSmartAccountSigner>[
+    OZExternalSigner(_ed25519Verifier, ed25519Key.publicKey),
+  ]);
+
+  final refusingKit = _kit(_v080, deployer);
+  try {
+    await expectLater(
+      () => refusingKit.walletOperations.connectToContract(walletId),
+      throwsA(
+        isA<SmartAccountWalletCodeNotAccepted>()
+            .having((e) => e.contractId, 'contractId', walletId)
+            .having((e) => e.actualWasmHash, 'actualWasmHash', _v070WasmHash),
+      ),
+    );
+    expect(refusingKit.isConnected, isFalse);
+  } finally {
+    await refusingKit.close();
+  }
+
+  final acceptingKit = _kit(
+    _v080,
+    deployer,
+    acceptedWasmHashes: const <String>[_v080WasmHash, _v070WasmHash],
+    authDigestSchemes: const <String, OZAuthDigestScheme>{
+      _v070WasmHash: OZAuthDigestScheme.legacyConcat,
+    },
+  );
+  try {
+    await acceptingKit.walletOperations.connectToContract(walletId);
+    expect(acceptingKit.isConnected, isTrue);
+    expect(acceptingKit.contractId, equals(walletId));
+  } finally {
+    await acceptingKit.close();
+  }
+}
+
+Future<void> _adminCallRenamesRule() async {
+  final deployer = await _fundedAccount();
+  final kit = _kit(_v080, deployer);
+  try {
+    final publicKey = kit.externalSigners.addEd25519FromRawKey(
+      secretKeyBytes: _randomBytes(32),
+      verifierAddress: _ed25519Verifier,
+    );
+    final walletId = await _deployWallet(
+      deployer,
+      _v080,
+      <OZSmartAccountSigner>[OZExternalSigner(_ed25519Verifier, publicKey)],
+    );
+    await kit.walletOperations.connectToContract(walletId);
+
+    final rules = await kit.contextRuleManager.listContextRules();
+    expect(rules, isNotEmpty);
+    final ruleId = rules.first.id;
+    final args = <XdrSCVal>[
+      XdrSCVal.forU32(ruleId),
+      XdrSCVal.forString('Renamed'),
+    ];
+    final selectedSigners = <OZSelectedSigner>[
+      OZSelectedSignerEd25519(
+        verifierAddress: _ed25519Verifier,
+        publicKey: publicKey,
+      ),
+    ];
+
+    await expectLater(
+      () => kit.multiSignerManager.multiSignerContractCall(
+        target: walletId,
+        targetFn: 'update_context_rule_name',
+        targetArgs: args,
+        selectedSigners: selectedSigners,
+      ),
+      throwsA(
+        isA<SmartAccountInvalidInput>()
+            .having((e) => e.code.code, 'code', 7003)
+            .having(
+              (e) => e.message,
+              'message',
+              'Refusing a smart-account mutation on a generic signing path. '
+                  'Use the dedicated admin signing method.',
+            ),
+      ),
+    );
+
+    final renamed = await kit.multiSignerManager.multiSignerAdminContractCall(
+      target: walletId,
+      targetFn: 'update_context_rule_name',
+      targetArgs: args,
+      selectedSigners: selectedSigners,
+    );
+    _requireSuccess('admin-rename', _v080, walletId, renamed);
+
+    final updated = await kit.contextRuleManager.listContextRules();
+    final renamedRule = updated.singleWhere((rule) => rule.id == ruleId);
+    expect(renamedRule.name, equals('Renamed'));
+  } finally {
+    await kit.close();
   }
 }
 
@@ -705,9 +1362,15 @@ String _nativeAssetContract() {
 
 OZSmartAccountKit _kit(
   _AccountBuild build,
-  KeyPair deployer, {
+  KeyPair? deployer, {
+  OZDeployerSigner? deployerSigner,
   WebAuthnProvider? webauthnProvider,
   String? relayerUrl,
+  Map<String, OZAuthDigestScheme>? authDigestSchemes,
+  List<String>? acceptedWasmHashes,
+  List<Map<String, OZPolicyInstallParams>> acceptedPolicySets = const [],
+  OZStorageAdapter? storage,
+  SorobanServer? sorobanServer,
 }) => OZSmartAccountKit.create(
   config: OZSmartAccountConfig(
     rpcUrl: _rpcUrl,
@@ -715,20 +1378,31 @@ OZSmartAccountKit _kit(
     accountWasmHash: build.wasmHash,
     webauthnVerifierAddress: _webauthnVerifier,
     deployerKeypair: deployer,
+    deployerSigner: deployerSigner,
     webauthnProvider: webauthnProvider,
     relayerUrl: relayerUrl,
+    authDigestSchemes:
+        authDigestSchemes ??
+        (build.wasmHash == _v070WasmHash
+            ? const <String, OZAuthDigestScheme>{
+                _v070WasmHash: OZAuthDigestScheme.legacyConcat,
+              }
+            : const <String, OZAuthDigestScheme>{}),
+    acceptedWasmHashes: acceptedWasmHashes,
+    acceptedPolicySets: acceptedPolicySets,
+    storage: storage,
+    sorobanServer: sorobanServer,
   ),
 );
 
 /// Deploys a wallet of [build] whose Default rule holds [signers], from
-/// [deployer] with a random salt, directly or through [relayer], and returns
+/// [deployer] with a random salt, through the RPC, and returns
 /// its address once it is confirmed.
 Future<String> _deployWallet(
   KeyPair deployer,
   _AccountBuild build,
-  List<OZSmartAccountSigner> signers, {
-  OZRelayerClient? relayer,
-}) async {
+  List<OZSmartAccountSigner> signers,
+) async {
   final salt = _randomBytes(32);
   final deployerAddress = Address.forAccountId(deployer.accountId);
   final hostFunction = CreateContractWithConstructorHostFunction(
@@ -753,7 +1427,6 @@ Future<String> _deployWallet(
         .setMaxOperationFee(AbstractTransaction.MIN_BASE_FEE)
         .addOperation(InvokeHostFunctionOperation(hostFunction))
         .addMemo(Memo.none())
-        // The relayer refuses transactions valid for more than 60 seconds.
         .addPreconditions(
           TransactionPreconditions()
             ..timeBounds = TimeBounds(
@@ -781,39 +1454,17 @@ Future<String> _deployWallet(
     final auth = simulation.getSorobanAuth();
     if (auth != null) transaction.setSorobanAuth(auth);
 
-    final String hash;
-    if (relayer == null) {
-      transaction.addResourceFee(minResourceFee!);
-      transaction.sign(deployer, _network);
-      final sent = await server.sendTransaction(transaction);
-      expect(
-        sent.hash,
-        isNotNull,
-        reason:
-            'the deployment of $walletId must be accepted, got: '
-            '${sent.status} ${sent.error?.message} ${sent.errorResultXdr}',
-      );
-      hash = sent.hash!;
-    } else {
-      // The relayer wraps the transaction in a fee bump, so its own fee is
-      // the resource fee.
-      transaction.fee = minResourceFee!;
-      transaction.sign(deployer, _network);
-      final response = await relayer.sendXdr(transaction.toEnvelopeXdr());
-      expect(
-        response.success,
-        isTrue,
-        reason:
-            'the relayer must accept the deployment of $walletId, got: '
-            '${response.error}',
-      );
-      expect(
-        response.hash,
-        isNotNull,
-        reason: 'the relayer must report the deployment hash',
-      );
-      hash = response.hash!;
-    }
+    transaction.addResourceFee(minResourceFee!);
+    transaction.sign(deployer, _network);
+    final sent = await server.sendTransaction(transaction);
+    expect(
+      sent.hash,
+      isNotNull,
+      reason:
+          'the deployment of $walletId must be accepted, got: '
+          '${sent.status} ${sent.error?.message} ${sent.errorResultXdr}',
+    );
+    final hash = sent.hash!;
     final confirmed = await server.pollTransaction(hash, maxAttempts: 60);
     expect(
       confirmed.status,
@@ -822,10 +1473,7 @@ Future<String> _deployWallet(
           'the deployment $hash of $walletId must succeed, got: '
           '${confirmed.status}',
     );
-    print(
-      'RESULT case=deploy build=${build.label} wallet=$walletId tx=$hash'
-      '${relayer != null ? ' via=relayer' : ''}',
-    );
+    print('RESULT case=deploy build=${build.label} wallet=$walletId tx=$hash');
   } finally {
     server.close();
   }
@@ -987,12 +1635,24 @@ void _result(
   );
 }
 
-bool _bytesEqual(Uint8List a, Uint8List b) {
-  if (a.length != b.length) return false;
-  for (var i = 0; i < a.length; i++) {
-    if (a[i] != b[i]) return false;
-  }
-  return true;
+/// Signs deployer authorization entries locally with [keyPair].
+class _LocalDeployerSigner extends OZDeployerSigner {
+  _LocalDeployerSigner(this.keyPair);
+
+  final KeyPair keyPair;
+
+  @override
+  String get address => keyPair.accountId;
+
+  @override
+  Future<OZSignAuthEntryResult> signAuthEntry(
+    String preimageXdr, {
+    required OZSignAuthEntryOptions options,
+  }) async => OZSignAuthEntryResult(
+    signedAuthEntry: base64Encode(
+      keyPair.sign(Util.hash(base64Decode(preimageXdr))),
+    ),
+  );
 }
 
 /// A WebAuthn authenticator in software: a P-256 key generated per
@@ -1000,8 +1660,18 @@ bool _bytesEqual(Uint8List a, Uint8List b) {
 /// over client data that carries the challenge as given. Signatures are DER
 /// encoded, as a platform authenticator returns them.
 class _SoftwareP256WebAuthnProvider extends WebAuthnProvider {
-  Uint8List? _credentialId;
-  pc.ECPrivateKey? _privateKey;
+  /// The key of every registered passkey, by credential ID in hex.
+  final Map<String, pc.ECPrivateKey> _keys = {};
+
+  /// The first registered passkey, which a prompt without allowed
+  /// credentials uses.
+  Uint8List? _firstCredentialId;
+
+  /// The number of assertions made.
+  int authenticateCalls = 0;
+
+  /// Signs client data with another challenge than the requested one.
+  bool tamperChallenge = false;
 
   @override
   Future<WebAuthnRegistrationResult> register({
@@ -1020,8 +1690,8 @@ class _SoftwareP256WebAuthnProvider extends WebAuthnProvider {
       );
     final keyPair = generator.generateKeyPair();
     final id = _randomBytes(16);
-    _credentialId = id;
-    _privateKey = keyPair.privateKey;
+    _keys[Util.bytesToHex(id)] = keyPair.privateKey;
+    _firstCredentialId ??= id;
     return WebAuthnRegistrationResult(
       credentialId: id,
       publicKey: keyPair.publicKey.Q!.getEncoded(false),
@@ -1037,21 +1707,24 @@ class _SoftwareP256WebAuthnProvider extends WebAuthnProvider {
     required Uint8List challenge,
     List<WebAuthnAllowCredential>? allowCredentials,
   }) async {
-    final id = _credentialId;
-    final key = _privateKey;
-    if (id == null || key == null) {
-      throw StateError('authenticate called before register');
+    final id = allowCredentials == null
+        ? _firstCredentialId
+        : allowCredentials
+              .map((credential) => credential.id)
+              .where((id) => _keys.containsKey(Util.bytesToHex(id)))
+              .firstOrNull;
+    if (id == null) {
+      throw StateError('no registered passkey is allowed');
     }
-    if (allowCredentials != null &&
-        !allowCredentials.any((credential) => _bytesEqual(credential.id, id))) {
-      throw StateError(
-        'the allowed credentials do not include the registered one',
-      );
-    }
+    final key = _keys[Util.bytesToHex(id)]!;
+    authenticateCalls++;
+    final signedChallenge = tamperChallenge
+        ? Uint8List.fromList([...challenge.sublist(1), challenge.first ^ 1])
+        : challenge;
     final clientDataJson = Uint8List.fromList(
       utf8.encode(
         '{"type":"webauthn.get","challenge":"'
-        '${base64Url.encode(challenge).replaceAll('=', '')}'
+        '${base64Url.encode(signedChallenge).replaceAll('=', '')}'
         '","origin":"https://localhost","crossOrigin":false}',
       ),
     );

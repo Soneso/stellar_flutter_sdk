@@ -9,6 +9,7 @@ import 'dart:typed_data';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:meta/meta.dart';
 
+import '../../soroban/contract_address_guard.dart';
 import '../../key_pair.dart';
 import '../../util.dart';
 import '../core/smart_account_constants.dart';
@@ -405,6 +406,9 @@ class OZExternalSignerManager {
   ///
   /// Throws [SmartAccountSignerNotFound] when no signer is available for [address]
   /// and [SmartAccountTransactionSigningFailed] when the signing operation fails.
+  ///
+  /// This method does not check whether the entry changes the smart account;
+  /// the signing pipelines of the kit make that check.
   Future<OZSignAuthEntryResult> signAuthEntry(
     String address,
     String authEntry,
@@ -431,13 +435,13 @@ class OZExternalSignerManager {
         );
       } catch (e) {
         throw SmartAccountTransactionException.signingFailed(
-          'External wallet signing failed for $address: $e',
+          'External wallet signing failed for ${keyForMessage(address)}: $e',
           cause: e,
         );
       }
     }
 
-    throw SmartAccountSignerException.notFound(address);
+    throw SmartAccountSignerException.notFound(keyForMessage(address));
   }
 
   // Remove signers
@@ -576,6 +580,9 @@ class OZExternalSignerManager {
   ///
   /// Throws [SmartAccountInvalidInput] when no signing source is registered;
   /// [SmartAccountTransactionSigningFailed] when the adapter or in-memory keypair fails.
+  ///
+  /// This method does not check whether the entry changes the smart account;
+  /// the signing pipelines of the kit make that check.
   Future<Uint8List> signEd25519AuthDigest({
     required String verifierAddress,
     required Uint8List publicKey,
@@ -588,7 +595,7 @@ class OZExternalSignerManager {
         rawSignature = await adapter.signAuthDigest(authDigest, publicKey);
       } catch (e) {
         throw SmartAccountTransactionException.signingFailed(
-          'Ed25519 adapter signing failed for verifier $verifierAddress: $e',
+          'Ed25519 adapter signing failed for verifier ${keyForMessage(verifierAddress)}: $e',
           cause: e,
         );
       }
@@ -601,10 +608,13 @@ class OZExternalSignerManager {
     );
     final keypair = _ed25519Signers[storeKey];
     if (keypair == null) {
-      final prefix = SmartAccountUtils.truncateForLog(verifierAddress);
+      final display = keyForMessage(verifierAddress);
+      final prefix = display == verifierAddress
+          ? '${SmartAccountUtils.truncateForLog(verifierAddress)}...'
+          : display;
       throw SmartAccountValidationException.invalidInput(
         'selectedSigners',
-        'Ed25519 signer (verifier=$prefix...) has no registered signing source. '
+        'Ed25519 signer (verifier=$prefix) has no registered signing source. '
             'Register an in-memory key via addEd25519FromRawKey(...), '
             'or supply an ed25519Adapter at construction.',
       );

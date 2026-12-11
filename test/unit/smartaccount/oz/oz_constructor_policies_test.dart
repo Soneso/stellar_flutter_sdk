@@ -88,14 +88,18 @@ OZSmartAccountConfig _config({
   WebAuthnProvider? provider,
   Map<String, OZPolicyInstallParams> defaultPolicies =
       const <String, OZPolicyInstallParams>{},
+  List<Map<String, OZPolicyInstallParams>> acceptedPolicySets =
+      const <Map<String, OZPolicyInstallParams>>[],
 }) {
   return OZSmartAccountConfig(
     rpcUrl: 'https://soroban-testnet.stellar.org',
     networkPassphrase: Network.TESTNET.networkPassphrase,
-    accountWasmHash: '0' * 64,
+    accountWasmHash:
+        '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
     webauthnVerifierAddress: _contractA,
     webauthnProvider: provider,
     defaultPolicies: defaultPolicies,
+    acceptedPolicySets: acceptedPolicySets,
   );
 }
 
@@ -150,20 +154,59 @@ void main() {
       final built = OZSmartAccountConfig.builder(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
       ).defaultPolicies(p).build();
       expect(built.defaultPolicies, equals(p));
     });
 
-    test('testConfig_defaultPolicies_notValidatedAtConstructionTime', () {
-      // Constructing a config with an over-limit default map succeeds; the
-      // map is validated when a wallet operation resolves it.
+    test('testConfig_defaultPolicies_validatedAtConstruction', () {
+      for (final invalid in <Map<String, OZPolicyInstallParams>>[
+        _policies(OZConstants.maxPolicies + 1),
+        <String, OZPolicyInstallParams>{'not-a-contract': _installParams()},
+        <String, OZPolicyInstallParams>{
+          _policyAddress(0): const OZSimpleThresholdPolicyParams(threshold: 0),
+        },
+        // Fails in the i128 encoding, not in the validation.
+        <String, OZPolicyInstallParams>{
+          _policyAddress(0): OZSpendingLimitPolicyParams(
+            spendingLimit: BigInt.one << 127,
+            periodLedgers: 1,
+          ),
+        },
+      ]) {
+        expect(
+          () => _config(defaultPolicies: invalid),
+          throwsA(
+            isA<SmartAccountInvalidConfig>().having(
+              (e) => e.message,
+              'message',
+              contains('defaultPolicies: '),
+            ),
+          ),
+        );
+      }
+    });
+
+    test('testConfig_defaultPolicies_encodedAtConstruction', () {
+      final p = _policies(2);
       expect(
-        _config(
-          defaultPolicies: _policies(OZConstants.maxPolicies + 1),
-        ).defaultPolicies,
-        hasLength(OZConstants.maxPolicies + 1),
+        OZPolicyManager.scValToXdrBytes(
+          _config(defaultPolicies: p).encodedDefaultPolicies,
+        ),
+        _expectedPoliciesBytes(p),
+      );
+    });
+
+    test('testConfig_defaultPolicies_keepsTheMapItWasBuiltWith', () {
+      final p = _policies(1);
+      final config = _config(defaultPolicies: p);
+      p[_policyAddress(1)] = _installParams();
+      expect(config.defaultPolicies, hasLength(1));
+      expect(
+        () => config.defaultPolicies[_policyAddress(1)] = _installParams(),
+        throwsUnsupportedError,
       );
     });
 
@@ -259,28 +302,9 @@ void main() {
       },
     );
 
-    test('testCreateWallet_usesConfigDefaultWhenNoOverride', () async {
-      // No per-call policies -> the invalid config default is used ->
-      // throws before the ceremony.
-      final provider = RecordingWebAuthnProvider();
-      final kit = FakePipelineKit(
-        config: _config(
-          provider: provider,
-          defaultPolicies: _policies(OZConstants.maxPolicies + 1),
-        ),
-      );
-      final ops = OZWalletOperations(kit);
-
-      await expectLater(
-        () => ops.createWallet(),
-        throwsA(isA<SmartAccountInvalidInput>()),
-      );
-      expect(provider.registerCalls, isEmpty);
-    });
-
-    test('testCreateWallet_perCallOverridesInvalidConfigDefault', () async {
-      // A valid per-call override supersedes an invalid config default:
-      // validation passes and the ceremony proceeds to a successful build.
+    test('testCreateWallet_perCallOverridesConfigDefault', () async {
+      // A per-call override supersedes the config default in the
+      // constructor of the deploy transaction.
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
       final provider = RecordingWebAuthnProvider();
@@ -291,7 +315,8 @@ void main() {
       final kit = FakePipelineKit(
         config: _config(
           provider: provider,
-          defaultPolicies: _policies(OZConstants.maxPolicies + 1),
+          defaultPolicies: _policies(1),
+          acceptedPolicySets: const [<String, OZPolicyInstallParams>{}],
         ),
         sorobanServer: mock,
         deployer: deployer,
@@ -303,14 +328,9 @@ void main() {
         autoSubmit: false,
       );
 
-      expect(
-        provider.registerCalls,
-        hasLength(1),
-        reason:
-            'a valid per-call override must supersede the invalid config default',
-      );
+      expect(provider.registerCalls, hasLength(1));
       // The explicit empty override encodes the empty ScMap.
-      final args = _constructorArgs(result.signedTransactionXdr);
+      final args = _constructorArgs(result.signedTransactionXdr!);
       expect(args, hasLength(2));
       expect(
         OZPolicyManager.scValToXdrBytes(args[1]),
@@ -344,6 +364,51 @@ void main() {
     );
   });
 
+  group('birth profile of created wallets', () {
+    final refused = throwsA(
+      isA<SmartAccountInvalidInput>().having(
+        (e) => e.message,
+        'message',
+        allOf(contains('defaultPolicies'), contains('acceptedPolicySets')),
+      ),
+    );
+
+    test(
+      'createWallet refuses policies outside the profile before the ceremony',
+      () async {
+        final provider = RecordingWebAuthnProvider();
+        _queueRegistration(provider);
+        final kit = FakePipelineKit(config: _config(provider: provider));
+
+        await expectLater(
+          OZWalletOperations(kit).createWallet(policies: _policies(1)),
+          refused,
+        );
+        expect(provider.registerCalls, isEmpty);
+      },
+    );
+
+    test(
+      'deployPendingCredential refuses them before any storage access',
+      () async {
+        final credentialManager = StubCredentialManager()
+          ..getCredentialError = StateError('storage read');
+        final kit = FakePipelineKit(
+          config: _config(),
+          credentialManager: credentialManager,
+        );
+
+        await expectLater(
+          OZWalletOperations(kit).deployPendingCredential(
+            credentialId: _credentialIdB64,
+            policies: _policies(1),
+          ),
+          refused,
+        );
+      },
+    );
+  });
+
   group('deploy transaction constructor-policies wiring', () {
     Future<OZCreateWalletResult> createWallet({
       Map<String, OZPolicyInstallParams>? policies,
@@ -358,7 +423,11 @@ void main() {
       mock.simulateResponses.add(_simResponseEmpty(minResourceFee: 500));
 
       final kit = FakePipelineKit(
-        config: _config(provider: provider, defaultPolicies: defaultPolicies),
+        config: _config(
+          provider: provider,
+          defaultPolicies: defaultPolicies,
+          acceptedPolicySets: [if (policies != null) policies],
+        ),
         sorobanServer: mock,
         deployer: deployer,
       );
@@ -369,7 +438,7 @@ void main() {
 
     test('testCreateWallet_noPolicies_encodesEmptyMap', () async {
       final result = await createWallet();
-      final args = _constructorArgs(result.signedTransactionXdr);
+      final args = _constructorArgs(result.signedTransactionXdr!);
       expect(args, hasLength(2));
       expect(args[0].discriminant, equals(XdrSCValType.SCV_VEC));
       expect(
@@ -385,7 +454,7 @@ void main() {
     test('testCreateWallet_perCallPolicies_reachConstructorArgs', () async {
       final p = _policies(2);
       final result = await createWallet(policies: p);
-      final args = _constructorArgs(result.signedTransactionXdr);
+      final args = _constructorArgs(result.signedTransactionXdr!);
       expect(
         OZPolicyManager.scValToXdrBytes(args[1]),
         equals(_expectedPoliciesBytes(p)),
@@ -397,7 +466,7 @@ void main() {
       () async {
         final p = _policies(1);
         final result = await createWallet(defaultPolicies: p);
-        final args = _constructorArgs(result.signedTransactionXdr);
+        final args = _constructorArgs(result.signedTransactionXdr!);
         expect(
           OZPolicyManager.scValToXdrBytes(args[1]),
           equals(_expectedPoliciesBytes(p)),
@@ -415,7 +484,7 @@ void main() {
         defaultPolicies: configDefault,
       );
       final encoded = OZPolicyManager.scValToXdrBytes(
-        _constructorArgs(result.signedTransactionXdr)[1],
+        _constructorArgs(result.signedTransactionXdr!)[1],
       );
       expect(encoded, equals(_expectedPoliciesBytes(perCall)));
       expect(encoded, isNot(equals(_expectedPoliciesBytes(configDefault))));
@@ -425,32 +494,37 @@ void main() {
       final deployer = KeyPair.random();
       final mock = MockSorobanServer();
       final credentialManager = StubCredentialManager();
-      credentialManager.inject(
-        OZStoredCredential(
-          credentialId: _credentialIdB64,
-          publicKey: _validSecp256r1PublicKey(),
-          contractId: _contractA,
-        ),
-      );
       mock.getAccountResponses.add(_deployerAccount(deployer));
       mock.simulateResponses.add(_simResponseEmpty(minResourceFee: 500));
 
+      final p = _policies(2);
       final kit = FakePipelineKit(
-        config: _config(),
+        config: _config(acceptedPolicySets: [p]),
         sorobanServer: mock,
         deployer: deployer,
         credentialManager: credentialManager,
       );
+      final derived = deriveWalletAddress(
+        _credentialIdB64,
+        await kit.getDeployer(),
+        networkPassphrase: kit.config.networkPassphrase,
+      );
+      credentialManager.inject(
+        OZStoredCredential(
+          credentialId: _credentialIdB64,
+          publicKey: _validSecp256r1PublicKey(),
+          contractId: derived,
+        ),
+      );
       final ops = OZWalletOperations(kit);
 
-      final p = _policies(2);
       final result = await ops.deployPendingCredential(
         credentialId: _credentialIdB64,
         autoSubmit: false,
         policies: p,
       );
 
-      final args = _constructorArgs(result.signedTransactionXdr);
+      final args = _constructorArgs(result.signedTransactionXdr!);
       expect(
         OZPolicyManager.scValToXdrBytes(args[1]),
         equals(_expectedPoliciesBytes(p)),
@@ -474,7 +548,7 @@ void main() {
       };
 
       final result = await createWallet(policies: reversed);
-      final policiesScVal = _constructorArgs(result.signedTransactionXdr)[1];
+      final policiesScVal = _constructorArgs(result.signedTransactionXdr!)[1];
 
       final entries = policiesScVal.map!;
       expect(entries, hasLength(3));

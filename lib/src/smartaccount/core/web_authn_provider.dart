@@ -72,18 +72,17 @@ class WebAuthnRegistrationResult {
   /// The WebAuthn credential identifier (raw bytes).
   final Uint8List credentialId;
 
-  /// Uncompressed secp256r1 public key (65 bytes, starting with `0x04`).
+  /// Uncompressed secp256r1 public key (65 bytes, starting with `0x04`), or
+  /// the P-256 SubjectPublicKeyInfo the platform WebAuthn API returns.
   ///
-  /// This is the primary extraction path. If the platform WebAuthn API wraps
-  /// the key in COSE/SPKI encoding, pass the raw bytes here and rely on the
-  /// 3-strategy extraction utility for fallback decoding.
+  /// When it is empty, `SmartAccountUtils.extractPublicKeyFromRegistration`
+  /// reads the key from the COSE key in [attestationObject].
   final Uint8List publicKey;
 
   /// Raw attestation object from WebAuthn registration.
   ///
-  /// Always provided by the WebAuthn ceremony. Used for public-key extraction
-  /// when the platform returns the key in COSE or SPKI encoding rather than
-  /// as a raw 65-byte uncompressed key.
+  /// Always provided by the WebAuthn ceremony. Its COSE key is used when
+  /// [publicKey] is empty.
   final Uint8List attestationObject;
 
   /// Authenticator transport hints indicating how the browser/OS can

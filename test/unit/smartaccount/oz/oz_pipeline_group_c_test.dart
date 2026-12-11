@@ -11,12 +11,13 @@ import 'package:dio/dio.dart' as dio;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart' as http_testing;
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_validation.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
-import '../../soroban/contract_address_guard_fixtures.dart';
 import '../../soroban/simulation_contract_error_fixtures.dart';
-import 'mock_dio_adapter.dart';
+import 'oz_auth_digest_fixtures.dart';
 import 'oz_pipeline_fixtures.dart';
+import 'oz_signing_harness.dart';
 
 // ---------------------------------------------------------------------------
 // Common test fixtures
@@ -61,8 +62,22 @@ SimulateTransactionResponse _simResponseWithAuthEntry({
   required XdrSorobanAuthorizationEntry entry,
   int? minResourceFee,
 }) {
-  final entryXdr = entry.toBase64EncodedXdrString();
-  final result = SimulateTransactionResult('', <String>[entryXdr]);
+  return _simResponseWithAuthEntries(
+    entries: <XdrSorobanAuthorizationEntry>[entry],
+    minResourceFee: minResourceFee,
+  );
+}
+
+/// Builds a simulation response carrying [entries] encoded as Base64 XDR
+/// plus optional `minResourceFee`.
+SimulateTransactionResponse _simResponseWithAuthEntries({
+  required List<XdrSorobanAuthorizationEntry> entries,
+  int? minResourceFee,
+}) {
+  final result = SimulateTransactionResult(
+    '',
+    entries.map((e) => e.toBase64EncodedXdrString()).toList(),
+  );
   final r = SimulateTransactionResponse(<String, dynamic>{});
   r.results = <SimulateTransactionResult>[result];
   r.minResourceFee = minResourceFee;
@@ -242,23 +257,31 @@ _harness({
   RecordingRelayerClient? relayer,
   RecordingIndexerClient? indexer,
   bool useUpgradedAuth = true,
+  KeyPair? deployer,
+  OZDeployerSigner? deployerSigner,
 }) async {
   final soroban = MockSorobanServer();
   final provider = RecordingWebAuthnProvider();
-  final deployer = KeyPair.random();
+  deployer ??= KeyPair.random();
   final config = OZSmartAccountConfig(
     rpcUrl: 'https://soroban-testnet.stellar.org',
     networkPassphrase: Network.TESTNET.networkPassphrase,
-    accountWasmHash: '0' * 64,
+    accountWasmHash:
+        '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
     webauthnVerifierAddress: _contractA,
     webauthnProvider: provider,
     useUpgradedAuth: useUpgradedAuth,
+    deployerSigner: deployerSigner,
   );
   final credentials = StubCredentialManager();
+  // This device's approval of the connected wallet, which adding a passkey
+  // requires.
   final stored = OZStoredCredential(
     credentialId: _credentialIdB64,
     publicKey: _bytes(65, 4),
     contractId: _contractA,
+    deploymentStatus: OZCredentialDeploymentStatus.deployed,
+    birthWasmHash: fakeKitWasmHash,
   );
   credentials.inject(stored);
   final storage = OZInMemoryStorageAdapter();
@@ -284,54 +307,51 @@ _harness({
   );
 }
 
-/// Queues the responses one `fundWallet` run consumes: the balance read, the
-/// funding transfer carrying a source-account auth entry, the latest ledger,
-/// the post-signing re-simulation, the send and the poll.
+/// A mock that answers one `fundWallet` run on [_contractB], sending as [hash]
+/// (see [queueFundWalletAnswers]).
 MockSorobanServer _fundWalletMock({required String hash}) {
   final mock = MockSorobanServer();
-  // Every account lookup answers with the account that was requested, so the
-  // temporary keypair fundWallet generates internally resolves.
-  mock.getAccountDefault = () =>
-      Account(mock.getAccountCalls.last, BigInt.from(7));
-
-  final balanceStroops = BigInt.from(1005) * BigInt.from(Util.stroopsPerXlm);
-  mock.simulateResponses.add(
-    _simResponseWithValue(Util.bigIntToI128ScVal(balanceStroops)),
-  );
-  mock.simulateResponses.add(
-    _simResponseWithAuthEntry(
-      entry: _sourceAccountTransferEntry(),
-      minResourceFee: 100,
-    ),
-  );
-  mock.latestLedgerResponses.add(_latestLedger(4000));
-  mock.simulateResponses.add(_simResponseEmpty(minResourceFee: 120));
-  mock.sendResponses.add(_sendPending(hash: hash));
-  mock.pollResponses.add(_txSuccess(ledger: 4100));
+  queueFundWalletAnswers(mock, nativeTokenContract: _contractB, hash: hash);
   return mock;
 }
 
-/// Builds a connected kit over [mock] whose config carries [useUpgradedAuth].
+/// Builds a connected kit over [mock] whose config carries [useUpgradedAuth]
+/// and [network] (testnet by default), submitting through [relayer] when one
+/// is given.
 FakePipelineKit _fundWalletKit({
   required MockSorobanServer mock,
   bool useUpgradedAuth = true,
+  RecordingRelayerClient? relayer,
+  Network? network,
+  KeyPair? deployer,
+  OZDeployerSigner? deployerSigner,
 }) {
   return FakePipelineKit(
     config: OZSmartAccountConfig(
       rpcUrl: 'https://soroban-testnet.stellar.org',
-      networkPassphrase: Network.TESTNET.networkPassphrase,
-      accountWasmHash: '0' * 64,
+      networkPassphrase: (network ?? Network.TESTNET).networkPassphrase,
+      accountWasmHash:
+          '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
       webauthnVerifierAddress: _contractA,
       useUpgradedAuth: useUpgradedAuth,
+      deployerSigner: deployerSigner,
     ),
     sorobanServer: mock,
+    relayerClient: relayer,
+    deployer: deployer,
   )..setConnected(credentialId: _credentialIdB64, contractId: _contractA);
 }
 
 /// Runs `fundWallet` with Friendbot stubbed out, returning the funded amount.
-Future<String> _runFundWallet(OZTransactionOperations ops) {
+Future<String> _runFundWallet(
+  OZTransactionOperations ops, {
+  OZSubmissionMethod? forceMethod,
+}) {
   return http.runWithClient(
-    () => ops.fundWallet(nativeTokenContract: _contractB),
+    () => ops.fundWallet(
+      nativeTokenContract: _contractB,
+      forceMethod: forceMethod,
+    ),
     () => http_testing.MockClient((request) async => http.Response('{}', 200)),
   );
 }
@@ -344,7 +364,6 @@ void main() {
   for (final kind in ['rpc', 'transport', 'no results', 'invalid decimals']) {
     test('read $kind keeps empty data and existing cause', () async {
       final h = await _harness();
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       const cause = FormatException('read parser failure');
       final response = kind == 'rpc'
           ? SimulateTransactionResponse.fromJson({
@@ -392,7 +411,6 @@ void main() {
   }
   test('submit RPC failure excludes retained diagnostic events', () async {
     final h = await _harness();
-    h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
     h.soroban.simulateResponses.add(
       SimulateTransactionResponse.fromJson({
         'error': {'code': -32004, 'message': 'queue full'},
@@ -453,7 +471,6 @@ void main() {
           contract: host || code == null ? null : policyContract,
         );
         final h = await _harness();
-        h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
         h.soroban.simulateResponses.add(r);
         expectSmartFailure(
           await caught(
@@ -470,7 +487,6 @@ void main() {
   for (final c in syntheticErrorCases()) {
     test('${c.name} through fetchTokenDecimals', () async {
       final h = await _harness();
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       final response = c.response();
       if (c.header == null || c.header!.isEmpty) {
         response.results = [
@@ -516,7 +532,6 @@ void main() {
           );
           final c = capturedCase('$name$suffix', response);
           final h = await _harness();
-          h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
           if (resimulate) {
             h.soroban.simulateResponses.add(
               _simResponseWithAuthEntry(
@@ -567,7 +582,6 @@ void main() {
     final c = syntheticErrorCases().first;
     final response = c.response();
     final h = await _harness();
-    h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
     h.soroban.simulateResponses.add(response);
     final e =
         await caught(
@@ -610,7 +624,6 @@ void main() {
     test('submit_signsAuthEntryForOurContract_writesAuthPayloadMap', () async {
       final h = await _harness();
       // Initial simulate returns one matching auth entry.
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(
         _simResponseWithAuthEntry(
           entry: _makeAddressCredsEntry(contractAddress: _contractA),
@@ -661,36 +674,39 @@ void main() {
       expect(creds!.signature.discriminant, equals(XdrSCValType.SCV_MAP));
     });
 
-    test('submit_passThroughForNonMatchingContract_doesNotMutate', () async {
+    test('submit_entryForAnotherContract_refusedBeforeAnyPrompt', () async {
       final h = await _harness();
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
-      // Auth entry points to a DIFFERENT contract — should pass through.
-      final passThroughEntry = _makeAddressCredsEntry(
-        contractAddress: _contractB,
-      );
+      // The only auth entry points to a DIFFERENT contract.
       h.soroban.simulateResponses.add(
-        _simResponseWithAuthEntry(entry: passThroughEntry),
+        _simResponseWithAuthEntry(
+          entry: _makeAddressCredsEntry(contractAddress: _contractB),
+        ),
       );
       h.soroban.latestLedgerResponses.add(_latestLedger(1000));
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
-      h.soroban.simulateResponses.add(_simResponseEmpty());
-      h.soroban.sendResponses.add(_sendPending(hash: 'h2'));
-      h.soroban.pollResponses.add(_txSuccess());
 
-      final ops = OZTransactionOperations(h.kit);
-      await ops.submit(
-        hostFunction: XdrHostFunction.forInvokingContractWithArgs(
-          XdrInvokeContractArgs(
-            Address.forContractId(_contractB).toXdr(),
-            'noop',
-            const <XdrSCVal>[],
+      final error = await captureError(
+        () => OZTransactionOperations(h.kit).submit(
+          hostFunction: XdrHostFunction.forInvokingContractWithArgs(
+            XdrInvokeContractArgs(
+              Address.forContractId(_contractB).toXdr(),
+              'noop',
+              const <XdrSCVal>[],
+            ),
           ),
+          auth: const <XdrSorobanAuthorizationEntry>[],
         ),
-        auth: const <XdrSorobanAuthorizationEntry>[],
       );
 
-      // WebAuthn must NOT have been called (entry didn't match contract).
+      expect(
+        error,
+        isA<SmartAccountInvalidInput>().having(
+          (e) => e.message,
+          'message',
+          'The authorization entry is not for the connected smart account',
+        ),
+      );
       expect(h.provider.authenticateCalls, isEmpty);
+      expect(h.soroban.sendCalls, isEmpty);
     });
 
     test('submit_signAuthEntry_scvalMapSortOrder_verified', () async {
@@ -698,7 +714,6 @@ void main() {
       // ScVal byte order. The OZ helper guarantees this and the assertion
       // verifies the helper hasn't regressed.
       final h = await _harness();
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(
         _simResponseWithAuthEntry(
           entry: _makeAddressCredsEntry(contractAddress: _contractA),
@@ -756,7 +771,6 @@ void main() {
       // the latest-ledger sequence + signatureExpirationLedgers and a nonce
       // that survives a round trip through XDR.
       final h = await _harness();
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(
         _simResponseWithAuthEntry(
           entry: _makeAddressCredsEntry(contractAddress: _contractA),
@@ -806,7 +820,6 @@ void main() {
   group('re-simulation step', () {
     test('submit_reSimulatesAfterSigning_consumesNewResourceFees', () async {
       final h = await _harness();
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(
         _simResponseWithAuthEntry(
           entry: _makeAddressCredsEntry(contractAddress: _contractA),
@@ -849,7 +862,6 @@ void main() {
 
     test('submit_reSimulationFails_throwsSimulationFailed', () async {
       final h = await _harness();
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(
         _simResponseWithAuthEntry(
           entry: _makeAddressCredsEntry(contractAddress: _contractA),
@@ -889,7 +901,6 @@ void main() {
 
     test('submit_initialSimulationFails_throwsWithInitialMessage', () async {
       final h = await _harness();
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(
         _simResponseWithError('contract not found'),
       );
@@ -917,311 +928,122 @@ void main() {
     });
   });
 
-  group('connectWallet cascade', () {
-    test('connectWallet_storageHit_pendingCredential_setsContractId', () async {
-      // Stage A storage hit, deployment_status = pending. Cascade short-
-      // circuits at Stage A and verifies the contract on-chain.
-      final soroban = MockSorobanServer();
-      // _verifyContractExists makes a single getContractData call which
-      // must succeed.
-      soroban.getContractDataResponses.add(LedgerEntry('', '', 0, null, null));
-      final credentials = StubCredentialManager();
-      credentials.inject(
-        OZStoredCredential(
-          credentialId: _credentialIdB64,
-          publicKey: _bytes(65),
-          contractId: _contractA,
-        ),
-      );
-      final config = OZSmartAccountConfig(
-        rpcUrl: 'https://soroban-testnet.stellar.org',
-        networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
-        webauthnVerifierAddress: _contractA,
-      );
-      final kit = FakePipelineKit(
-        config: config,
-        sorobanServer: soroban,
-        credentialManager: credentials,
-      );
-      final ops = OZWalletOperations(kit);
-
-      final result = await ops.connectWallet(
-        options: const OZConnectWalletOptions(credentialId: _credentialIdB64),
-      );
-      expect(result, isA<OZConnectWalletConnected>());
-      expect(
-        (result! as OZConnectWalletConnected).contractId,
-        equals(_contractA),
-      );
-    });
-
-    test('connectWallet_storageHit_failedCredential_throwsNotFound', () async {
-      final credentials = StubCredentialManager();
-      credentials.inject(
-        OZStoredCredential(
-          credentialId: _credentialIdB64,
-          publicKey: _bytes(65),
-          contractId: _contractA,
-          deploymentStatus: OZCredentialDeploymentStatus.failed,
-          deploymentError: 'previous deploy failed',
-        ),
-      );
-      final config = OZSmartAccountConfig(
-        rpcUrl: 'https://soroban-testnet.stellar.org',
-        networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
-        webauthnVerifierAddress: _contractA,
-      );
-      final kit = FakePipelineKit(
-        config: config,
-        credentialManager: credentials,
-      );
-      final ops = OZWalletOperations(kit);
-      await expectLater(
-        () => ops.connectWallet(
-          options: const OZConnectWalletOptions(credentialId: _credentialIdB64),
-        ),
-        throwsA(
-          isA<SmartAccountWalletNotFound>().having(
-            (e) => e.message,
-            'message',
-            allOf(
-              contains('deployment previously failed'),
-              contains('deployPendingCredential'),
-            ),
-          ),
-        ),
-      );
-    });
-
-    test('connectWallet_derivationHit_setsContractId', () async {
-      // No stored credential — derivation produces an address that the
-      // mock confirms exists on-chain.
-      final soroban = MockSorobanServer();
-      // First call (derivation verify) returns a live entry.
-      soroban.getContractDataResponses.add(LedgerEntry('', '', 0, null, null));
-      // End-of-cascade verify (also via _finalizeConnect) returns live.
-      soroban.getContractDataResponses.add(LedgerEntry('', '', 0, null, null));
-      final config = OZSmartAccountConfig(
-        rpcUrl: 'https://soroban-testnet.stellar.org',
-        networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
-        webauthnVerifierAddress: _contractA,
-      );
-      final kit = FakePipelineKit(config: config, sorobanServer: soroban);
-      final ops = OZWalletOperations(kit);
-      final result = await ops.connectWallet(
-        options: const OZConnectWalletOptions(credentialId: _credentialIdB64),
-      );
-      expect(result, isA<OZConnectWalletConnected>());
-    });
-
-    test('connectWallet_derivationMiss_fallsThroughToIndexer', () async {
-      // First getContractData call (derivation verify) returns null →
-      // SmartAccountWalletNotFound → fall through. Indexer returns 1 candidate; second
-      // getContractData (indexer single-candidate verify) returns live;
-      // third (end-of-cascade) returns live.
-      final soroban = MockSorobanServer();
-      soroban.getContractDataResponses.add(null); // derivation miss
-      soroban.getContractDataResponses.add(LedgerEntry('', '', 0, null, null));
-      soroban.getContractDataResponses.add(LedgerEntry('', '', 0, null, null));
-
-      final indexer = buildIndexerHarness(
-        responseBody: jsonEncode(<String, dynamic>{
-          'credentialId': _credentialIdB64,
-          'contracts': <Map<String, dynamic>>[
-            <String, dynamic>{
-              'contract_id': _contractA,
-              'context_rule_count': 1,
-              'external_signer_count': 1,
-              'delegated_signer_count': 0,
-              'native_signer_count': 0,
-              'first_seen_ledger': 1,
-              'last_seen_ledger': 100,
-              'context_rule_ids': <int>[1],
-            },
-          ],
-          'count': 1,
-        }),
-      );
-
-      final config = OZSmartAccountConfig(
-        rpcUrl: 'https://soroban-testnet.stellar.org',
-        networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
-        webauthnVerifierAddress: _contractA,
-      );
-      final kit = FakePipelineKit(
-        config: config,
-        sorobanServer: soroban,
-        indexerClient: indexer.client,
-      );
-      final ops = OZWalletOperations(kit);
-      final result = await ops.connectWallet(
-        options: const OZConnectWalletOptions(credentialId: _credentialIdB64),
-      );
-      expect(result, isA<OZConnectWalletConnected>());
-      expect(
-        (result! as OZConnectWalletConnected).contractId,
-        equals(_contractA),
-      );
-    });
-
-    test('connectWallet_indexerSingleCandidate_setsContractId', () async {
-      final soroban = MockSorobanServer();
-      soroban.getContractDataResponses.add(null);
-      soroban.getContractDataResponses.add(LedgerEntry('', '', 0, null, null));
-      soroban.getContractDataResponses.add(LedgerEntry('', '', 0, null, null));
-      final indexer = buildIndexerHarness(
-        responseBody: jsonEncode(<String, dynamic>{
-          'credentialId': _credentialIdB64,
-          'contracts': <Map<String, dynamic>>[
-            <String, dynamic>{
-              'contract_id': _contractA,
-              'context_rule_count': 1,
-              'external_signer_count': 1,
-              'delegated_signer_count': 0,
-              'native_signer_count': 0,
-              'first_seen_ledger': 1,
-              'last_seen_ledger': 100,
-              'context_rule_ids': <int>[1],
-            },
-          ],
-          'count': 1,
-        }),
-      );
-      final kit = FakePipelineKit(
-        config: OZSmartAccountConfig(
-          rpcUrl: 'https://soroban-testnet.stellar.org',
-          networkPassphrase: Network.TESTNET.networkPassphrase,
-          accountWasmHash: '0' * 64,
-          webauthnVerifierAddress: _contractA,
-        ),
-        sorobanServer: soroban,
-        indexerClient: indexer.client,
-      );
-      final ops = OZWalletOperations(kit);
-      final result = await ops.connectWallet(
-        options: const OZConnectWalletOptions(credentialId: _credentialIdB64),
-      );
-      expect(result, isA<OZConnectWalletConnected>());
-    });
-
+  group('connectWallet input validation', () {
     test(
-      'connectWallet_indexerMuxedCandidate_propagatesFormatException',
+      'connectWallet_secretSeedContract_invalidAddressRedactsSeed',
       () async {
-        // The derivation lookup finds no entry; the candidate is rejected
-        // before its lookup with the FormatException of a malformed id.
-        final soroban = SorobanServer(
-          'https://rpc.test',
-          httpClient: dio.Dio()
-            ..httpClientAdapter = MockDioAdapter.json(
-              '{"jsonrpc":"2.0","id":1,"result":{"entries":[],"latestLedger":1}}',
-            ),
-        );
-        final indexer = buildIndexerHarness(
-          responseBody: jsonEncode(<String, dynamic>{
-            'credentialId': _credentialIdB64,
-            'contracts': <Map<String, dynamic>>[
-              <String, dynamic>{
-                'contract_id': sep23MuxedContract,
-                'context_rule_count': 1,
-                'external_signer_count': 1,
-                'delegated_signer_count': 0,
-                'native_signer_count': 0,
-                'first_seen_ledger': 1,
-                'last_seen_ledger': 100,
-                'context_rule_ids': <int>[1],
-              },
-            ],
-            'count': 1,
-          }),
-        );
-        final kit = FakePipelineKit(
-          config: OZSmartAccountConfig(
-            rpcUrl: 'https://soroban-testnet.stellar.org',
-            networkPassphrase: Network.TESTNET.networkPassphrase,
-            accountWasmHash: '0' * 64,
-            webauthnVerifierAddress: _contractA,
-          ),
-          sorobanServer: soroban,
-          indexerClient: indexer.client,
-        );
-        final ops = OZWalletOperations(kit);
+        final seed = KeyPair.random().secretSeed;
+        final soroban = MockSorobanServer();
         await expectLater(
-          ops.connectWallet(
-            options: const OZConnectWalletOptions(
+          OZWalletOperations(
+            FakePipelineKit(sorobanServer: soroban),
+          ).connectWallet(
+            options: OZConnectWalletOptions(
               credentialId: _credentialIdB64,
+              contractId: seed,
             ),
           ),
-          throwsA(isA<FormatException>()),
+          throwsA(
+            isA<SmartAccountInvalidAddress>().having(
+              (e) => e.message,
+              'message',
+              allOf(contains('secret seed'), isNot(contains(seed))),
+            ),
+          ),
         );
+        expect(soroban.ledgerEntriesCalls, isEmpty);
       },
     );
-
-    test('connectWallet_indexerMultipleCandidates_returnsAmbiguous', () async {
-      final soroban = MockSorobanServer();
-      // Derivation miss.
-      soroban.getContractDataResponses.add(null);
-      // _filterVerifiedCandidates verifies each of the two candidates —
-      // both succeed.
-      soroban.getContractDataResponses.add(LedgerEntry('', '', 0, null, null));
-      soroban.getContractDataResponses.add(LedgerEntry('', '', 0, null, null));
-      final indexer = buildIndexerHarness(
-        responseBody: jsonEncode(<String, dynamic>{
-          'credentialId': _credentialIdB64,
-          'contracts': <Map<String, dynamic>>[
-            <String, dynamic>{
-              'contract_id': _contractA,
-              'context_rule_count': 1,
-              'external_signer_count': 1,
-              'delegated_signer_count': 0,
-              'native_signer_count': 0,
-              'first_seen_ledger': 1,
-              'last_seen_ledger': 100,
-              'context_rule_ids': <int>[1],
-            },
-            <String, dynamic>{
-              'contract_id': _contractB,
-              'context_rule_count': 1,
-              'external_signer_count': 1,
-              'delegated_signer_count': 0,
-              'native_signer_count': 0,
-              'first_seen_ledger': 1,
-              'last_seen_ledger': 100,
-              'context_rule_ids': <int>[1],
-            },
-          ],
-          'count': 2,
-        }),
-      );
-      final kit = FakePipelineKit(
-        config: OZSmartAccountConfig(
-          rpcUrl: 'https://soroban-testnet.stellar.org',
-          networkPassphrase: Network.TESTNET.networkPassphrase,
-          accountWasmHash: '0' * 64,
-          webauthnVerifierAddress: _contractA,
-        ),
-        sorobanServer: soroban,
-        indexerClient: indexer.client,
-      );
-      final ops = OZWalletOperations(kit);
-      final result = await ops.connectWallet(
-        options: const OZConnectWalletOptions(credentialId: _credentialIdB64),
-      );
-      expect(result, isA<OZConnectWalletAmbiguous>());
-      final ambig = result! as OZConnectWalletAmbiguous;
-      expect(ambig.candidates, containsAll(<String>[_contractA, _contractB]));
-      // Kit must NOT be in connected state when Ambiguous is returned.
-      await expectLater(
-        () => kit.requireConnected(),
-        throwsA(isA<SmartAccountWalletNotConnected>()),
-      );
-    });
   });
 
   group('fundWallet conversion', () {
+    test('internal funding cancellation is not a funding result', () async {
+      final mock = _fundWalletMock(hash: 'fund-cancel');
+      final cancellation = dio.DioException.requestCancelled(
+        requestOptions: dio.RequestOptions(path: '/poll'),
+        reason: 'cancelled',
+      );
+      mock.pollResponses[0] = cancellation;
+      final error = await http.runWithClient(
+        () => captureError(
+          () => OZTransactionOperations(
+            _fundWalletKit(mock: mock),
+          ).fundWalletWithResult(nativeTokenContract: _contractB),
+        ),
+        () => http_testing.MockClient(
+          (request) async => http.Response('{}', 200),
+        ),
+      );
+      expect(error, cancelledFailure(cancellation));
+    });
+    for (final useRelayer in [false, true]) {
+      test(
+        'internal funding outcome preserves hash when polling throws relayer=$useRelayer',
+        () async {
+          final mock = _fundWalletMock(hash: 'fund-poll-error');
+          final cause = StateError('poll transport failed');
+          mock.pollResponses[0] = cause;
+          final relayer = useRelayer
+              ? buildRelayerHarness(
+                  responseBody: '{"success":true,"hash":"fund-poll-error"}',
+                )
+              : null;
+          final result = await http.runWithClient(
+            () =>
+                OZTransactionOperations(
+                  _fundWalletKit(mock: mock, relayer: relayer?.client),
+                ).fundWalletWithResult(
+                  nativeTokenContract: _contractB,
+                  forceMethod: useRelayer ? OZSubmissionMethod.relayer : null,
+                ),
+            () => http_testing.MockClient(
+              (request) async => http.Response('{}', 200),
+            ),
+          );
+          expect(result.success, isFalse);
+          expect(result.transactionHash, 'fund-poll-error');
+          expect(result.amount, isNull);
+          expect(result.error!.code.code, 5003);
+          expect(result.error!.message, contains('poll transport failed'));
+          expect(result.error!.cause, same(cause));
+          if (useRelayer) {
+            expect(relayer!.adapter.capturedBodies, hasLength(1));
+            final body =
+                jsonDecode(relayer.adapter.capturedBodies.single!)
+                    as Map<String, dynamic>;
+            expect(body.keys, containsAll(['func', 'auth']));
+            expect(mock.sendCalls, isEmpty);
+          }
+        },
+      );
+    }
+    for (final success in [true, false]) {
+      test(
+        'internal funding outcome preserves submission hash success=$success',
+        () async {
+          final mock = _fundWalletMock(hash: 'fund-outcome');
+          if (!success) {
+            mock.pollResponses[0] = GetTransactionResponse({})
+              ..status = GetTransactionResponse.STATUS_FAILED;
+          }
+          final result = await http.runWithClient(
+            () => OZTransactionOperations(
+              _fundWalletKit(mock: mock),
+            ).fundWalletWithResult(nativeTokenContract: _contractB),
+            () => http_testing.MockClient(
+              (request) async => http.Response('{}', 200),
+            ),
+          );
+          expect(result.success, success);
+          expect(result.transactionHash, 'fund-outcome');
+          expect(result.amount, success ? '1000' : isNull);
+          expect(
+            result.error,
+            success ? isNull : isA<SmartAccountTransactionSubmissionFailed>(),
+          );
+        },
+      );
+    }
     test(
       'fundWallet_invalidNativeTokenContract_throwsInvalidAddress',
       () async {
@@ -1246,6 +1068,58 @@ void main() {
       final ops = OZTransactionOperations(kit);
       await expectLater(
         () => ops.fundWallet(nativeTokenContract: _contractA),
+        throwsA(isA<SmartAccountWalletNotConnected>()),
+      );
+    });
+
+    for (final (name, network) in [
+      ('mainnet', Network.PUBLIC),
+      ('futurenet', Network.FUTURENET),
+    ]) {
+      test('fundWallet_$name refused before any request', () async {
+        final mock = _fundWalletMock(hash: 'unused');
+        final friendbotRequests = <http.BaseRequest>[];
+
+        final error = await http.runWithClient(
+          () => captureError(
+            () => OZTransactionOperations(
+              _fundWalletKit(mock: mock, network: network),
+            ).fundWallet(nativeTokenContract: _contractB),
+          ),
+          () => http_testing.MockClient((request) async {
+            friendbotRequests.add(request);
+            return http.Response('{}', 200);
+          }),
+        );
+
+        expect(
+          error,
+          isA<SmartAccountTransactionSubmissionFailed>()
+              .having((e) => e.code.code, 'code', 5003)
+              .having(
+                (e) => e.message,
+                'message',
+                'Transaction submission failed: fundWallet only works on testnet',
+              ),
+        );
+        expect(friendbotRequests, isEmpty);
+        expect(mock.getAccountCalls, isEmpty);
+        expect(mock.simulateCalls, isEmpty);
+        expect(mock.sendCalls, isEmpty);
+      });
+    }
+
+    test('fundWallet_disconnectedOnMainnet_throwsNotConnected', () async {
+      final kit = _fundWalletKit(
+        mock: MockSorobanServer(),
+        network: Network.PUBLIC,
+      );
+      await kit.disconnect();
+
+      await expectLater(
+        () => OZTransactionOperations(
+          kit,
+        ).fundWallet(nativeTokenContract: _contractB),
         throwsA(isA<SmartAccountWalletNotConnected>()),
       );
     });
@@ -1480,7 +1354,6 @@ void main() {
       required bool useUpgradedAuth,
     }) async {
       final h = await _harness(useUpgradedAuth: useUpgradedAuth);
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(
         _simResponseWithAuthEntry(
           entry: _makeAddressCredsEntry(contractAddress: _contractA),
@@ -1540,9 +1413,7 @@ void main() {
             '{"success":true,"hash":"relayer-hash","status":"SUCCESS"}',
       );
       final h = await _harness(relayer: relayerHarness.client);
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(_simResponseEmpty(minResourceFee: 100));
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
       h.soroban.simulateResponses.add(_simResponseEmpty(minResourceFee: 100));
       h.soroban.pollResponses.add(_txSuccess());
 
@@ -1579,7 +1450,6 @@ void main() {
       // via Mode 2 (sendXdr with a fully signed envelope).
       final relayerHarness = buildRelayerHarness();
       final h = await _harness(relayer: relayerHarness.client);
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(
         _simResponseWithAuthEntry(entry: _makeSourceAccountEntry()),
       );
@@ -1607,7 +1477,6 @@ void main() {
 
     test('submit_noRelayer_usesRpc', () async {
       final h = await _harness();
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(_simResponseEmpty(minResourceFee: 50));
       h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
       h.soroban.simulateResponses.add(_simResponseEmpty(minResourceFee: 50));
@@ -1632,7 +1501,6 @@ void main() {
     test('submit_forceRpc_overridesRelayer', () async {
       final relayerHarness = buildRelayerHarness();
       final h = await _harness(relayer: relayerHarness.client);
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(_simResponseEmpty());
       h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
       h.soroban.simulateResponses.add(_simResponseEmpty());
@@ -1656,12 +1524,821 @@ void main() {
       // RPC path must have been used.
       expect(h.soroban.sendCalls.length, equals(1));
     });
+
+    for (final forceMethod in <OZSubmissionMethod?>[
+      null,
+      OZSubmissionMethod.rpc,
+      OZSubmissionMethod.relayer,
+    ]) {
+      final relayed = forceMethod == OZSubmissionMethod.relayer;
+      test('fundWallet_relayerConfigured_force=${forceMethod?.name} '
+          'sends through ${relayed ? 'the relayer' : 'RPC'}', () async {
+        const resourceFee = 345;
+        final relayerHarness = buildRelayerHarness();
+        final mock = _fundWalletMock(hash: 'fund-route');
+        mock.simulateResponses[2] = _simResponseEmpty(
+          minResourceFee: resourceFee,
+        );
+
+        final funded = await _runFundWallet(
+          OZTransactionOperations(
+            _fundWalletKit(mock: mock, relayer: relayerHarness.client),
+          ),
+          forceMethod: forceMethod,
+        );
+
+        expect(funded, equals('1000'));
+        if (relayed) {
+          expect(mock.sendCalls, isEmpty);
+          final body =
+              jsonDecode(relayerHarness.adapter.capturedBodies.single!)
+                  as Map<String, dynamic>;
+          expect(body.keys, containsAll(['func', 'auth']));
+        } else {
+          expect(relayerHarness.adapter.capturedUrls, isEmpty);
+          // The temporary account is the first account fundWallet looks up.
+          final tempAccountId = mock.getAccountCalls.first;
+          final sent = mock.sendCalls.single;
+          expect(sent.sourceAccount.accountId, equals(tempAccountId));
+          expect(
+            sent.fee,
+            equals(AbstractTransaction.MIN_BASE_FEE + resourceFee),
+          );
+          expect(
+            KeyPair.fromAccountId(tempAccountId).verify(
+              sent.hash(Network.TESTNET),
+              sent.signatures.single.signature.signature,
+            ),
+            isTrue,
+            reason: 'the temporary account must sign the envelope',
+          );
+        }
+      });
+    }
+
+    test('fundWallet_forceRelayerWithoutRelayer_throwsNotConfigured', () async {
+      final mock = _fundWalletMock(hash: 'unused');
+
+      final error = await captureError(
+        () => _runFundWallet(
+          OZTransactionOperations(_fundWalletKit(mock: mock)),
+          forceMethod: OZSubmissionMethod.relayer,
+        ),
+      );
+
+      expect(
+        error,
+        isA<SmartAccountTransactionSubmissionFailed>().having(
+          (e) => e.message,
+          'message',
+          'Transaction submission failed: Relayer is not configured',
+        ),
+      );
+      expect(mock.sendCalls, isEmpty);
+    });
+  });
+
+  group('deployer as transaction source', () {
+    final noop = XdrHostFunction.forInvokingContractWithArgs(
+      XdrInvokeContractArgs(
+        Address.forContractId(_contractB).toXdr(),
+        'noop',
+        const <XdrSCVal>[],
+      ),
+    );
+    final recipient = KeyPair.random().accountId;
+    final passkeySigners = <OZSelectedSigner>[
+      OZSelectedSignerPasskey(keyData: _bytes(85, 4)),
+    ];
+    final entryPoints =
+        <
+          String,
+          Future<Object?> Function(FakePipelineKit, OZSubmissionMethod?)
+        >{
+          'transfer': (kit, force) => kit.transactionOperations.transfer(
+            tokenContract: _contractB,
+            recipient: recipient,
+            amount: '1',
+            decimals: 7,
+            forceMethod: force,
+          ),
+          'transfer without decimals': (kit, force) =>
+              kit.transactionOperations.transfer(
+                tokenContract: _contractB,
+                recipient: recipient,
+                amount: '1',
+                forceMethod: force,
+              ),
+          'contractCall': (kit, force) =>
+              kit.transactionOperations.contractCall(
+                target: _contractB,
+                targetFn: 'noop',
+                forceMethod: force,
+              ),
+          'adminContractCall': (kit, force) =>
+              kit.transactionOperations.adminContractCall(
+                target: _contractB,
+                targetFn: 'noop',
+                forceMethod: force,
+              ),
+          'executeAndSubmit': (kit, force) =>
+              kit.transactionOperations.executeAndSubmit(
+                target: _contractB,
+                targetFn: 'noop',
+                forceMethod: force,
+              ),
+          'submit': (kit, force) => kit.transactionOperations.submit(
+            hostFunction: noop,
+            auth: const <XdrSorobanAuthorizationEntry>[],
+            forceMethod: force,
+          ),
+          'addNewPasskeySigner': (kit, force) =>
+              OZSignerManager(kit).addNewPasskeySigner(
+                contextRuleId: 0,
+                userName: 'user',
+                forceMethod: force,
+              ),
+          'removeSignerBySigner': (kit, force) =>
+              OZSignerManager(kit).removeSignerBySigner(
+                contextRuleId: 0,
+                signer: OZDelegatedSigner(recipient),
+                forceMethod: force,
+              ),
+          'removePolicyByAddress': (kit, force) =>
+              OZPolicyManager(kit).removePolicyByAddress(
+                contextRuleId: 0,
+                policyAddress: _contractB,
+                forceMethod: force,
+              ),
+          'updateName': (kit, force) => OZContextRuleManager(
+            kit,
+          ).updateName(id: 0, name: 'rule', forceMethod: force),
+          'updateName with selected signers': (kit, force) =>
+              OZContextRuleManager(kit).updateName(
+                id: 0,
+                name: 'rule',
+                selectedSigners: passkeySigners,
+                forceMethod: force,
+              ),
+          'multiSignerTransfer': (kit, force) =>
+              OZMultiSignerManager(kit).multiSignerTransfer(
+                tokenContract: _contractB,
+                recipient: recipient,
+                amount: '1',
+                decimals: 7,
+                selectedSigners: passkeySigners,
+                forceMethod: force,
+              ),
+          'multiSignerTransfer without decimals': (kit, force) =>
+              OZMultiSignerManager(kit).multiSignerTransfer(
+                tokenContract: _contractB,
+                recipient: recipient,
+                amount: '1',
+                selectedSigners: passkeySigners,
+                forceMethod: force,
+              ),
+          'multiSignerContractCall': (kit, force) =>
+              OZMultiSignerManager(kit).multiSignerContractCall(
+                target: _contractB,
+                targetFn: 'noop',
+                selectedSigners: passkeySigners,
+                forceMethod: force,
+              ),
+          'multiSignerAdminContractCall': (kit, force) =>
+              OZMultiSignerManager(kit).multiSignerAdminContractCall(
+                target: _contractB,
+                targetFn: 'noop',
+                selectedSigners: passkeySigners,
+                forceMethod: force,
+              ),
+          'multiSignerExecuteAndSubmit': (kit, force) =>
+              OZMultiSignerManager(kit).multiSignerExecuteAndSubmit(
+                target: _contractB,
+                targetFn: 'noop',
+                selectedSigners: passkeySigners,
+                forceMethod: force,
+              ),
+          'submitWithMultipleSigners': (kit, force) =>
+              OZMultiSignerManager(kit).submitWithMultipleSigners(
+                hostFunction: noop,
+                selectedSigners: passkeySigners,
+                forceMethod: force,
+              ),
+        };
+    final routes = <(String, bool, OZSubmissionMethod?)>[
+      ('forced RPC', true, OZSubmissionMethod.rpc),
+      ('no relayer', false, null),
+      ('forced relayer without relayer', false, OZSubmissionMethod.relayer),
+    ];
+    for (final (route, relayerConfigured, force) in routes) {
+      for (final MapEntry(key: name, value: call) in entryPoints.entries) {
+        for (final kind in signOnlyDeployerKinds) {
+          test('$kind, $route: $name refused before any prompt or '
+              'request', () async {
+            final d = await signOnlyDeployer(kind);
+            final relayer = relayerConfigured ? buildRelayerHarness() : null;
+            final h = await _harness(
+              relayer: relayer?.client,
+              deployer: d.deployer,
+              deployerSigner: d.signer,
+            );
+            h.kit.setMultiSignerManager(OZMultiSignerManager(h.kit));
+
+            final error = await captureError(() => call(h.kit, force));
+
+            expect(error, d.refused(h.deployer.accountId));
+            expect(d.signer?.calls, anyOf(isNull, isEmpty));
+            expect(h.provider.registerCalls, isEmpty);
+            expect(h.provider.authenticateCalls, isEmpty);
+            expect(h.soroban.simulateCalls, isEmpty);
+            expect(h.soroban.getAccountCalls, isEmpty);
+            expect(h.soroban.latestLedgerCallCount, 0);
+            expect(h.soroban.ledgerEntriesCalls, isEmpty);
+            expect(relayer?.adapter.capturedUrls, anyOf(isNull, isEmpty));
+          });
+        }
+      }
+    }
+
+    for (final multi in [false, true]) {
+      for (final decimals in [7, null]) {
+        final form =
+            '${multi ? 'multiSignerTransfer' : 'transfer'} '
+            '${decimals == null ? 'without' : 'with'} decimals';
+        for (final (token, amount, matcher) in [
+          (_contractB, '0', isA<SmartAccountInvalidAmount>()),
+          ('bad-token', '1', isA<SmartAccountInvalidAddress>()),
+        ]) {
+          test('shared deployer, no relayer: $form keeps the validation error '
+              'for token $token, amount $amount', () async {
+            final h = await _harness(
+              deployer: await OZSmartAccountConfig.createDefaultDeployer(),
+            );
+
+            final error = await captureError(
+              () => multi
+                  ? OZMultiSignerManager(h.kit).multiSignerTransfer(
+                      tokenContract: token,
+                      recipient: recipient,
+                      amount: amount,
+                      decimals: decimals,
+                      selectedSigners: passkeySigners,
+                    )
+                  : h.kit.transactionOperations.transfer(
+                      tokenContract: token,
+                      recipient: recipient,
+                      amount: amount,
+                      decimals: decimals,
+                    ),
+            );
+
+            expect(error, matcher);
+            expect(h.soroban.simulateCalls, isEmpty);
+          });
+        }
+      }
+    }
+
+    final signerInputCases = <(String, OZSelectedSigner, String)>[
+      (
+        'a passkey without keyData',
+        const OZSelectedSignerPasskey(),
+        'keyData is required for passkey signers',
+      ),
+      (
+        'an Ed25519 signer with a malformed verifier',
+        OZSelectedSignerEd25519(
+          verifierAddress: 'bad-verifier',
+          publicKey: _bytes(32, 7),
+        ),
+        'Ed25519 signer has an invalid verifier address',
+      ),
+    ];
+    final signerEntryPoints =
+        <
+          String,
+          Future<Object?> Function(FakePipelineKit, List<OZSelectedSigner>)
+        >{
+          'multiSignerTransfer': (kit, signers) =>
+              OZMultiSignerManager(kit).multiSignerTransfer(
+                tokenContract: _contractB,
+                recipient: recipient,
+                amount: '1',
+                decimals: 7,
+                selectedSigners: signers,
+              ),
+          'multiSignerTransfer without decimals': (kit, signers) =>
+              OZMultiSignerManager(kit).multiSignerTransfer(
+                tokenContract: _contractB,
+                recipient: recipient,
+                amount: '1',
+                selectedSigners: signers,
+              ),
+          'multiSignerContractCall': (kit, signers) =>
+              OZMultiSignerManager(kit).multiSignerContractCall(
+                target: _contractB,
+                targetFn: 'noop',
+                selectedSigners: signers,
+              ),
+          'addNewPasskeySigner': (kit, signers) =>
+              OZSignerManager(kit).addNewPasskeySigner(
+                contextRuleId: 0,
+                userName: 'user',
+                selectedSigners: signers,
+              ),
+          'removeSignerBySigner': (kit, signers) =>
+              OZSignerManager(kit).removeSignerBySigner(
+                contextRuleId: 0,
+                signer: OZDelegatedSigner(recipient),
+                selectedSigners: signers,
+              ),
+          'removePolicyByAddress': (kit, signers) =>
+              OZPolicyManager(kit).removePolicyByAddress(
+                contextRuleId: 0,
+                policyAddress: _contractB,
+                selectedSigners: signers,
+              ),
+        };
+    for (final MapEntry(key: name, value: call) in signerEntryPoints.entries) {
+      for (final (input, signer, message) in signerInputCases) {
+        test('shared deployer, no relayer: $name with $input keeps the '
+            'validation error', () async {
+          final h = await _harness(
+            deployer: await OZSmartAccountConfig.createDefaultDeployer(),
+          );
+          h.kit.setMultiSignerManager(OZMultiSignerManager(h.kit));
+
+          final error = await captureError(() => call(h.kit, [signer]));
+
+          expect(
+            error,
+            isA<SmartAccountInvalidInput>().having(
+              (e) => e.message,
+              'message',
+              contains(message),
+            ),
+          );
+          expect(h.provider.registerCalls, isEmpty);
+          expect(h.soroban.simulateCalls, isEmpty);
+        });
+      }
+      if (name.startsWith('multiSigner')) continue;
+      test('shared deployer, no relayer: $name '
+          'on a headless kit without selected signers keeps the headless '
+          'error', () async {
+        final h = await _harness(
+          deployer: await OZSmartAccountConfig.createDefaultDeployer(),
+        );
+        await h.kit.setHeadlessConnectedState(contractId: _contractA);
+
+        final error = await captureError(() => call(h.kit, const []));
+
+        expect(
+          error,
+          isA<SmartAccountInvalidInput>().having(
+            (e) => e.message,
+            'message',
+            contains(
+              name == 'addNewPasskeySigner'
+                  ? 'needs a wallet connected with a passkey. On a connection '
+                        'without passkey, addPasskey'
+                  : 'connected headlessly',
+            ),
+          ),
+        );
+        expect(h.provider.registerCalls, isEmpty);
+        expect(h.soroban.simulateCalls, isEmpty);
+      });
+    }
+    for (final decimals in [7, null]) {
+      test('shared deployer, no relayer: transfer '
+          '${decimals == null ? 'without' : 'with'} decimals on a headless kit '
+          'keeps the headless error', () async {
+        final h = await _harness(
+          deployer: await OZSmartAccountConfig.createDefaultDeployer(),
+        );
+        await h.kit.setHeadlessConnectedState(contractId: _contractA);
+
+        final error = await captureError(
+          () => h.kit.transactionOperations.transfer(
+            tokenContract: _contractB,
+            recipient: recipient,
+            amount: '1',
+            decimals: decimals,
+          ),
+        );
+
+        expect(
+          error,
+          isA<SmartAccountInvalidInput>().having(
+            (e) => e.message,
+            'message',
+            contains('connected headlessly'),
+          ),
+        );
+        expect(h.soroban.simulateCalls, isEmpty);
+      });
+    }
+
+    test('custom deployer without an account, forced relayer without '
+        'relayer: routing error without an account request', () async {
+      final h = await _harness();
+      h.soroban.getAccountDefault = () => null;
+      h.soroban.simulateDefault = _simResponseEmpty(minResourceFee: 100);
+
+      final error = await captureError(
+        () => h.kit.transactionOperations.submit(
+          hostFunction: noop,
+          auth: const <XdrSorobanAuthorizationEntry>[],
+          forceMethod: OZSubmissionMethod.relayer,
+        ),
+      );
+
+      expect(
+        error,
+        isA<SmartAccountTransactionSubmissionFailed>().having(
+          (e) => e.message,
+          'message',
+          'Transaction submission failed: Relayer is not configured',
+        ),
+      );
+      expect(h.soroban.getAccountCalls, isEmpty);
+      expect(h.soroban.simulateCalls, [
+        simulatedFromPlaceholder,
+        simulatedFrom(h.deployer.accountId, 1),
+      ]);
+    });
+
+    for (final kind in ['custom deployer', ...signOnlyDeployerKinds]) {
+      test('$kind, relayer Mode 1: no account request, simulations '
+          'at sequence 1, body {func, auth}', () async {
+        final d = kind == 'custom deployer'
+            ? null
+            : await signOnlyDeployer(kind);
+        final relayer = buildRelayerHarness();
+        final h = await _harness(
+          relayer: relayer.client,
+          deployer: d?.deployer,
+          deployerSigner: d?.signer,
+        );
+        h.soroban.simulateDefault = _simResponseEmpty(minResourceFee: 100);
+        h.soroban.pollResponses.add(_txSuccess());
+
+        final result = await h.kit.transactionOperations.submit(
+          hostFunction: noop,
+          auth: const <XdrSorobanAuthorizationEntry>[],
+        );
+
+        expect(result.success, isTrue, reason: result.error);
+        expect(d?.signer?.calls, anyOf(isNull, isEmpty));
+        expect(h.soroban.getAccountCalls, isEmpty);
+        expect(h.soroban.simulateCalls, [
+          simulatedFromPlaceholder,
+          simulatedFrom(h.deployer.accountId, 1),
+        ]);
+        final body =
+            jsonDecode(relayer.adapter.capturedBodies.single!)
+                as Map<String, dynamic>;
+        expect(body.keys.toSet(), {'func', 'auth'});
+      });
+    }
+
+    for (final kind in signOnlyDeployerKinds) {
+      for (final register in [false, true]) {
+        final call = register ? 'addNewPasskeySigner' : 'submit';
+        test('$kind, relayer with a source-account entry: $call refused '
+            'after the simulation, before authorization', () async {
+          final d = await signOnlyDeployer(kind);
+          final relayer = buildRelayerHarness();
+          final h = await _harness(
+            relayer: relayer.client,
+            deployer: d.deployer,
+            deployerSigner: d.signer,
+          );
+          h.soroban.simulateResponses.add(
+            _simResponseWithAuthEntries(
+              entries: <XdrSorobanAuthorizationEntry>[
+                _makeAddressCredsEntry(contractAddress: _contractA),
+                _makeSourceAccountEntry(),
+              ],
+            ),
+          );
+          h.provider.registerResponses.add(
+            WebAuthnRegistrationResult(
+              credentialId: _bytes(16, 9),
+              publicKey: p256GeneratorPublicKey(),
+              attestationObject: _bytes(37, 3),
+            ),
+          );
+          // The rule the passkey is added to exists.
+          (h.kit.contextRuleManager as StubContextRuleManager)
+              .contextRulesById = {
+            0: XdrSCVal.forVoid(),
+          };
+
+          final error = await captureError(
+            () => register
+                ? OZSignerManager(
+                    h.kit,
+                  ).addNewPasskeySigner(contextRuleId: 0, userName: 'user')
+                : h.kit.transactionOperations.submit(
+                    hostFunction: noop,
+                    auth: const <XdrSorobanAuthorizationEntry>[],
+                  ),
+          );
+
+          expect(error, d.refused(h.deployer.accountId));
+          // addNewPasskeySigner registers before the simulation shows the
+          // source-account entry; no authorization prompt follows.
+          expect(h.provider.registerCalls, hasLength(register ? 1 : 0));
+          expect(h.provider.authenticateCalls, isEmpty);
+          expect(h.soroban.simulateCalls, hasLength(1));
+          expect(h.soroban.getAccountCalls, isEmpty);
+          expect(h.soroban.latestLedgerCallCount, 0);
+          expect(h.soroban.ledgerEntriesCalls, isEmpty);
+          expect(relayer.adapter.capturedUrls, isEmpty);
+        });
+      }
+    }
+
+    for (final mode2 in [false, true]) {
+      final route = mode2 ? 'relayer Mode 2' : 'RPC';
+      test('custom deployer, $route: envelope from the fetched account, '
+          'signed by the deployer', () async {
+        final relayer = mode2 ? buildRelayerHarness() : null;
+        final h = await _harness(relayer: relayer?.client);
+        h.soroban.simulateResponses.addAll([
+          mode2
+              ? _simResponseWithAuthEntry(entry: _makeSourceAccountEntry())
+              : _simResponseEmpty(),
+          _simResponseEmpty(minResourceFee: 100),
+        ]);
+        h.soroban.latestLedgerDefault = _latestLedger(1000);
+        h.soroban.getAccountResponses.add(
+          _deployerAccount(h.deployer, seq: 41),
+        );
+        h.soroban.sendResponses.add(_sendPending(hash: 'envelope'));
+        h.soroban.pollResponses.add(_txSuccess());
+
+        final result = await h.kit.transactionOperations.submit(
+          hostFunction: noop,
+          auth: const <XdrSorobanAuthorizationEntry>[],
+        );
+
+        expect(result.success, isTrue, reason: result.error);
+        expect(h.soroban.simulateCalls.first, simulatedFromPlaceholder);
+        expect(h.soroban.getAccountCalls, [h.deployer.accountId]);
+        final sent = mode2
+            ? decodeRelayerTransaction(relayer!.adapter.capturedBodies.single)
+            : h.soroban.sendCalls.single;
+        expect(sent.sourceAccount.accountId, h.deployer.accountId);
+        expect(sent.sequenceNumber, BigInt.from(42));
+        expect(
+          h.deployer.verify(
+            sent.hash(Network.TESTNET),
+            sent.signatures.single.signature.signature,
+          ),
+          isTrue,
+        );
+      });
+
+      test('custom deployer, $route: missing account fails with the '
+          'fee-paying account text', () async {
+        final relayer = mode2 ? buildRelayerHarness() : null;
+        final h = await _harness(relayer: relayer?.client);
+        h.soroban.simulateResponses.add(
+          mode2
+              ? _simResponseWithAuthEntry(entry: _makeSourceAccountEntry())
+              : _simResponseEmpty(),
+        );
+        h.soroban.latestLedgerDefault = _latestLedger(1000);
+        h.soroban.getAccountDefault = () => null;
+
+        final error = await captureError(
+          () => h.kit.transactionOperations.submit(
+            hostFunction: noop,
+            auth: const <XdrSorobanAuthorizationEntry>[],
+          ),
+        );
+
+        expect(error, feePayingAccountMissing(h.deployer.accountId));
+        expect(h.soroban.sendCalls, isEmpty);
+        expect(relayer?.adapter.capturedUrls, anyOf(isNull, isEmpty));
+      });
+    }
+
+    for (final kind in signOnlyDeployerKinds) {
+      test('$kind as envelope signer: refused before signing and '
+          'sending', () async {
+        final d = await signOnlyDeployer(kind);
+        final h = await _harness(
+          deployer: d.deployer,
+          deployerSigner: d.signer,
+        );
+        final transaction =
+            TransactionBuilder(Account(h.deployer.accountId, BigInt.zero))
+                .addOperation(
+                  InvokeHostFunctionOperation(HostFunction.fromXdr(noop)),
+                )
+                .build();
+
+        final error = await captureError(
+          () => h.kit.transactionOperations.submitMultiSignerTransaction(
+            hostFunction: noop,
+            signedAuthEntries: const <XdrSorobanAuthorizationEntry>[],
+            signedTransaction: transaction,
+            simulation: _simResponseEmpty(),
+          ),
+        );
+
+        expect(error, d.refused(h.deployer.accountId));
+        expect(transaction.signatures, isEmpty);
+        expect(h.soroban.sendCalls, isEmpty);
+      });
+
+      test('$kind: fundWallet sources, signs and sends its envelope with the '
+          'temporary keypair', () async {
+        final d = await signOnlyDeployer(kind);
+        final mock = _fundWalletMock(hash: 'fund');
+
+        final funded = await _runFundWallet(
+          OZTransactionOperations(
+            _fundWalletKit(
+              mock: mock,
+              deployer: d.deployer,
+              deployerSigner: d.signer,
+            ),
+          ),
+        );
+
+        expect(funded, '1000');
+        // The temporary account is the first account fundWallet looks up.
+        final tempAccountId = mock.getAccountCalls.first;
+        final sent = mock.sendCalls.single;
+        expect(sent.sourceAccount.accountId, tempAccountId);
+        expect(
+          KeyPair.fromAccountId(tempAccountId).verify(
+            sent.hash(Network.TESTNET),
+            sent.signatures.single.signature.signature,
+          ),
+          isTrue,
+        );
+        expect(d.signer?.calls, anyOf(isNull, isEmpty));
+      });
+    }
+
+    for (final shared in [true, false]) {
+      final kind = shared ? 'shared' : 'custom';
+      test('$kind deployer: reads and the fundWallet balance read simulate '
+          'from the placeholder without a deployer account', () async {
+        final deployer = shared
+            ? await OZSmartAccountConfig.createDefaultDeployer()
+            : KeyPair.random();
+        final mock = _fundWalletMock(hash: 'fund');
+        mock.simulateResponses.insertAll(0, [
+          _simResponseWithValue(XdrSCVal.forU32(7)),
+          _simResponseWithValue(XdrSCVal.forU32(3)),
+        ]);
+        final kit = _fundWalletKit(mock: mock, deployer: deployer);
+
+        expect(
+          await kit.transactionOperations.fetchTokenDecimals(_contractB),
+          7,
+        );
+        expect(await OZContextRuleManager(kit).getContextRulesCount(), 3);
+        await _runFundWallet(kit.transactionOperations);
+
+        expect(mock.simulateCalls.take(3), [
+          simulatedFromPlaceholder,
+          simulatedFromPlaceholder,
+          simulatedFromPlaceholder,
+        ]);
+        expect(mock.getAccountCalls, isNotEmpty);
+        expect(mock.getAccountCalls, isNot(contains(deployer.accountId)));
+      });
+    }
+  });
+
+  group('authorization entry for another address', () {
+    final noop = XdrHostFunction.forInvokingContractWithArgs(
+      XdrInvokeContractArgs(
+        Address.forContractId(_contractB).toXdr(),
+        'noop',
+        const <XdrSCVal>[],
+      ),
+    );
+    final walletEntry = harnessEntry(address: _contractA, target: _contractB);
+    final foreignAccount = KeyPair.random().accountId;
+    final refused = isA<SmartAccountInvalidInput>().having(
+      (e) => e.message,
+      'message',
+      'The authorization entry is not for the connected smart account',
+    );
+
+    for (final (name, foreign) in [
+      ('G address', harnessEntry(address: foreignAccount, target: _contractB)),
+      ('C address', harnessEntry(address: _contractB, target: _contractB)),
+      (
+        'G address in the ADDRESS_V2 arm',
+        harnessEntry(
+          address: foreignAccount,
+          target: _contractB,
+          addressV2: true,
+        ),
+      ),
+    ]) {
+      test('submit with the wallet entry and an entry for a $name: refused '
+          'before any prompt or submission', () async {
+        final relayer = buildRelayerHarness();
+        final h = await _harness(relayer: relayer.client);
+        h.soroban.simulateResponses.add(
+          _simResponseWithAuthEntries(entries: [walletEntry, foreign]),
+        );
+        h.soroban.ledgerEntriesDefault = walletInstanceLedgerEntries(
+          _contractA,
+          latestLedger: 1000,
+        );
+
+        final error = await captureError(
+          () => h.kit.transactionOperations.submit(
+            hostFunction: noop,
+            auth: const <XdrSorobanAuthorizationEntry>[],
+          ),
+        );
+
+        expect(error, refused);
+        expect(h.provider.authenticateCalls, isEmpty);
+        expect(h.soroban.simulateCalls, hasLength(1));
+        expect(h.soroban.sendCalls, isEmpty);
+        expect(relayer.adapter.capturedUrls, isEmpty);
+      });
+    }
+
+    test('submit with an ADDRESS_WITH_DELEGATES entry for another address: '
+        'keeps the signing refusal', () async {
+      final h = await _harness();
+      final foreign = harnessEntry(address: foreignAccount, target: _contractB);
+      h.soroban.simulateResponses.add(
+        _simResponseWithAuthEntries(
+          entries: [
+            XdrSorobanAuthorizationEntry(
+              XdrSorobanCredentials.forAddressWithDelegatesCredentials(
+                XdrSorobanAddressCredentialsWithDelegates(
+                  foreign.credentials.address!,
+                  <XdrSorobanDelegateSignature>[],
+                ),
+              ),
+              foreign.rootInvocation,
+            ),
+          ],
+        ),
+      );
+      h.soroban.latestLedgerDefault = _latestLedger(1000);
+
+      final error = await captureError(
+        () => h.kit.transactionOperations.submit(
+          hostFunction: noop,
+          auth: const <XdrSorobanAuthorizationEntry>[],
+        ),
+      );
+
+      expect(error, isA<SmartAccountTransactionSigningFailed>());
+      expect(h.provider.authenticateCalls, isEmpty);
+      expect(h.soroban.sendCalls, isEmpty);
+    });
+
+    test('shared deployer, relayer: an entry for another address beside a '
+        'source-account entry gets the Mode 2 refusal', () async {
+      final relayer = buildRelayerHarness();
+      final h = await _harness(
+        relayer: relayer.client,
+        deployer: await OZSmartAccountConfig.createDefaultDeployer(),
+      );
+      h.soroban.simulateResponses.add(
+        _simResponseWithAuthEntries(
+          entries: [
+            harnessEntry(address: foreignAccount, target: _contractB),
+            _makeSourceAccountEntry(),
+          ],
+        ),
+      );
+
+      final error = await captureError(
+        () => h.kit.transactionOperations.submit(
+          hostFunction: noop,
+          auth: const <XdrSorobanAuthorizationEntry>[],
+        ),
+      );
+
+      expect(error, sharedDeployerSourceRefused(h.deployer.accountId));
+      expect(h.provider.authenticateCalls, isEmpty);
+      expect(relayer.adapter.capturedUrls, isEmpty);
+    });
   });
 
   group('failure modes', () {
     test('submit_rpcTimeout_throwsTransactionTimeout', () async {
       final h = await _harness();
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       // Simulate throws a Dio timeout error.
       h.soroban.simulateResponses.add(
         dio.DioException(
@@ -1695,7 +2372,6 @@ void main() {
 
     test('submit_signingFailure_propagatesWebAuthnException', () async {
       final h = await _harness();
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(
         _simResponseWithAuthEntry(
           entry: _makeAddressCredsEntry(contractAddress: _contractA),
@@ -1726,7 +2402,6 @@ void main() {
 
     test('submit_sendTransactionError_returnsFailureResult', () async {
       final h = await _harness();
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(_simResponseEmpty());
       h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
       h.soroban.simulateResponses.add(_simResponseEmpty());
@@ -1750,7 +2425,6 @@ void main() {
 
     test('submit_pollNotFound_returnsFailureResult', () async {
       final h = await _harness();
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(_simResponseEmpty());
       h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
       h.soroban.simulateResponses.add(_simResponseEmpty());
@@ -1776,7 +2450,6 @@ void main() {
       // Simulate's resultError carries the well-known message; the SDK
       // surfaces it as SimulationFailed with the initial-stage prefix.
       final h = await _harness();
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(
         _simResponseWithError('wasm hash mismatch'),
       );
@@ -1803,41 +2476,10 @@ void main() {
       );
     });
 
-    test(
-      'connectWallet_indexerMalformedJson_propagatesIndexerException',
-      () async {
-        // Indexer adapter returns malformed JSON; OZIndexerClient surfaces
-        // an SmartAccountIndexerException which `connectWallet` propagates.
-        final soroban = MockSorobanServer();
-        soroban.getContractDataResponses.add(null); // derivation miss
-        final indexer = buildIndexerHarness(responseBody: '{not json');
-        final kit = FakePipelineKit(
-          config: OZSmartAccountConfig(
-            rpcUrl: 'https://soroban-testnet.stellar.org',
-            networkPassphrase: Network.TESTNET.networkPassphrase,
-            accountWasmHash: '0' * 64,
-            webauthnVerifierAddress: _contractA,
-          ),
-          sorobanServer: soroban,
-          indexerClient: indexer.client,
-        );
-        final ops = OZWalletOperations(kit);
-        await expectLater(
-          () => ops.connectWallet(
-            options: const OZConnectWalletOptions(
-              credentialId: _credentialIdB64,
-            ),
-          ),
-          throwsA(isA<SmartAccountIndexerException>()),
-        );
-      },
-    );
-
     test('submit_credentialDecodeFailure_throwsCredentialException', () async {
       // Set up a kit connected with a bogus credentialId so the
       // base64Url decode at the signing step fails.
       final soroban = MockSorobanServer();
-      soroban.getAccountResponses.add(_deployerAccount(KeyPair.random()));
       soroban.simulateResponses.add(
         _simResponseWithAuthEntry(
           entry: _makeAddressCredsEntry(contractAddress: _contractA),
@@ -1849,7 +2491,8 @@ void main() {
       final config = OZSmartAccountConfig(
         rpcUrl: 'https://soroban-testnet.stellar.org',
         networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: '0' * 64,
+        accountWasmHash:
+            '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
         webauthnVerifierAddress: _contractA,
         webauthnProvider: RecordingWebAuthnProvider(),
       );
@@ -1877,38 +2520,177 @@ void main() {
   });
 
   group('deploy', () {
-    test('deployPendingCredential_autoSubmitFalse_returnsXdrOnly', () async {
+    test('deployPendingCredential_missingEnvelope_failsUnconnected', () async {
       final credentials = StubCredentialManager();
+      final soroban = MockSorobanServer();
+      final relayer = buildRelayerHarness(
+        responseBody:
+            '{"success":true,"hash":"ReportedHash","status":"SUCCESS"}',
+      );
+      final kit = FakePipelineKit(
+        sorobanServer: soroban,
+        credentialManager: credentials,
+        relayerClient: relayer.client,
+      );
+      final deployer = await kit.getDeployer();
+      final derived = deriveWalletAddress(
+        _credentialIdB64,
+        deployer,
+        networkPassphrase: kit.config.networkPassphrase,
+      );
       credentials.inject(
         OZStoredCredential(
           credentialId: _credentialIdB64,
-          publicKey: _bytes(65, 4),
-          contractId: _contractA,
+          publicKey: p256GeneratorPublicKey(),
+          contractId: derived,
         ),
       );
-      final soroban = MockSorobanServer();
-      // Single simulate + getAccount for build.
-      soroban.getAccountResponses.add(_deployerAccount(KeyPair.random()));
-      soroban.simulateResponses.add(_simResponseEmpty(minResourceFee: 100));
-      final kit = FakePipelineKit(
-        config: OZSmartAccountConfig(
-          rpcUrl: 'https://soroban-testnet.stellar.org',
-          networkPassphrase: Network.TESTNET.networkPassphrase,
-          accountWasmHash: '0' * 64,
-          webauthnVerifierAddress: _contractA,
+      soroban.getAccountResponses.add(_deployerAccount(deployer));
+      soroban.simulateResponses.add(_simResponseEmpty(minResourceFee: 50000));
+      soroban.getTransactionResponses.add(_txSuccess());
+      final events = <OZSmartAccountEvent>[];
+      kit.events.addListener(events.add);
+      const reason =
+          'The confirmed deployment transaction is unavailable (transaction ReportedHash)';
+      await expectLater(
+        TestWalletOperations(
+          kit,
+        ).deployPendingCredential(credentialId: _credentialIdB64),
+        throwsA(
+          isA<SmartAccountTransactionSubmissionFailed>()
+              .having((e) => e.code.code, 'code', 5003)
+              .having(
+                (e) => e.message,
+                'message',
+                'Transaction submission failed: $reason',
+              ),
         ),
+      );
+      expect(
+        credentials.peek(_credentialIdB64)!.deploymentStatus,
+        OZCredentialDeploymentStatus.pending,
+      );
+      expect(
+        credentials.peek(_credentialIdB64)!.deploymentError,
+        'Transaction submission failed: $reason',
+      );
+      expect(
+        credentials.peek(_credentialIdB64)!.deploymentTransactionHash,
+        'ReportedHash',
+      );
+      await expectLater(
+        kit.requireConnected(),
+        throwsA(isA<SmartAccountWalletNotConnected>()),
+      );
+      expect(await kit.getStorage().getSession(), isNull);
+      expect(events.whereType<OZSmartAccountEventWalletConnected>(), isEmpty);
+    });
+
+    test('deployPendingCredential_divergentAddress_refusedBeforeRpc', () async {
+      final credentials = StubCredentialManager();
+      final soroban = MockSorobanServer();
+      final kit = FakePipelineKit(
         sorobanServer: soroban,
         credentialManager: credentials,
       );
-      final ops = OZWalletOperations(kit);
-      final result = await ops.deployPendingCredential(
-        credentialId: _credentialIdB64,
-        autoSubmit: false,
+      final deployer = await kit.getDeployer();
+      final derived = deriveWalletAddress(
+        _credentialIdB64,
+        deployer,
+        networkPassphrase: kit.config.networkPassphrase,
       );
-      expect(result.contractId, equals(_contractA));
-      expect(result.signedTransactionXdr, isNotEmpty);
-      expect(result.transactionHash, isNull);
+      final credential = OZStoredCredential(
+        credentialId: _credentialIdB64,
+        publicKey: p256GeneratorPublicKey(),
+        contractId: _contractA,
+      );
+      credentials.inject(credential);
+      soroban.getAccountResponses.add(_deployerAccount(deployer));
+      soroban.simulateResponses.add(_simResponseEmpty(minResourceFee: 500));
+      final events = <OZSmartAccountEvent>[];
+      kit.events.addListener(events.add);
+      final reason =
+          "Refusing to deploy credential '$_credentialIdB64': its contractId "
+          '($_contractA) is not the address derived for the configured '
+          'deployer ($derived).';
+      await expectLater(
+        OZWalletOperations(kit).deployPendingCredential(
+          credentialId: _credentialIdB64,
+          autoSubmit: false,
+        ),
+        throwsA(
+          isA<SmartAccountCredentialInvalid>()
+              .having((e) => e.code.code, 'code', 3003)
+              .having(
+                (e) => e.message,
+                'message',
+                'Invalid credential: $reason',
+              ),
+        ),
+      );
+      expect(credentials.peek(_credentialIdB64), same(credential));
+      expect(soroban.getAccountCalls, isEmpty);
+      expect(soroban.simulateCalls, isEmpty);
+      expect(soroban.sendCalls, isEmpty);
+      await expectLater(
+        kit.requireConnected(),
+        throwsA(isA<SmartAccountWalletNotConnected>()),
+      );
+      expect(await kit.getStorage().getSession(), isNull);
+      expect(events.whereType<OZSmartAccountEventWalletConnected>(), isEmpty);
     });
+
+    test(
+      'deployPendingCredential_autoSubmitFalse_returnsXdrOnly_withoutConnection',
+      () async {
+        final credentials = StubCredentialManager();
+        final soroban = MockSorobanServer();
+        // Single simulate + getAccount for build.
+        soroban.getAccountResponses.add(_deployerAccount(KeyPair.random()));
+        soroban.simulateResponses.add(_simResponseEmpty(minResourceFee: 100));
+        final kit = FakePipelineKit(
+          config: OZSmartAccountConfig(
+            rpcUrl: 'https://soroban-testnet.stellar.org',
+            networkPassphrase: Network.TESTNET.networkPassphrase,
+            accountWasmHash:
+                '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
+            webauthnVerifierAddress: _contractA,
+          ),
+          sorobanServer: soroban,
+          credentialManager: credentials,
+        );
+        final derived = deriveWalletAddress(
+          _credentialIdB64,
+          await kit.getDeployer(),
+          networkPassphrase: kit.config.networkPassphrase,
+        );
+        credentials.inject(
+          OZStoredCredential(
+            credentialId: _credentialIdB64,
+            publicKey: p256GeneratorPublicKey(),
+            contractId: derived,
+          ),
+        );
+        final events = <OZSmartAccountEvent>[];
+        kit.events.addListener(events.add);
+        final ops = OZWalletOperations(kit);
+        final result = await ops.deployPendingCredential(
+          credentialId: _credentialIdB64,
+          autoSubmit: false,
+        );
+        expect(result.contractId, equals(derived));
+        expect(result.signedTransactionXdr, isNotEmpty);
+        expect(result.relayerPayload, isNull);
+        expect(result.fundResult, isNull);
+        expect(result.transactionHash, isNull);
+        await expectLater(
+          kit.requireConnected(),
+          throwsA(isA<SmartAccountWalletNotConnected>()),
+        );
+        expect(await kit.getStorage().getSession(), isNull);
+        expect(events.whereType<OZSmartAccountEventWalletConnected>(), isEmpty);
+      },
+    );
 
     test('deployPendingCredential_credentialNotFound_throws', () async {
       // No injection — credential missing.
@@ -1924,60 +2706,42 @@ void main() {
     });
 
     test(
-      'deployPendingCredential_credentialMissingPublicKey_throwsInvalid',
-      () async {
-        final credentials = StubCredentialManager();
-        credentials.inject(
-          OZStoredCredential(
-            credentialId: 'cred',
-            publicKey: Uint8List(0),
-            contractId: _contractA,
-          ),
-        );
-        final kit = FakePipelineKit(credentialManager: credentials);
-        final ops = OZWalletOperations(kit);
-        await expectLater(
-          () => ops.deployPendingCredential(
-            credentialId: 'cred',
-            autoSubmit: false,
-          ),
-          throwsA(
-            isA<SmartAccountCredentialInvalid>().having(
-              (e) => e.message,
-              'message',
-              contains('missing publicKey'),
-            ),
-          ),
-        );
-      },
-    );
-
-    test(
       'deployPendingCredential_simulateFailure_marksCredentialFailed',
       () async {
         final credentials = StubCredentialManager();
-        credentials.inject(
-          OZStoredCredential(
-            credentialId: _credentialIdB64,
-            publicKey: _bytes(65, 4),
-            contractId: _contractA,
-          ),
-        );
         final soroban = MockSorobanServer();
         soroban.getAccountResponses.add(_deployerAccount(KeyPair.random()));
         soroban.simulateResponses.add(
           _simResponseWithError('contract code missing'),
+        );
+        soroban.ledgerEntriesResponses.add(
+          GetLedgerEntriesResponse(<String, dynamic>{})
+            ..entries = []
+            ..latestLedger = 1000,
         );
 
         final kit = FakePipelineKit(
           config: OZSmartAccountConfig(
             rpcUrl: 'https://soroban-testnet.stellar.org',
             networkPassphrase: Network.TESTNET.networkPassphrase,
-            accountWasmHash: '0' * 64,
+            accountWasmHash:
+                '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
             webauthnVerifierAddress: _contractA,
           ),
           sorobanServer: soroban,
           credentialManager: credentials,
+        );
+        final derived = deriveWalletAddress(
+          _credentialIdB64,
+          await kit.getDeployer(),
+          networkPassphrase: kit.config.networkPassphrase,
+        );
+        credentials.inject(
+          OZStoredCredential(
+            credentialId: _credentialIdB64,
+            publicKey: p256GeneratorPublicKey(),
+            contractId: derived,
+          ),
         );
         final ops = OZWalletOperations(kit);
         await expectLater(
@@ -1987,11 +2751,10 @@ void main() {
           ),
           throwsA(isA<SmartAccountTransactionSimulationFailed>()),
         );
-        // Failure must be recorded against the credential.
-        expect(credentials.markedFailures, isNotEmpty);
+        // The address holds no contract, so the failure is recorded.
         expect(
-          credentials.markedFailures.last.credentialId,
-          equals(_credentialIdB64),
+          credentials.peek(_credentialIdB64)!.deploymentStatus,
+          OZCredentialDeploymentStatus.failed,
         );
       },
     );
@@ -2000,42 +2763,60 @@ void main() {
       'deployPendingCredential_autoSubmit_relayer_setsFeeToResourceFeeOnly',
       () async {
         final credentials = StubCredentialManager();
-        credentials.inject(
-          OZStoredCredential(
-            credentialId: _credentialIdB64,
-            publicKey: _bytes(65, 4),
-            contractId: _contractA,
-          ),
-        );
         final soroban = MockSorobanServer();
         soroban.getAccountResponses.add(_deployerAccount(KeyPair.random()));
         soroban.simulateResponses.add(_simResponseEmpty(minResourceFee: 50000));
         // Poll for confirmation (deploy hand-rolls a 10x2s loop using
         // getTransaction directly).
-        soroban.getTransactionResponses.add(_txSuccess());
+        late Transaction submitted;
+        soroban.getTransactionResponses.add(
+          () => _txSuccess()..envelopeXdr = submitted.toEnvelopeXdrBase64(),
+        );
 
         final relayerHarness = buildRelayerHarness(
-          responseBody:
-              '{"success":true,"hash":"deploy-hash","status":"SUCCESS"}',
+          responseForBody: (body) {
+            submitted = decodeRelayerTransaction(body);
+            return jsonEncode({
+              'success': true,
+              'hash': Util.bytesToHex(submitted.hash(Network.TESTNET)),
+              'status': 'SUCCESS',
+            });
+          },
         );
 
         final kit = FakePipelineKit(
           config: OZSmartAccountConfig(
             rpcUrl: 'https://soroban-testnet.stellar.org',
             networkPassphrase: Network.TESTNET.networkPassphrase,
-            accountWasmHash: '0' * 64,
+            accountWasmHash:
+                '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
             webauthnVerifierAddress: _contractA,
           ),
           sorobanServer: soroban,
           credentialManager: credentials,
           relayerClient: relayerHarness.client,
         );
+        final derived = deriveWalletAddress(
+          _credentialIdB64,
+          await kit.getDeployer(),
+          networkPassphrase: kit.config.networkPassphrase,
+        );
+        credentials.inject(
+          OZStoredCredential(
+            credentialId: _credentialIdB64,
+            publicKey: p256GeneratorPublicKey(),
+            contractId: derived,
+          ),
+        );
         final ops = OZWalletOperations(kit);
         final result = await ops.deployPendingCredential(
           credentialId: _credentialIdB64,
           autoSubmit: true,
         );
-        expect(result.transactionHash, equals('deploy-hash'));
+        expect(
+          result.transactionHash,
+          equals(Util.bytesToHex(submitted.hash(Network.TESTNET))),
+        );
         expect(relayerHarness.adapter.capturedUrls, isNotEmpty);
       },
     );
@@ -2046,9 +2827,7 @@ void main() {
     test('transfer_relayerSinglePath_sendsExpectedRequestShape', () async {
       final relayerHarness = buildRelayerHarness();
       final h = await _harness(relayer: relayerHarness.client);
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(_simResponseEmpty());
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
       h.soroban.simulateResponses.add(_simResponseEmpty());
       h.soroban.pollResponses.add(_txSuccess());
 
@@ -2066,7 +2845,6 @@ void main() {
 
     test('transfer_rpcPath_sendsTransaction', () async {
       final h = await _harness();
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(_simResponseEmpty());
       h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
       h.soroban.simulateResponses.add(_simResponseEmpty());
@@ -2087,9 +2865,7 @@ void main() {
     test('contractCall_relayerPath_sendsHostFunctionShape', () async {
       final relayerHarness = buildRelayerHarness();
       final h = await _harness(relayer: relayerHarness.client);
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(_simResponseEmpty());
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
       h.soroban.simulateResponses.add(_simResponseEmpty());
       h.soroban.pollResponses.add(_txSuccess());
       final ops = OZTransactionOperations(h.kit);
@@ -2099,7 +2875,6 @@ void main() {
 
     test('contractCall_rpcPath_sendsTransaction', () async {
       final h = await _harness();
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(_simResponseEmpty());
       h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
       h.soroban.simulateResponses.add(_simResponseEmpty());
@@ -2118,9 +2893,7 @@ void main() {
     test('submit_relayerPath_sendsHostFunctionShape', () async {
       final relayerHarness = buildRelayerHarness();
       final h = await _harness(relayer: relayerHarness.client);
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(_simResponseEmpty());
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
       h.soroban.simulateResponses.add(_simResponseEmpty());
       h.soroban.pollResponses.add(_txSuccess());
 
@@ -2140,7 +2913,6 @@ void main() {
 
     test('submit_rpcPath_sendsTransaction', () async {
       final h = await _harness();
-      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer));
       h.soroban.simulateResponses.add(_simResponseEmpty());
       h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
       h.soroban.simulateResponses.add(_simResponseEmpty());
@@ -2200,6 +2972,145 @@ void main() {
   // Cancellation tests (M-3)
   // -------------------------------------------------------------------------
   group('cancellation', () {
+    for (final stage in ['context rules', 'authentication']) {
+      test('submit_cancelled $stage stops prompt or lastUsed write', () async {
+        final h = await _harness();
+        final token = dio.CancelToken();
+        final credentials = h.kit.credentialManager as StubCredentialManager;
+        final before = credentials.peek(_credentialIdB64);
+        h.soroban.simulateResponses.add(
+          _simResponseWithAuthEntry(
+            entry: _makeAddressCredsEntry(contractAddress: _contractA),
+          ),
+        );
+        h.soroban.ledgerEntriesDefault = walletInstanceLedgerEntries(
+          _contractA,
+        );
+        h.provider.authenticateResponses.add(() {
+          if (stage == 'authentication') token.cancel();
+          return _fakeAuthResult();
+        });
+        expect(
+          await captureError(
+            () => OZTransactionOperations(h.kit).submit(
+              hostFunction: XdrHostFunction.forInvokingContractWithArgs(
+                XdrInvokeContractArgs(
+                  Address.forContractId(_contractA).toXdr(),
+                  'noop',
+                  [],
+                ),
+              ),
+              auth: [],
+              cancelToken: token,
+              resolveContextRuleIds: (_, __) async {
+                if (stage == 'context rules') token.cancel();
+                return [0];
+              },
+            ),
+          ),
+          cancelledFailure(token.cancelError!),
+        );
+        expect(
+          h.provider.authenticateCalls,
+          hasLength(stage == 'context rules' ? 0 : 1),
+        );
+        expect(credentials.peek(_credentialIdB64), same(before));
+        expect(credentials.peek(_credentialIdB64)!.lastUsedAt, isNull);
+        expect(h.soroban.sendCalls, isEmpty);
+      });
+    }
+
+    test('authenticatePasskey_cancelledProvider_preservesTokenCause', () async {
+      final h = await _harness();
+      final token = dio.CancelToken();
+      h.provider.authenticateResponses.add(() {
+        token.cancel();
+        throw Exception('provider failed');
+      });
+      expect(
+        await captureError(
+          () =>
+              OZWalletOperations(h.kit).authenticatePasskey(cancelToken: token),
+        ),
+        cancelledFailure(token.cancelError!),
+      );
+    });
+
+    for (final method in [
+      'contractCall',
+      'adminContractCall',
+      'executeAndSubmit',
+      'submitWithIntent',
+      'fundWallet',
+    ]) {
+      test('${method}_cancelledConnectionRead_preservesTokenCause', () async {
+        final token = dio.CancelToken();
+        final kit = FakePipelineKit()
+          ..onRequireConnected = () {
+            token.cancel();
+          };
+        final ops = OZTransactionOperations(kit);
+        expect(
+          await captureError(
+            () => switch (method) {
+              'contractCall' => ops.contractCall(
+                target: _contractB,
+                targetFn: 'noop',
+                cancelToken: token,
+              ),
+              'adminContractCall' => ops.adminContractCall(
+                target: _contractB,
+                targetFn: 'noop',
+                cancelToken: token,
+              ),
+              'executeAndSubmit' => ops.executeAndSubmit(
+                target: _contractB,
+                targetFn: 'noop',
+                cancelToken: token,
+              ),
+              'submitWithIntent' => ops.submitWithIntent(
+                hostFunction: XdrHostFunction.forInvokingContractWithArgs(
+                  XdrInvokeContractArgs(
+                    Address.forContractId(_contractB).toXdr(),
+                    'noop',
+                    [],
+                  ),
+                ),
+                auth: [],
+                mutationIntent: OZMutationIntent.generic,
+                cancelToken: token,
+              ),
+              _ => ops.fundWallet(
+                nativeTokenContract: _contractB,
+                cancelToken: token,
+              ),
+            },
+          ),
+          cancelledFailure(token.cancelError!),
+        );
+      });
+    }
+
+    test('transfer_cancelledDecimals_preservesTokenCause', () async {
+      final h = await _harness();
+      final token = dio.CancelToken();
+      h.soroban.simulateResponses.add(() {
+        token.cancel();
+        throw Exception('decimals failed');
+      });
+      expect(
+        await captureError(
+          () => OZTransactionOperations(h.kit).transfer(
+            tokenContract: _contractB,
+            recipient: _contractB,
+            amount: '1',
+            cancelToken: token,
+          ),
+        ),
+        cancelledFailure(token.cancelError!),
+      );
+    });
+
     test('transfer_cancelledBeforeAwait_throwsSubmissionFailed', () async {
       final h = await _harness();
       h.soroban.getAccountResponses.add(
@@ -2292,10 +3203,7 @@ void main() {
     test(
       'createWallet_cancelledBeforeAwait_throwsTransactionException',
       () async {
-        // createWallet validates webauthnProvider first, so a not-supported
-        // exception is thrown before cancellation is observed. With a
-        // provider configured but the token already cancelled, the
-        // cancellation check fires inside the build flow.
+        // A cancelled entry must not prompt the passkey provider.
         final provider = RecordingWebAuthnProvider();
         provider.registerResponses.add(
           WebAuthnRegistrationResult(
@@ -2307,7 +3215,8 @@ void main() {
         final config = OZSmartAccountConfig(
           rpcUrl: 'https://soroban-testnet.stellar.org',
           networkPassphrase: Network.TESTNET.networkPassphrase,
-          accountWasmHash: '0' * 64,
+          accountWasmHash:
+              '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
           webauthnVerifierAddress: _contractA,
           webauthnProvider: provider,
         );
@@ -2319,8 +3228,18 @@ void main() {
         token.cancel('test');
         await expectLater(
           () => ops.createWallet(cancelToken: token),
-          throwsA(isA<SmartAccountTransactionException>()),
+          throwsA(
+            isA<SmartAccountTransactionSubmissionFailed>()
+                .having((e) => e.code.code, 'code', 5003)
+                .having(
+                  (e) => e.message,
+                  'message',
+                  'Transaction submission failed: Operation cancelled',
+                )
+                .having((e) => e.cause, 'cause', same(token.cancelError)),
+          ),
         );
+        expect(provider.registerCalls, isEmpty);
       },
     );
 
@@ -2338,7 +3257,9 @@ void main() {
         ),
       );
       final soroban = MockSorobanServer();
-      soroban.getContractDataResponses.add(LedgerEntry('', '', 0, null, null));
+      soroban.getContractDataResponses.add(
+        walletInstanceLedgerEntries(_contractA).entries!.single,
+      );
       final kit = FakePipelineKit(
         sorobanServer: soroban,
         credentialManager: credentials,
@@ -2362,7 +3283,8 @@ void main() {
         final config = OZSmartAccountConfig(
           rpcUrl: 'https://soroban-testnet.stellar.org',
           networkPassphrase: Network.TESTNET.networkPassphrase,
-          accountWasmHash: '0' * 64,
+          accountWasmHash:
+              '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
           webauthnVerifierAddress: _contractA,
           webauthnProvider: provider,
         );
@@ -2391,6 +3313,9 @@ void main() {
             contractId: _contractA,
           ),
         );
+        credentials.getCredentialError = StateError(
+          'must not read a credential',
+        );
         final soroban = MockSorobanServer();
         soroban.getAccountResponses.add(_deployerAccount(KeyPair.random()));
         soroban.simulateResponses.add(_simResponseEmpty(minResourceFee: 100));
@@ -2398,7 +3323,8 @@ void main() {
           config: OZSmartAccountConfig(
             rpcUrl: 'https://soroban-testnet.stellar.org',
             networkPassphrase: Network.TESTNET.networkPassphrase,
-            accountWasmHash: '0' * 64,
+            accountWasmHash:
+                '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a',
             webauthnVerifierAddress: _contractA,
           ),
           sorobanServer: soroban,
@@ -2413,8 +3339,718 @@ void main() {
             autoSubmit: true,
             cancelToken: token,
           ),
-          throwsA(isA<SmartAccountTransactionSubmissionFailed>()),
+          throwsA(
+            isA<SmartAccountTransactionSubmissionFailed>()
+                .having((e) => e.code.code, 'code', 5003)
+                .having(
+                  (e) => e.message,
+                  'message',
+                  'Transaction submission failed: Operation cancelled',
+                )
+                .having((e) => e.cause, 'cause', same(token.cancelError)),
+          ),
         );
+      },
+    );
+  });
+
+  group('wallet mutation guard and submitted auth entries', () {
+    const acceptedWasmHash =
+        '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a';
+    final removePolicyArgs = <XdrSCVal>[XdrSCVal.forU32(0), XdrSCVal.forU32(1)];
+
+    for (final c in guardRefusalCases()) {
+      test('${c.name}: refused before the passkey is asked', () async {
+        final h = await _harness();
+        h.soroban.simulateResponses.add(
+          _simResponseWithAuthEntries(entries: c.entries, minResourceFee: 100),
+        );
+        // A call the preparation lets through reaches the passkey and the send.
+        h.soroban.ledgerEntriesResponses.add(
+          walletInstanceLedgerEntries(_contractA, latestLedger: 1000),
+        );
+        h.provider.authenticateResponses.add(_fakeAuthResult());
+        h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
+        h.soroban.simulateResponses.add(_simResponseEmpty(minResourceFee: 200));
+        h.soroban.sendResponses.add(_sendPending(hash: 'unexpected-send'));
+        h.soroban.pollResponses.add(_txSuccess());
+
+        final ops = OZTransactionOperations(h.kit);
+        await expectLater(
+          () => switch (c.call) {
+            GuardedCall.contractCall => ops.contractCall(
+              target: c.target,
+              targetFn: c.functionName,
+              targetArgs: c.args,
+            ),
+            GuardedCall.adminContractCall => ops.adminContractCall(
+              target: c.target,
+              targetFn: c.functionName,
+              targetArgs: c.args,
+            ),
+            GuardedCall.executeAndSubmit => ops.executeAndSubmit(
+              target: c.target,
+              targetFn: c.functionName,
+              targetArgs: c.args,
+            ),
+            GuardedCall.submit => ops.submit(
+              hostFunction: harnessInvokeHostFunction(
+                c.target,
+                c.functionName,
+                c.args,
+              ),
+              auth: const <XdrSorobanAuthorizationEntry>[],
+            ),
+          },
+          throwsA(invalidInputWith(c.message)),
+        );
+        expect(h.provider.authenticateCalls, isEmpty);
+        expect(h.soroban.ledgerEntriesCalls, isEmpty);
+        expect(h.soroban.simulateCalls, hasLength(1));
+        expect(h.soroban.sendCalls, isEmpty);
+      });
+    }
+
+    for (final (functionName, args) in <(String, List<XdrSCVal>)>[
+      ('add_signer', harnessAddSignerArgs()),
+      (
+        'upgrade',
+        <XdrSCVal>[
+          XdrSCVal.forBytes(Util.hexToBytes(acceptedWasmHash)),
+          XdrSCVal.forAddressStrKey(_contractA),
+        ],
+      ),
+    ]) {
+      test(
+        'adminContractCall signs and submits a matching root $functionName',
+        () async {
+          final h = await _harness();
+          h.soroban.simulateResponses.add(
+            _simResponseWithAuthEntry(
+              entry: harnessEntry(functionName: functionName, args: args),
+              minResourceFee: 100,
+            ),
+          );
+          h.soroban.ledgerEntriesResponses.add(
+            walletInstanceLedgerEntries(_contractA, latestLedger: 1000),
+          );
+          h.provider.authenticateResponses.add(_fakeAuthResult());
+          h.soroban.getAccountResponses.add(
+            _deployerAccount(h.deployer, seq: 2),
+          );
+          h.soroban.simulateResponses.add(
+            _simResponseEmpty(minResourceFee: 200),
+          );
+          h.soroban.sendResponses.add(
+            _sendPending(hash: 'admin-$functionName'),
+          );
+          h.soroban.pollResponses.add(_txSuccess());
+
+          final result = await OZTransactionOperations(h.kit).adminContractCall(
+            target: _contractA,
+            targetFn: functionName,
+            targetArgs: args,
+          );
+          expect(result.success, isTrue);
+          expect(h.provider.authenticateCalls, hasLength(1));
+          expect(h.soroban.sendCalls, hasLength(1));
+        },
+      );
+    }
+
+    for (final (name, entries)
+        in <(String, List<XdrSorobanAuthorizationEntry>)>[
+          (
+            'a non-mutation entry and a matching root',
+            <XdrSorobanAuthorizationEntry>[
+              harnessEntry(target: _contractB, nonce: 1),
+              harnessEntry(
+                functionName: 'remove_policy',
+                args: removePolicyArgs,
+                nonce: 2,
+              ),
+            ],
+          ),
+          (
+            'two matching roots with different nonces',
+            <XdrSorobanAuthorizationEntry>[
+              harnessEntry(
+                functionName: 'remove_policy',
+                args: removePolicyArgs,
+                nonce: 10,
+              ),
+              harnessEntry(
+                functionName: 'remove_policy',
+                args: removePolicyArgs,
+                nonce: 20,
+              ),
+            ],
+          ),
+        ]) {
+      test(
+        'adminContractCall signs both smart-account entries: $name',
+        () async {
+          final h = await _harness();
+          h.soroban.simulateResponses.add(
+            _simResponseWithAuthEntries(entries: entries, minResourceFee: 100),
+          );
+          h.soroban.ledgerEntriesResponses.add(
+            walletInstanceLedgerEntries(_contractA, latestLedger: 1000),
+          );
+          h.provider.authenticateResponses.add(_fakeAuthResult());
+          h.provider.authenticateResponses.add(_fakeAuthResult());
+          h.soroban.getAccountResponses.add(
+            _deployerAccount(h.deployer, seq: 2),
+          );
+          h.soroban.simulateResponses.add(
+            _simResponseEmpty(minResourceFee: 200),
+          );
+          h.soroban.sendResponses.add(_sendPending(hash: 'two-entries'));
+          h.soroban.pollResponses.add(_txSuccess());
+
+          final result = await OZTransactionOperations(h.kit).adminContractCall(
+            target: _contractA,
+            targetFn: 'remove_policy',
+            targetArgs: removePolicyArgs,
+          );
+          expect(result.success, isTrue);
+          expect(h.provider.authenticateCalls, hasLength(2));
+          expect(h.soroban.sendCalls, hasLength(1));
+        },
+      );
+    }
+
+    test(
+      'submit passes a source-account entry beside a smart-account entry through unchanged',
+      () async {
+        final h = await _harness();
+        final sourceEntry = _makeSourceAccountEntry();
+        final sourceXdr = sourceEntry.toBase64EncodedXdrString();
+        h.soroban.simulateResponses.add(
+          _simResponseWithAuthEntries(
+            entries: <XdrSorobanAuthorizationEntry>[
+              sourceEntry,
+              _makeAddressCredsEntry(
+                contractAddress: _contractA,
+                targetContract: _contractB,
+                targetFn: 'noop',
+              ),
+            ],
+            minResourceFee: 100,
+          ),
+        );
+        h.soroban.ledgerEntriesResponses.add(
+          walletInstanceLedgerEntries(_contractA, latestLedger: 1000),
+        );
+        h.provider.authenticateResponses.add(_fakeAuthResult());
+        h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
+        h.soroban.simulateResponses.add(_simResponseEmpty(minResourceFee: 200));
+        h.soroban.sendResponses.add(_sendPending(hash: 'source-passthrough'));
+        h.soroban.pollResponses.add(_txSuccess());
+
+        final result = await OZTransactionOperations(h.kit).submit(
+          hostFunction: harnessInvokeHostFunction(
+            _contractB,
+            'noop',
+            const <XdrSCVal>[],
+          ),
+          auth: const <XdrSorobanAuthorizationEntry>[],
+        );
+        expect(result.success, isTrue);
+        final sentAuth = txAuthBase64(
+          h.soroban.sendCalls.single.toEnvelopeXdr(),
+        );
+        expect(sentAuth, hasLength(2));
+        expect(sentAuth[0], equals(sourceXdr));
+      },
+    );
+
+    for (final addressV2 in <bool>[false, true]) {
+      final arm = addressV2 ? 'ADDRESS_V2' : 'ADDRESS';
+      for (final (name, entry, message)
+          in <(String, XdrSorobanAuthorizationEntry, String)>[
+            (
+              'an add_signer entry on the smart account',
+              harnessEntry(
+                functionName: 'add_signer',
+                args: harnessAddSignerArgs(),
+                addressV2: addressV2,
+              ),
+              genericMutationRefusal,
+            ),
+            (
+              'an entry with a muxed contract as credential address',
+              harnessEntry(
+                address: harnessMuxedContract,
+                target: _contractB,
+                functionName: 'transfer',
+                addressV2: addressV2,
+              ),
+              muxedCredentialRefusal,
+            ),
+          ]) {
+        test('fundWallet refuses $name without sending, $arm', () async {
+          final mock = _fundWalletMock(hash: 'unexpected-fund-send');
+          mock.simulateResponses[1] = _simResponseWithAuthEntry(
+            entry: entry,
+            minResourceFee: 100,
+          );
+
+          await expectLater(
+            () => _runFundWallet(
+              OZTransactionOperations(_fundWalletKit(mock: mock)),
+            ),
+            throwsA(invalidInputWith(message)),
+          );
+          expect(mock.simulateCalls, hasLength(2));
+          expect(mock.sendCalls, isEmpty);
+        });
+      }
+    }
+
+    test(
+      'executeAndSubmit signs and submits a matching root execute',
+      () async {
+        final h = await _harness();
+        final executeArgs = <XdrSCVal>[
+          XdrSCVal.forAddress(Address.forContractId(_contractB).toXdr()),
+          XdrSCVal.forSymbol('do_work'),
+          XdrSCVal.forVec(<XdrSCVal>[XdrSCVal.forU32(7)]),
+        ];
+        h.soroban.simulateResponses.add(
+          _simResponseWithAuthEntry(
+            entry: harnessEntry(functionName: 'execute', args: executeArgs),
+            minResourceFee: 100,
+          ),
+        );
+        h.soroban.ledgerEntriesResponses.add(
+          walletInstanceLedgerEntries(_contractA, latestLedger: 1000),
+        );
+        h.provider.authenticateResponses.add(_fakeAuthResult());
+        h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
+        h.soroban.simulateResponses.add(_simResponseEmpty(minResourceFee: 200));
+        h.soroban.sendResponses.add(_sendPending(hash: 'execute-ok'));
+        h.soroban.pollResponses.add(_txSuccess());
+
+        final result = await OZTransactionOperations(h.kit).executeAndSubmit(
+          target: _contractB,
+          targetFn: 'do_work',
+          targetArgs: <XdrSCVal>[XdrSCVal.forU32(7)],
+        );
+        expect(result.success, isTrue);
+        expect(h.soroban.sendCalls, hasLength(1));
+      },
+    );
+
+    test('resolveContextRuleIds mutating the entry it receives does not alter '
+        'the signed or submitted entry', () async {
+      final h = await _harness();
+      final simulatedEntry = harnessEntry(
+        target: _contractB,
+        functionName: 'transfer',
+        args: <XdrSCVal>[XdrSCVal.forU32(42)],
+        nonce: 777,
+      );
+      final expectedCredAddrXdr = simulatedEntry.credentials.address!.address
+          .toBase64EncodedXdrString();
+      final expectedRootXdr = simulatedEntry.rootInvocation
+          .toBase64EncodedXdrString();
+
+      h.soroban.simulateResponses.add(
+        _simResponseWithAuthEntry(entry: simulatedEntry, minResourceFee: 100),
+      );
+      h.soroban.ledgerEntriesResponses.add(
+        walletInstanceLedgerEntries(_contractA, latestLedger: 5000),
+      );
+      h.provider.authenticateResponses.add(_fakeAuthResult());
+      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
+      h.soroban.simulateResponses.add(_simResponseEmpty(minResourceFee: 200));
+      h.soroban.sendResponses.add(_sendPending(hash: 'resolver-copy-single'));
+      h.soroban.pollResponses.add(_txSuccess());
+
+      final result = await OZTransactionOperations(h.kit).submit(
+        hostFunction: XdrHostFunction.forInvokingContractWithArgs(
+          XdrInvokeContractArgs(
+            Address.forContractId(_contractB).toXdr(),
+            'transfer',
+            <XdrSCVal>[XdrSCVal.forU32(42)],
+          ),
+        ),
+        auth: const <XdrSorobanAuthorizationEntry>[],
+        resolveContextRuleIds: (entry, _) async {
+          entry.rootInvocation.function.contractFn!.args[0] = XdrSCVal.forU32(
+            9999,
+          );
+          return <int>[0];
+        },
+      );
+
+      expect(result.success, isTrue);
+      final submittedEntry = h.soroban.sendCalls.single
+          .toEnvelopeXdr()
+          .v1!
+          .tx
+          .operations
+          .first
+          .body
+          .invokeHostFunctionOp!
+          .auth
+          .single;
+      final creds = submittedEntry.credentials.address!;
+      expect(
+        creds.address.toBase64EncodedXdrString(),
+        equals(expectedCredAddrXdr),
+      );
+      expect(creds.nonce.int64, equals(BigInt.from(777)));
+      expect(
+        submittedEntry.rootInvocation.toBase64EncodedXdrString(),
+        equals(expectedRootXdr),
+      );
+      expect(
+        creds.signatureExpirationLedger.uint32,
+        equals(5000 + h.kit.config.signatureExpirationLedgers),
+      );
+      expect(creds.signature.discriminant, isNot(XdrSCValType.SCV_VOID));
+      final payload = await OZSmartAccountAuth.buildAuthPayloadHash(
+        simulatedEntry,
+        5000 + h.kit.config.signatureExpirationLedgers,
+        Network.TESTNET.networkPassphrase,
+      );
+      expect(
+        h.provider.authenticateCalls.single.challenge,
+        equals(IndependentAuthDigest.legacyDigest(payload, <int>[0])),
+        reason: 'The passkey signs the digest of the simulated entry',
+      );
+    });
+
+    test('resolveContextRuleIds mutating the caller hostFunction argument list '
+        'does not alter the submitted operation', () async {
+      final h = await _harness();
+      final mutableArgs = <XdrSCVal>[XdrSCVal.forU32(10)];
+      final hostFunction = XdrHostFunction.forInvokingContractWithArgs(
+        XdrInvokeContractArgs(
+          Address.forContractId(_contractB).toXdr(),
+          'transfer',
+          mutableArgs,
+        ),
+      );
+      final originalHostFnXdr = hostFunction.toBase64EncodedXdrString();
+
+      h.soroban.simulateResponses.add(
+        _simResponseWithAuthEntry(
+          entry: harnessEntry(
+            target: _contractB,
+            functionName: 'transfer',
+            args: <XdrSCVal>[XdrSCVal.forU32(10)],
+          ),
+          minResourceFee: 100,
+        ),
+      );
+      h.soroban.ledgerEntriesResponses.add(
+        walletInstanceLedgerEntries(_contractA, latestLedger: 1000),
+      );
+      h.provider.authenticateResponses.add(_fakeAuthResult());
+      h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
+      h.soroban.simulateResponses.add(_simResponseEmpty(minResourceFee: 200));
+      h.soroban.sendResponses.add(_sendPending(hash: 'host-freeze-single'));
+      h.soroban.pollResponses.add(_txSuccess());
+
+      final result = await OZTransactionOperations(h.kit).submit(
+        hostFunction: hostFunction,
+        auth: const <XdrSorobanAuthorizationEntry>[],
+        resolveContextRuleIds: (_, __) async {
+          mutableArgs[0] = XdrSCVal.forU32(999);
+          mutableArgs.add(XdrSCVal.forU32(1000));
+          return <int>[0];
+        },
+      );
+
+      expect(result.success, isTrue);
+      final submittedHostFn = h.soroban.sendCalls.single
+          .toEnvelopeXdr()
+          .v1!
+          .tx
+          .operations
+          .first
+          .body
+          .invokeHostFunctionOp!
+          .function;
+      expect(
+        submittedHostFn.toBase64EncodedXdrString(),
+        equals(originalHostFnXdr),
+      );
+    });
+
+    for (final relayed in <bool>[false, true]) {
+      final route = relayed ? 'the relayer with the host function' : 'RPC';
+
+      // The first simulation returns no entry, so nothing is signed; the
+      // entry of the re-simulation must not reach the submission.
+      void expectNoSubmittedAuth(
+        MockSorobanServer server,
+        RelayerHarness? relayerHarness,
+      ) {
+        if (relayerHarness == null) {
+          expect(
+            txAuthBase64(server.sendCalls.single.toEnvelopeXdr()),
+            isEmpty,
+          );
+        } else {
+          expect(server.sendCalls, isEmpty);
+          final body =
+              jsonDecode(relayerHarness.adapter.capturedBodies.last!)
+                  as Map<String, dynamic>;
+          expect(body['auth'], isEmpty);
+        }
+      }
+
+      test(
+        'submit sends no auth entry over $route when only the re-simulation returns one',
+        () async {
+          final relayerHarness = relayed
+              ? buildRelayerHarness(
+                  responseBody:
+                      '{"success":true,"hash":"empty-auth","status":"SUCCESS"}',
+                )
+              : null;
+          final h = await _harness(relayer: relayerHarness?.client);
+          h.soroban.simulateResponses.add(
+            _simResponseWithAuthEntries(
+              entries: const <XdrSorobanAuthorizationEntry>[],
+              minResourceFee: 100,
+            ),
+          );
+          if (!relayed) {
+            h.soroban.getAccountResponses.add(
+              _deployerAccount(h.deployer, seq: 2),
+            );
+          }
+          h.soroban.simulateResponses.add(
+            _simResponseWithAuthEntry(
+              entry: harnessEntry(target: _contractB, functionName: 'transfer'),
+              minResourceFee: 200,
+            ),
+          );
+          h.soroban.sendResponses.add(_sendPending(hash: 'empty-auth'));
+          h.soroban.pollResponses.add(_txSuccess());
+
+          final result = await OZTransactionOperations(h.kit).submit(
+            hostFunction: harnessInvokeHostFunction(
+              _contractB,
+              'transfer',
+              const <XdrSCVal>[],
+            ),
+            auth: const <XdrSorobanAuthorizationEntry>[],
+          );
+
+          expect(result.success, isTrue);
+          expect(h.provider.authenticateCalls, isEmpty);
+          expectNoSubmittedAuth(h.soroban, relayerHarness);
+        },
+      );
+
+      test(
+        'fundWallet sends no auth entry over $route when only the re-simulation returns one',
+        () async {
+          final relayerHarness = relayed
+              ? buildRelayerHarness(
+                  responseBody:
+                      '{"success":true,"hash":"empty-auth-fund","status":"SUCCESS"}',
+                )
+              : null;
+          final mock = _fundWalletMock(hash: 'empty-auth-fund');
+          mock.simulateResponses[1] = _simResponseWithAuthEntries(
+            entries: const <XdrSorobanAuthorizationEntry>[],
+            minResourceFee: 100,
+          );
+          mock.simulateResponses[2] = _simResponseWithAuthEntry(
+            entry: harnessEntry(target: _contractB, functionName: 'transfer'),
+            minResourceFee: 120,
+          );
+
+          final funded = await _runFundWallet(
+            OZTransactionOperations(
+              _fundWalletKit(mock: mock, relayer: relayerHarness?.client),
+            ),
+            forceMethod: relayed ? OZSubmissionMethod.relayer : null,
+          );
+
+          expect(funded, equals('1000'));
+          expectNoSubmittedAuth(mock, relayerHarness);
+        },
+      );
+    }
+
+    for (final reSimKind in <String>['another entry', 'no entries']) {
+      test(
+        'submit keeps signed auth entries when re-simulation returns $reSimKind',
+        () async {
+          final h = await _harness();
+          h.soroban.simulateResponses.add(
+            _simResponseWithAuthEntry(
+              entry: _makeAddressCredsEntry(
+                contractAddress: _contractA,
+                targetContract: _contractB,
+                targetFn: 'transfer',
+              ),
+              minResourceFee: 100,
+            ),
+          );
+          h.soroban.ledgerEntriesResponses.add(
+            walletInstanceLedgerEntries(_contractA, latestLedger: 1000),
+          );
+          h.provider.authenticateResponses.add(_fakeAuthResult());
+          h.soroban.getAccountResponses.add(
+            _deployerAccount(h.deployer, seq: 2),
+          );
+
+          late List<String> signedAuthXdr;
+          final reSimResponse = reSimKind == 'another entry'
+              ? _simResponseWithAuthEntry(
+                  entry: _makeAddressCredsEntry(
+                    contractAddress: _contractB,
+                    targetContract: _contractB,
+                    targetFn: 'replacement',
+                  ),
+                  minResourceFee: 200,
+                )
+              : _simResponseWithAuthEntries(
+                  entries: const <XdrSorobanAuthorizationEntry>[],
+                  minResourceFee: 200,
+                );
+          h.soroban.simulateResponses.add(() {
+            signedAuthXdr = txAuthBase64(
+              h.soroban.simulateCalls.last.transaction.toEnvelopeXdr(),
+            );
+            return reSimResponse;
+          });
+          h.soroban.sendResponses.add(_sendPending(hash: 'signed-auth-submit'));
+          h.soroban.pollResponses.add(_txSuccess());
+
+          final result = await OZTransactionOperations(h.kit).submit(
+            hostFunction: XdrHostFunction.forInvokingContractWithArgs(
+              XdrInvokeContractArgs(
+                Address.forContractId(_contractB).toXdr(),
+                'transfer',
+                const <XdrSCVal>[],
+              ),
+            ),
+            auth: const <XdrSorobanAuthorizationEntry>[],
+          );
+
+          expect(result.success, isTrue);
+          expect(h.soroban.sendCalls, hasLength(1));
+          expect(signedAuthXdr, hasLength(1));
+          expect(
+            txAuthBase64(h.soroban.sendCalls.single.toEnvelopeXdr()),
+            equals(signedAuthXdr),
+          );
+        },
+      );
+
+      test(
+        'fundWallet keeps signed auth entries when re-simulation returns $reSimKind',
+        () async {
+          final mock = _fundWalletMock(hash: 'signed-auth-fund');
+          late List<String> signedAuthXdr;
+          final reSimResponse = reSimKind == 'another entry'
+              ? _simResponseWithAuthEntry(
+                  entry: _makeAddressCredsEntry(
+                    contractAddress: _contractB,
+                    targetContract: _contractB,
+                    targetFn: 'replacement',
+                  ),
+                  minResourceFee: 120,
+                )
+              : _simResponseWithAuthEntries(
+                  entries: const <XdrSorobanAuthorizationEntry>[],
+                  minResourceFee: 120,
+                );
+          mock.simulateResponses[2] = () {
+            signedAuthXdr = txAuthBase64(
+              mock.simulateCalls.last.transaction.toEnvelopeXdr(),
+            );
+            return reSimResponse;
+          };
+
+          final funded = await _runFundWallet(
+            OZTransactionOperations(_fundWalletKit(mock: mock)),
+          );
+
+          expect(funded, equals('1000'));
+          expect(mock.sendCalls, hasLength(1));
+          expect(signedAuthXdr, hasLength(1));
+          expect(
+            txAuthBase64(mock.sendCalls.single.toEnvelopeXdr()),
+            equals(signedAuthXdr),
+          );
+        },
+      );
+    }
+
+    test(
+      'submit over relayer Mode 2 sends envelope with signed auth entries when re-simulation returns another entry',
+      () async {
+        final relayerHarness = buildRelayerHarness(
+          responseBody:
+              '{"success":true,"hash":"signed-auth-relayer-mode2","status":"SUCCESS"}',
+        );
+        final h = await _harness(relayer: relayerHarness.client);
+        h.soroban.simulateResponses.add(
+          _simResponseWithAuthEntries(
+            entries: <XdrSorobanAuthorizationEntry>[
+              _makeSourceAccountEntry(),
+              _makeAddressCredsEntry(
+                contractAddress: _contractA,
+                targetContract: _contractB,
+                targetFn: 'transfer',
+              ),
+            ],
+            minResourceFee: 100,
+          ),
+        );
+        h.soroban.ledgerEntriesResponses.add(
+          walletInstanceLedgerEntries(_contractA, latestLedger: 1000),
+        );
+        h.provider.authenticateResponses.add(_fakeAuthResult());
+        h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
+
+        late List<String> signedAuthXdr;
+        h.soroban.simulateResponses.add(() {
+          signedAuthXdr = txAuthBase64(
+            h.soroban.simulateCalls.last.transaction.toEnvelopeXdr(),
+          );
+          return _simResponseWithAuthEntry(
+            entry: _makeAddressCredsEntry(
+              contractAddress: _contractB,
+              targetContract: _contractB,
+              targetFn: 'replacement',
+            ),
+            minResourceFee: 200,
+          );
+        });
+        h.soroban.pollResponses.add(_txSuccess());
+
+        final result = await OZTransactionOperations(h.kit).submit(
+          hostFunction: XdrHostFunction.forInvokingContractWithArgs(
+            XdrInvokeContractArgs(
+              Address.forContractId(_contractB).toXdr(),
+              'transfer',
+              const <XdrSCVal>[],
+            ),
+          ),
+          auth: const <XdrSorobanAuthorizationEntry>[],
+        );
+
+        expect(result.success, isTrue);
+        expect(h.soroban.sendCalls, isEmpty);
+        final body = relayerHarness.adapter.capturedBodies.last!;
+        final decoded = jsonDecode(body) as Map<String, dynamic>;
+        final sentEnvelope = XdrTransactionEnvelope.fromBase64EncodedXdrString(
+          decoded['xdr'] as String,
+        );
+        expect(signedAuthXdr, hasLength(2));
+        expect(txAuthBase64(sentEnvelope), equals(signedAuthXdr));
       },
     );
   });
