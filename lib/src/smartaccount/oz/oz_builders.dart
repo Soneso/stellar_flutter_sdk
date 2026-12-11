@@ -324,7 +324,7 @@ class OZBuilders {
   /// prefix the string must be exactly 64 hex characters (32 bytes).
   ///
   /// Throws an [SmartAccountInvalidInput] validation exception when [wasmHashHex] is
-  /// not the required length.
+  /// not the required length or holds a character outside 0-9, a-f and A-F.
   static OZContextRuleType createCreateContractContextTypeFromHex(
     String wasmHashHex,
   ) {
@@ -338,7 +338,16 @@ class OZBuilders {
             '${cleanHash.length} characters',
       );
     }
-    final hashBytes = Util.hexToBytes(cleanHash);
+    final Uint8List hashBytes;
+    try {
+      hashBytes = Util.hexToBytes(cleanHash);
+    } on FormatException catch (e) {
+      throw SmartAccountValidationException.invalidInput(
+        'wasmHash',
+        'WASM hash is not hex: ${e.message}',
+        cause: e,
+      );
+    }
     return OZContextRuleTypeCreateContract(hashBytes);
   }
 

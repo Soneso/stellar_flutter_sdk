@@ -291,6 +291,45 @@ void main() {
       expect(updated!.transports, ['ble', 'nfc']);
     });
 
+    test('a change to a passed or returned record leaves the stored record '
+        'unchanged', () async {
+      final adapter = _newAdapter();
+      final transports = ['internal', 'usb'];
+      final passed = OZStoredCredential(
+        credentialId: 'cred-copy',
+        publicKey: _testPublicKey(seed: 3),
+        contractId: _testContractId,
+        transports: transports,
+      );
+      await adapter.save(passed);
+      passed.publicKey[1] = 0xFF;
+      transports.add('nfc');
+
+      Future<List<OZStoredCredential>> reads() async => [
+        (await adapter.get('cred-copy'))!,
+        (await adapter.getByContract(_testContractId)).single,
+        (await adapter.getAll()).single,
+      ];
+      for (final read in await reads()) {
+        expect(read.publicKey, _testPublicKey(seed: 3));
+        expect(read.transports, ['internal', 'usb']);
+        read.publicKey[1] = 0xFF;
+        read.transports!.add('ble');
+      }
+      for (final read in await reads()) {
+        expect(read.publicKey, _testPublicKey(seed: 3));
+        expect(read.transports, ['internal', 'usb']);
+      }
+
+      final updateTransports = ['hybrid'];
+      await adapter.update(
+        'cred-copy',
+        OZStoredCredentialUpdate(transports: updateTransports),
+      );
+      updateTransports.add('usb');
+      expect((await adapter.get('cred-copy'))!.transports, ['hybrid']);
+    });
+
     test('testUpdateCredentialDeviceTypeAndBackedUp', () async {
       final adapter = _newAdapter();
       await adapter.save(_fullCredential());

@@ -724,27 +724,43 @@ class OZWalletOperations {
   /// creation transaction (from the record's hash, else the indexer, read
   /// through RPC and Horizon) and a fresh WebAuthn assertion through the
   /// configured verifier, then stores the approval. The record is saved
-  /// before the session; an approval of another wallet in the record stays,
-  /// and the connect then saves no session.
+  /// before the session. When the connect saves a session, it saves it
+  /// before it connects the kit and emits
+  /// [OZSmartAccountEventWalletConnected], so a failed session write keeps
+  /// the previous connection. An approval of another wallet in the record
+  /// stays, and the connect then saves no session.
   ///
   /// A session restore connects only with an approval or an addition marker
-  /// of this device; otherwise it clears the session and returns `null`, or
-  /// prompts with [OZConnectWalletOptions.prompt]. A restore refused as
-  /// below, or whose wallet is gone, ends the connection to that wallet,
-  /// clears the session and returns `null` or prompts.
+  /// of this device. A session that expired or lacks both, and a restore
+  /// refused as below or whose wallet is gone, end the session: it is
+  /// cleared, a connection with its credential and contract ends, then
+  /// [OZSmartAccountEventSessionExpired] is emitted for an expired session
+  /// and [OZSmartAccountEventWalletDisconnected] when the connection ended.
+  /// The restore then returns `null`, or prompts with
+  /// [OZConnectWalletOptions.prompt]. A connection that replaced the
+  /// restored one while the restore ran stays, as does a stored session
+  /// replaced before the restore reads it a second time; a session saved
+  /// after that read can be cleared. Other errors propagate without this
+  /// cleanup. A failed storage call leaves the stored session as the adapter
+  /// left it.
   ///
   /// The optional [cancelToken] follows the cancellation rules of
-  /// [OZWalletOperations].
+  /// [OZWalletOperations]. A cancellation after the session write ends the
+  /// call once the kit is connected and the event emitted.
   ///
   /// Throws [SmartAccountWalletProvenanceUnverified] when the wallet's birth
   /// cannot be verified, [SmartAccountWalletOwnershipUnverified] when the
   /// passkey does not prove that it is the wallet's signer,
   /// [SmartAccountWalletIndexerBehind] when the indexer has not caught up
   /// with the wallet, and [SmartAccountWalletCodeNotAccepted] if the smart
-  /// account runs code that is not in `acceptedWasmHashes`; these end the
-  /// connection to that wallet. Throws [SmartAccountWalletNotFound] when no
-  /// wallet is on chain. A failed request and a failed storage read throw
-  /// and keep the session.
+  /// account runs code that is not in `acceptedWasmHashes`. An explicit or
+  /// prompted connect refused with the provenance, ownership or code error
+  /// ends the connection to that wallet; a connection to another wallet
+  /// stays. [SmartAccountWalletIndexerBehind] propagates without cleanup. A
+  /// session restore handles refusals as described above. Throws
+  /// [SmartAccountWalletNotFound] when no wallet is on chain. A failed request and a failed storage read throw
+  /// and keep the session. A failed session write, and a restore's failed
+  /// clear of the session, throw the storage error and emit no event.
   Future<OZConnectWalletResult?> connectWallet({
     OZConnectWalletOptions options = const OZConnectWalletOptions(),
     dio.CancelToken? cancelToken,
@@ -1276,25 +1292,21 @@ class OZWalletOperations {
 
   // Private: passkey connect
 
-  /// Restores the stored session. Returns `null` when there is none, when it
-  /// expired, or when this device holds no approval for it; an expired
-  /// session is cleared, then reported as expired. A refused restore ends
-  /// the connection to the session's wallet and returns `null`.
+  /// Restores the stored session. Returns `null` when there is none, and
+  /// after [_endStaleSession] for a session that expired, that lacks this
+  /// device's approval or addition marker, or whose connect was refused with
+  /// [SmartAccountWalletProvenanceUnverified],
+  /// [SmartAccountWalletOwnershipUnverified],
+  /// [SmartAccountWalletCodeNotAccepted] or [SmartAccountWalletNotFound].
+  /// Other errors propagate without that cleanup.
   Future<OZConnectWalletConnected?> _restoreSession(
     dio.CancelToken? cancelToken,
   ) async {
-    final storage = _kit.getStorage();
-    final session = await storage.getSession();
+    final generation = _kit.connectionGeneration;
+    final session = await _kit.getStorage().getSession();
     if (session == null) return null;
     if (session.isExpired) {
-      ozCheckCancellation(cancelToken);
-      await storage.clearSession();
-      _kit.events.emit(
-        OZSmartAccountEventSessionExpired(
-          contractId: session.contractId,
-          credentialId: session.credentialId,
-        ),
-      );
+      await _endStaleSession(session, generation, cancelToken, expired: true);
       return null;
     }
 
@@ -1304,8 +1316,7 @@ class OZWalletOperations {
     if (record == null ||
         record.contractId != session.contractId ||
         !(ozIsApproved(record) || ozIsAdditionMarker(record))) {
-      ozCheckCancellation(cancelToken);
-      await storage.clearSession();
+      await _endStaleSession(session, generation, cancelToken);
       return null;
     }
     try {
@@ -1316,6 +1327,7 @@ class OZWalletOperations {
         assertion: null,
         fresh: false,
         cancelToken: cancelToken,
+        restoring: true,
       );
       return (result as OZConnectWalletConnected).copyWith(
         restoredFromSession: true,
@@ -1327,12 +1339,56 @@ class OZWalletOperations {
           e is! SmartAccountWalletNotFound) {
         rethrow;
       }
-      ozCheckCancellation(cancelToken, e);
-      // The connect has ended the connection on the other refusals.
-      if (e is SmartAccountWalletNotFound) {
-        await _kit.dropRefusedWallet(session.contractId);
-      }
+      await _endStaleSession(session, generation, cancelToken, error: e);
       return null;
+    }
+  }
+
+  /// Ends the restored [session]: clears the stored session, ends a
+  /// connection with its credential and contract that no state write has
+  /// replaced since [generation], then emits
+  /// [OZSmartAccountEventSessionExpired] for an [expired] session and
+  /// [OZSmartAccountEventWalletDisconnected] when the connection ended.
+  ///
+  /// Does nothing when the connection state changed since [generation] or
+  /// the stored session, read a second time, is no longer [session]. A
+  /// session saved after that second read can be cleared while its
+  /// connection stays. Checks [cancelToken], and [error] for a cancellation,
+  /// once before any of it. A failed read or clear of the session throws; the
+  /// connection then stays, no event is emitted, and the stored session is
+  /// as the adapter left it.
+  Future<void> _endStaleSession(
+    OZStoredSession session,
+    int generation,
+    dio.CancelToken? cancelToken, {
+    bool expired = false,
+    Object? error,
+  }) async {
+    ozCheckCancellation(cancelToken, error);
+    if (_kit.connectionGeneration != generation) return;
+    final storage = _kit.getStorage();
+    final stored = await storage.getSession();
+    if (_kit.connectionGeneration != generation || stored != session) return;
+    // No lock spans storage and state: a session saved after the read above
+    // is cleared here.
+    await storage.clearSession();
+    final ended = await _kit.endConnectionIf(
+      generation: generation,
+      credentialId: session.credentialId,
+      contractId: session.contractId,
+    );
+    if (expired) {
+      _kit.events.emit(
+        OZSmartAccountEventSessionExpired(
+          contractId: session.contractId,
+          credentialId: session.credentialId,
+        ),
+      );
+    }
+    if (ended) {
+      _kit.events.emit(
+        OZSmartAccountEventWalletDisconnected(contractId: session.contractId),
+      );
     }
   }
 
@@ -1341,7 +1397,8 @@ class OZWalletOperations {
   /// come before any network read; then the wallet's code, its birth or
   /// this device's approval, the passkey's live context rule and, without an
   /// approval or with [fresh], a fresh assertion are checked. A refusal
-  /// ends the connection to the wallet.
+  /// ends the connection to the wallet; in a session restore ([restoring])
+  /// the restore ends it instead.
   Future<OZConnectWalletResult> _connectPasskey({
     required String credentialId,
     required String? namedContract,
@@ -1349,6 +1406,7 @@ class OZWalletOperations {
     required OZAssertion? assertion,
     required bool fresh,
     required dio.CancelToken? cancelToken,
+    bool restoring = false,
   }) async {
     final provenance = OZWalletProvenance(_kit);
     final credentialIdBytes = ozBase64UrlDecode(credentialId);
@@ -1380,7 +1438,7 @@ class OZWalletOperations {
         : null;
     if (counted != null &&
         ozRecordKind(counted, derived) == OZRecordKind.neither) {
-      await _kit.dropRefusedWallet(recordContract);
+      if (!restoring) await _kit.dropRefusedWallet(recordContract);
       throw SmartAccountWalletException.ownershipUnverified(
         contractId: recordContract,
         credentialId: credentialId,
@@ -1423,6 +1481,7 @@ class OZWalletOperations {
         contractId,
         instances.entries[contractId]!,
         cancelToken,
+        dropRefused: !restoring,
       );
       final verified = await _verifyPasskeyWallet(
         provenance: provenance,
@@ -1457,8 +1516,9 @@ class OZWalletOperations {
         cancelToken: cancelToken,
       );
     } on SmartAccountException catch (e) {
-      if (e is SmartAccountWalletProvenanceUnverified ||
-          e is SmartAccountWalletOwnershipUnverified) {
+      if (!restoring &&
+          (e is SmartAccountWalletProvenanceUnverified ||
+              e is SmartAccountWalletOwnershipUnverified)) {
         ozCheckCancellation(cancelToken, e);
         await _kit.dropRefusedWallet(contractId);
       }
@@ -1535,8 +1595,8 @@ class OZWalletOperations {
     return verified;
   }
 
-  /// Saves the record of a verified connect, then connects and saves the
-  /// session. A birth signer's record becomes approved, unless [record]
+  /// Saves the record of a verified connect, then saves the session and
+  /// connects. A birth signer's record becomes approved, unless [record]
   /// holds this device's approval of another wallet: that record stays, the
   /// previous session is cleared and none is saved. An addition marker
   /// becomes approved; an approved secondary record stays.
@@ -1579,11 +1639,10 @@ class OZWalletOperations {
       );
     }
     ozCheckCancellation(cancelToken);
-    await _connect(
-      cancelToken: cancelToken,
-      credentialId: credentialId,
-      contractId: contractId,
-    );
+    await _saveSession(credentialId: credentialId, contractId: contractId);
+    // With the session saved, the state and the event follow even when a
+    // listener cancels the call.
+    await _setConnected(credentialId: credentialId, contractId: contractId);
   }
 
   /// Returns [record] as the approved record of the birth signer of wallet
@@ -1652,16 +1711,17 @@ class OZWalletOperations {
     return instanceEntry;
   }
 
-  /// Checks the code of the instance entry. On a refusal it disconnects the
-  /// kit from the contract and removes its stored session. A decode failure
-  /// throws [SmartAccountTransactionSubmissionFailed] with the decoder error as
-  /// cause without disconnecting or removing a stored session: it says nothing
-  /// about the code.
+  /// Checks the code of the instance entry. On a refusal with [dropRefused]
+  /// it disconnects the kit from the contract and removes its stored session.
+  /// A decode failure throws [SmartAccountTransactionSubmissionFailed] with
+  /// the decoder error as cause without disconnecting or removing a stored
+  /// session: it says nothing about the code.
   Future<void> _requireAcceptedWalletCode(
     String contractId,
     LedgerEntry instanceEntry,
-    dio.CancelToken? cancelToken,
-  ) async {
+    dio.CancelToken? cancelToken, {
+    bool dropRefused = true,
+  }) async {
     final XdrLedgerEntryData data;
     try {
       data = instanceEntry.ledgerEntryDataXdr;
@@ -1675,8 +1735,10 @@ class OZWalletOperations {
     try {
       ozCheckAcceptedWalletCode(_kit.config, contractId, executable);
     } on SmartAccountWalletCodeNotAccepted {
-      ozCheckCancellation(cancelToken);
-      await _kit.dropRefusedWallet(contractId);
+      if (dropRefused) {
+        ozCheckCancellation(cancelToken);
+        await _kit.dropRefusedWallet(contractId);
+      }
       rethrow;
     }
   }
@@ -1709,6 +1771,18 @@ class OZWalletOperations {
     required String contractId,
     bool saveSession = true,
   }) async {
+    await _setConnected(credentialId: credentialId, contractId: contractId);
+    if (!saveSession) return;
+    // Event listeners can cancel after the connection is established.
+    ozCheckCancellation(cancelToken);
+    await _saveSession(credentialId: credentialId, contractId: contractId);
+  }
+
+  /// Sets the connected state and emits [OZSmartAccountEventWalletConnected].
+  Future<void> _setConnected({
+    required String credentialId,
+    required String contractId,
+  }) async {
     await _kit.setConnectedState(
       credentialId: credentialId,
       contractId: contractId,
@@ -1719,10 +1793,6 @@ class OZWalletOperations {
         credentialId: credentialId,
       ),
     );
-    if (!saveSession) return;
-    // Event listeners can cancel after the connection is established.
-    ozCheckCancellation(cancelToken);
-    await _saveSession(credentialId: credentialId, contractId: contractId);
   }
 
   Future<void> _saveSession({

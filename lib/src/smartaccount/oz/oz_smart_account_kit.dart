@@ -214,6 +214,11 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
   /// Connected smart-account contract address. Mutated through [_withLock].
   String? _contractId;
 
+  /// Raised by every write of the connection state, so a session restore can
+  /// tell whether the connection it started from is still the current one.
+  /// Mutated through [_withLock].
+  int _connectionGeneration = 0;
+
   /// Whether [close] has run. Idempotency guard for repeated [close]
   /// invocations and a sentinel that [disconnect] honours after teardown.
   /// Flipped inside [_withLock].
@@ -278,10 +283,7 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
     required String credentialId,
     required String contractId,
   }) async {
-    await _withLock<void>(() {
-      _credentialId = credentialId;
-      _contractId = contractId;
-    });
+    await _withLock<void>(() => _writeState(credentialId, contractId));
   }
 
   /// Updates the connected state to a headless connection bound to
@@ -295,10 +297,7 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
   /// (i.e. [isHeadless] is `true`).
   @override
   Future<void> setHeadlessConnectedState({required String contractId}) async {
-    await _withLock<void>(() {
-      _credentialId = null;
-      _contractId = contractId;
-    });
+    await _withLock<void>(() => _writeState(null, contractId));
   }
 
   /// Removes the stored session when it names this contract, and disconnects
@@ -312,8 +311,7 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
       if (_contractId != contractId) {
         return false;
       }
-      _credentialId = null;
-      _contractId = null;
+      _writeState(null, null);
       return true;
     });
     try {
@@ -346,8 +344,7 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
   Future<void> endConnection() async {
     final String? endedContractId = await _withLock<String?>(() {
       final current = _contractId;
-      _credentialId = null;
-      _contractId = null;
+      _writeState(null, null);
       return current;
     });
     if (endedContractId != null) {
@@ -356,6 +353,31 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
       );
     }
   }
+
+  /// The value of the connection generation, which every write of the
+  /// connection state raises.
+  @internal
+  @override
+  int get connectionGeneration => _connectionGeneration;
+
+  /// Ends the in-memory connection when it is still the connection of
+  /// [credentialId] and [contractId] at [generation], and returns whether it
+  /// ended it. Emits nothing and touches no storage.
+  @internal
+  @override
+  Future<bool> endConnectionIf({
+    required int generation,
+    required String credentialId,
+    required String contractId,
+  }) => _withLock<bool>(() {
+    if (_connectionGeneration != generation ||
+        _credentialId != credentialId ||
+        _contractId != contractId) {
+      return false;
+    }
+    _writeState(null, null);
+    return true;
+  });
 
   /// Returns the connected contract address and, for a passkey connection,
   /// the credential ID, or throws [SmartAccountWalletNotConnected] when no
@@ -398,8 +420,7 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
         return null;
       }
       final current = _contractId;
-      _credentialId = null;
-      _contractId = null;
+      _writeState(null, null);
       return current;
     });
 
@@ -488,6 +509,14 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
   @internal
   @override
   OZStorageAdapter getStorage() => _storage;
+
+  /// Writes the connection state and raises [_connectionGeneration]. The
+  /// caller holds [_withLock].
+  void _writeState(String? credentialId, String? contractId) {
+    _credentialId = credentialId;
+    _contractId = contractId;
+    _connectionGeneration++;
+  }
 
   /// Serialises an async [body] against the kit's state-mutation tail.
   ///

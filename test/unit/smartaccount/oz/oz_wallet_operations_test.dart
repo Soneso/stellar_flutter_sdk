@@ -916,28 +916,51 @@ void main() {
 
   group('connectWallet session restoration', () {
     test('validSession_contractNotOnChain_returnsNull', () async {
-      // A valid session exists, but getContractData returns null (contract not on-chain).
-      // The OZWalletNotFound path clears the session and falls through. Since
-      // prompt=false, returns null.
+      // An approved session whose wallet is not on chain ends with
+      // SmartAccountWalletNotFound: the restore clears the session, ends its
+      // connection and, without prompt, returns null.
+      final wallet = ConnectableWallet();
+      final rpc = MockSorobanServer();
       final storage = OZInMemoryStorageAdapter();
+      final credentials = StubCredentialManager()
+        ..inject(wallet.approvedRecord());
       await storage.saveSession(
         OZStoredSession(
-          credentialId: _credentialId,
-          contractId: _contractA,
+          credentialId: wallet.credentialIdB64,
+          contractId: wallet.contractId,
           connectedAt: DateTime.now().millisecondsSinceEpoch,
           expiresAt: DateTime.now().millisecondsSinceEpoch + 60000,
         ),
       );
+      rpc.ledgerEntriesResponses.add(
+        GetLedgerEntriesResponse(<String, dynamic>{})
+          ..entries = []
+          ..latestLedger = 1000,
+      );
+      final kit = wallet.kit(
+        rpc: rpc,
+        storage: storage,
+        credentialManager: credentials,
+      );
+      kit.setConnected(
+        credentialId: wallet.credentialIdB64,
+        contractId: wallet.contractId,
+      );
+      final events = <OZSmartAccountEvent>[];
+      kit.events.addListener(events.add);
 
-      final mock = MockSorobanServer();
-      // getContractData returns null → contract not on-chain → SmartAccountWalletNotFound.
-      mock.getContractDataResponses.add(null);
+      expect(await OZWalletOperations(kit).connectWallet(), isNull);
 
-      final kit = FakePipelineKit(storage: storage, sorobanServer: mock);
-      final ops = OZWalletOperations(kit);
-      // Session exists but contract is not on-chain → session cleared, returns null.
-      final result = await ops.connectWallet();
-      expect(result, isNull);
+      expect(rpc.ledgerEntriesCalls, hasLength(1));
+      expect(await storage.getSession(), isNull);
+      expect(kit.isConnected, isFalse);
+      expect(events, [
+        isA<OZSmartAccountEventWalletDisconnected>().having(
+          (e) => e.contractId,
+          'contractId',
+          wallet.contractId,
+        ),
+      ]);
     });
 
     test('noSession_promptFalse_returnsNull', () async {

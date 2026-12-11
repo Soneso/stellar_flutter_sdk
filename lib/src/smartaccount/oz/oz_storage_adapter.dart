@@ -428,7 +428,9 @@ abstract class OZStorageAdapter {
 /// Stores all data in a Dart-isolate-local map and does not persist across
 /// application restarts. Concurrent calls are serialised through an
 /// internal [Future]-based lock so that interleaved reads and writes never
-/// observe a partially-applied update.
+/// observe a partially-applied update. It stores and returns copies of
+/// credential records, so a change to a record, its `publicKey` or its
+/// `transports` after a call leaves the stored record unchanged.
 ///
 /// All [OZInMemoryStorageAdapter] instances compare equal because two
 /// freshly-created instances are functionally identical (both empty); this
@@ -470,13 +472,16 @@ class OZInMemoryStorageAdapter implements OZStorageAdapter {
   @override
   Future<void> save(OZStoredCredential credential) {
     return _withLock<void>(() {
-      _credentials[credential.credentialId] = credential;
+      _credentials[credential.credentialId] = _copied(credential);
     });
   }
 
   @override
   Future<OZStoredCredential?> get(String credentialId) {
-    return _withLock<OZStoredCredential?>(() => _credentials[credentialId]);
+    return _withLock<OZStoredCredential?>(() {
+      final credential = _credentials[credentialId];
+      return credential == null ? null : _copied(credential);
+    });
   }
 
   @override
@@ -484,6 +489,7 @@ class OZInMemoryStorageAdapter implements OZStorageAdapter {
     return _withLock<List<OZStoredCredential>>(
       () => _credentials.values
           .where((credential) => credential.contractId == contractId)
+          .map(_copied)
           .toList(growable: false),
     );
   }
@@ -491,7 +497,7 @@ class OZInMemoryStorageAdapter implements OZStorageAdapter {
   @override
   Future<List<OZStoredCredential>> getAll() {
     return _withLock<List<OZStoredCredential>>(
-      () => _credentials.values.toList(growable: false),
+      () => _credentials.values.map(_copied).toList(growable: false),
     );
   }
 
@@ -509,7 +515,7 @@ class OZInMemoryStorageAdapter implements OZStorageAdapter {
       if (existing == null) {
         throw SmartAccountCredentialException.notFound(credentialId);
       }
-      _credentials[credentialId] = existing.applyUpdate(updates);
+      _credentials[credentialId] = _copied(existing.applyUpdate(updates));
     });
   }
 
@@ -539,6 +545,11 @@ class OZInMemoryStorageAdapter implements OZStorageAdapter {
       _session = null;
     });
   }
+
+  /// A copy of [credential] that shares no list with it; the constructor
+  /// copies `publicKey`.
+  static OZStoredCredential _copied(OZStoredCredential credential) =>
+      credential.copyWith(transports: credential.transports?.toList());
 
   @override
   bool operator ==(Object other) => other is OZInMemoryStorageAdapter;

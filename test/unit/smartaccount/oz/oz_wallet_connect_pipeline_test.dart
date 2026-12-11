@@ -2,6 +2,7 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -105,23 +106,78 @@ void main() {
           cancelledFailure(token.cancelError!),
         );
         expect(provider.authenticateCalls, isEmpty);
-        expect(
-          await storage.getSession(),
+        final session = await storage.getSession();
+        if (stage == 'session read' || stage == 'expired') {
           // An expired session is cleared before the event is emitted.
-          stage == 'session read' || stage == 'expired'
-              ? isNull
-              : same(previous),
-        );
-        expect(
-          (await kit.requireConnected()).credentialId,
-          stage == 'connected event' ? wallet.credentialIdB64 : 'previous',
-        );
+          expect(session, isNull);
+        } else if (stage == 'connected event') {
+          // The session is saved before the connection and its event.
+          expect(session!.credentialId, wallet.credentialIdB64);
+          expect(session.contractId, wallet.contractId);
+        } else {
+          expect(session, same(previous));
+        }
+        // The expired session ends the connection it belongs to.
+        expect(kit.isConnected, stage != 'expired');
+        if (stage != 'expired') {
+          expect(
+            kit.credentialId,
+            stage == 'connected event' ? wallet.credentialIdB64 : 'previous',
+          );
+        }
         expect(
           events.whereType<OZSmartAccountEventWalletConnected>(),
           hasLength(stage == 'connected event' ? 1 : 0),
         );
+        expect(
+          events.whereType<OZSmartAccountEventWalletDisconnected>(),
+          hasLength(stage == 'expired' ? 1 : 0),
+        );
       });
     }
+
+    test('a cancellation during the session write still commits the '
+        'connection and its event', () async {
+      final token = dio.CancelToken();
+      var armed = false;
+      final wallet = ConnectableWallet();
+      final rpc = MockSorobanServer();
+      // Cancels during the connect's session write, which succeeds.
+      final storage = RecordingSessionStorage(() {
+        if (armed) token.cancel();
+      });
+      final credentials = StubCredentialManager()
+        ..inject(wallet.approvedRecord());
+      final kit = wallet.kit(
+        rpc: rpc,
+        storage: storage,
+        credentialManager: credentials,
+      );
+      await connectPrevious(kit, contractId: _contractA);
+      final connected = <OZSmartAccountEventWalletConnected>[];
+      kit.events.on<OZSmartAccountEventWalletConnected>(connected.add);
+      wallet.queueInstance(rpc);
+      wallet.queueRule(rpc);
+      armed = true;
+
+      expect(
+        await captureError(
+          () => OZWalletOperations(kit).connectWallet(
+            options: OZConnectWalletOptions(
+              credentialId: wallet.credentialIdB64,
+            ),
+            cancelToken: token,
+          ),
+        ),
+        cancelledFailure(token.cancelError!),
+      );
+      final session = await storage.getSession();
+      expect(session!.credentialId, wallet.credentialIdB64);
+      expect(session.contractId, wallet.contractId);
+      expect(kit.credentialId, wallet.credentialIdB64);
+      expect(kit.contractId, wallet.contractId);
+      expect(connected, hasLength(1));
+    });
   });
 
   group('OZConnectWalletConnected equality and copyWith', () {
@@ -284,12 +340,19 @@ void main() {
       );
       provider.authenticateResponses.add(wallet.assertion());
       wallet.queueFirstConnect(rpc);
+      kit.setConnected(credentialId: 'previous', contractId: _contractA);
+      final connected = <OZSmartAccountEventWalletConnected>[];
+      kit.events.on<OZSmartAccountEventWalletConnected>(connected.add);
 
       await expectLater(
         connect(),
         throwsA(isA<SmartAccountStorageWriteFailed>()),
       );
       expect(stored()!.deploymentStatus, OZCredentialDeploymentStatus.deployed);
+      // The failed session write leaves the previous connection.
+      expect(kit.credentialId, 'previous');
+      expect(kit.contractId, _contractA);
+      expect(connected, isEmpty);
     });
 
     test(
@@ -779,13 +842,28 @@ void main() {
           expiresAt: 1,
         ),
       );
-      int? clearsAtEvent;
-      kit.events.on<OZSmartAccountEventSessionExpired>(
-        (_) => clearsAtEvent = sessions.clearAttempts,
+      kit.setConnected(
+        credentialId: wallet.credentialIdB64,
+        contractId: wallet.contractId,
       );
+      final events = <OZSmartAccountEvent>[];
+      kit.events.addListener(events.add);
+      int? clearsAtEvent;
+      bool? connectedAtEvent;
+      kit.events.on<OZSmartAccountEventSessionExpired>((_) {
+        clearsAtEvent = sessions.clearAttempts;
+        connectedAtEvent = kit.isConnected;
+      });
 
       expect(await OZWalletOperations(kit).connectWallet(), isNull);
       expect(clearsAtEvent, 1);
+      // The connection ends before the expiry event.
+      expect(connectedAtEvent, isFalse);
+      expect(kit.isConnected, isFalse);
+      expect(events.map((e) => e.runtimeType), [
+        OZSmartAccountEventSessionExpired,
+        OZSmartAccountEventWalletDisconnected,
+      ]);
     });
 
     test(
@@ -804,10 +882,24 @@ void main() {
             expiresAt: 9999999999999,
           ),
         );
+        kit.setConnected(
+          credentialId: wallet.credentialIdB64,
+          contractId: wallet.contractId,
+        );
+        final events = <OZSmartAccountEvent>[];
+        kit.events.addListener(events.add);
 
         expect(await OZWalletOperations(kit).connectWallet(), isNull);
         expect(await storage.getSession(), isNull);
         expect(rpc.ledgerEntriesCalls, isEmpty);
+        expect(kit.isConnected, isFalse);
+        expect(events, [
+          isA<OZSmartAccountEventWalletDisconnected>().having(
+            (e) => e.contractId,
+            'contractId',
+            wallet.contractId,
+          ),
+        ]);
       },
     );
 
@@ -887,13 +979,27 @@ void main() {
           expiresAt: 9999999999999,
         );
         await storage.saveSession(session);
-        final transport = Exception('connection reset');
-        rpc.ledgerEntriesResponses.add(transport);
-        await expectLater(
-          OZWalletOperations(kit).connectWallet(),
-          throwsA(same(transport)),
+        kit.setConnected(
+          credentialId: wallet.credentialIdB64,
+          contractId: wallet.contractId,
         );
-        expect(await storage.getSession(), session);
+        final events = <OZSmartAccountEvent>[];
+        kit.events.addListener(events.add);
+        final behind = SmartAccountWalletException.indexerBehind(
+          contractId: wallet.contractId,
+          indexedThroughLedger: 1,
+          latestLedger: 2,
+        );
+        for (final error in [Exception('connection reset'), behind]) {
+          rpc.ledgerEntriesResponses.add(error);
+          await expectLater(
+            OZWalletOperations(kit).connectWallet(),
+            throwsA(same(error)),
+          );
+          expect(await storage.getSession(), session);
+          expect(kit.contractId, wallet.contractId);
+          expect(events, isEmpty);
+        }
 
         final readFailure = SmartAccountStorageException.readFailed('record');
         credentials.getCredentialError = readFailure;
@@ -986,6 +1092,185 @@ void main() {
       expect(kit.contractId, _contractA);
       expect(await storage.getSession(), isNull);
     });
+
+    test(
+      'a refused restore keeps a connection or session made while it runs',
+      () async {
+        final restored = OZStoredSession(
+          credentialId: wallet.credentialIdB64,
+          contractId: wallet.contractId,
+          connectedAt: 1,
+          expiresAt: 9999999999999,
+        );
+        final newer = OZStoredSession(
+          credentialId: 'other',
+          contractId: wallet.contractId,
+          connectedAt: 2,
+          expiresAt: 9999999999999,
+        );
+        for (final race in [
+          'newer connection of another passkey',
+          'newer connection with an equal session',
+          'replaced session',
+        ]) {
+          final sessions = RecordingSessionStorage();
+          kit = wallet.kit(
+            rpc: rpc,
+            storage: sessions,
+            credentialManager: credentials,
+          );
+          credentials.inject(wallet.approvedRecord());
+          await sessions.saveSession(restored);
+          kit.setConnected(
+            credentialId: wallet.credentialIdB64,
+            contractId: wallet.contractId,
+          );
+          final disconnected = <OZSmartAccountEventWalletDisconnected>[];
+          kit.events.on<OZSmartAccountEventWalletDisconnected>(
+            disconnected.add,
+          );
+          // The newer state is made while the restore reads the instance.
+          rpc.ledgerEntriesResponses.add(() {
+            if (race == 'newer connection of another passkey') {
+              kit.setConnected(
+                credentialId: 'other',
+                contractId: wallet.contractId,
+              );
+              unawaited(sessions.saveSession(newer));
+            } else if (race == 'newer connection with an equal session') {
+              kit.setConnected(
+                credentialId: wallet.credentialIdB64,
+                contractId: wallet.contractId,
+              );
+              unawaited(
+                sessions.saveSession(
+                  OZStoredSession(
+                    credentialId: restored.credentialId,
+                    contractId: restored.contractId,
+                    connectedAt: restored.connectedAt,
+                    expiresAt: restored.expiresAt,
+                  ),
+                ),
+              );
+            } else {
+              unawaited(sessions.saveSession(newer));
+            }
+            return walletInstanceLedgerEntries(
+              wallet.contractId,
+              executable: XdrContractExecutable.forWasm(_bytes(32, 99)),
+            );
+          });
+
+          expect(await OZWalletOperations(kit).connectWallet(), isNull);
+          expect(disconnected, isEmpty, reason: race);
+          expect(kit.contractId, wallet.contractId, reason: race);
+          expect(
+            kit.credentialId,
+            race == 'newer connection of another passkey'
+                ? 'other'
+                : wallet.credentialIdB64,
+            reason: race,
+          );
+          expect(
+            await sessions.getSession(),
+            race == 'newer connection with an equal session' ? restored : newer,
+            reason: race,
+          );
+        }
+      },
+    );
+
+    test(
+      'a refused restore keeps the connection of another passkey to its wallet',
+      () async {
+        for (final refusal in ['code', 'rule', 'record']) {
+          // The record names a wallet at no derived address of the passkey.
+          final contractId = refusal == 'record'
+              ? _contractA
+              : wallet.contractId;
+          final sessions = RecordingSessionStorage();
+          kit = wallet.kit(
+            rpc: rpc,
+            storage: sessions,
+            credentialManager: credentials,
+          );
+          credentials.inject(
+            wallet.approvedRecord().copyWith(contractId: contractId),
+          );
+          await sessions.saveSession(
+            OZStoredSession(
+              credentialId: wallet.credentialIdB64,
+              contractId: contractId,
+              connectedAt: 1,
+              expiresAt: 9999999999999,
+            ),
+          );
+          kit.setConnected(credentialId: 'other', contractId: contractId);
+          final disconnected = <OZSmartAccountEventWalletDisconnected>[];
+          kit.events.on<OZSmartAccountEventWalletDisconnected>(
+            disconnected.add,
+          );
+          if (refusal == 'code') {
+            wallet.queueInstance(
+              rpc,
+              executable: XdrContractExecutable.forWasm(_bytes(32, 99)),
+            );
+          } else if (refusal == 'rule') {
+            wallet.queueInstance(rpc);
+            rpc.simulateResponses.add(
+              simulationFailing('HostError: Error(Contract, #3000)'),
+            );
+          }
+
+          expect(await OZWalletOperations(kit).connectWallet(), isNull);
+          expect(await sessions.getSession(), isNull, reason: refusal);
+          expect(kit.credentialId, 'other', reason: refusal);
+          expect(kit.contractId, contractId, reason: refusal);
+          expect(disconnected, isEmpty, reason: refusal);
+        }
+      },
+    );
+
+    test(
+      'a refused restore throws a failed clear and keeps session and connection',
+      () async {
+        final sessions = RecordingSessionStorage();
+        kit = wallet.kit(
+          rpc: rpc,
+          storage: sessions,
+          credentialManager: credentials,
+        );
+        credentials.inject(wallet.approvedRecord());
+        final session = OZStoredSession(
+          credentialId: wallet.credentialIdB64,
+          contractId: wallet.contractId,
+          connectedAt: 1,
+          expiresAt: 9999999999999,
+        );
+        await sessions.saveSession(session);
+        kit.setConnected(
+          credentialId: wallet.credentialIdB64,
+          contractId: wallet.contractId,
+        );
+        final failure = SmartAccountStorageException.writeFailed('session');
+        // Fails before the clear removes the session.
+        sessions.onClear = () => throw failure;
+        final events = <OZSmartAccountEvent>[];
+        kit.events.addListener(events.add);
+        wallet.queueInstance(
+          rpc,
+          executable: XdrContractExecutable.forWasm(_bytes(32, 99)),
+        );
+
+        await expectLater(
+          OZWalletOperations(kit).connectWallet(),
+          throwsA(same(failure)),
+        );
+        expect(kit.credentialId, wallet.credentialIdB64);
+        expect(await sessions.getSession(), session);
+        expect(events, isEmpty);
+      },
+    );
   });
 
   group('OZWalletOperations.authenticatePasskey edge cases', () {

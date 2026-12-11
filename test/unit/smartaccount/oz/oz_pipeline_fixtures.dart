@@ -149,18 +149,24 @@ class FakePipelineKit implements OZSmartAccountWalletKitInterface {
 
   String? _connectedCredentialId;
   String? _connectedContractId;
+  int _connectionGeneration = 0;
   final List<String> droppedRefusedWallets = <String>[];
   final List<String> removedSessionForCalls = <String>[];
+
+  /// Writes the connected state and raises the connection generation, as
+  /// every state write of the real kit does.
+  void _writeState(String? credentialId, String? contractId) {
+    _connectedCredentialId = credentialId;
+    _connectedContractId = contractId;
+    _connectionGeneration++;
+  }
 
   /// Sets the connected state directly without going through the wallet
   /// lifecycle, useful for validation tests.
   void setConnected({
     required String credentialId,
     required String contractId,
-  }) {
-    _connectedCredentialId = credentialId;
-    _connectedContractId = contractId;
-  }
+  }) => _writeState(credentialId, contractId);
 
   /// Allows tests to inject a freshly-rebuilt config (e.g. when toggling
   /// the WebAuthn provider on or off mid-test).
@@ -178,8 +184,7 @@ class FakePipelineKit implements OZSmartAccountWalletKitInterface {
   /// (independent of credential), and clears the session entry from storage.
   Future<void> disconnect() async {
     final priorContractId = _connectedContractId;
-    _connectedCredentialId = null;
-    _connectedContractId = null;
+    _writeState(null, null);
     try {
       await _storage.clearSession();
     } catch (_) {
@@ -237,25 +242,17 @@ class FakePipelineKit implements OZSmartAccountWalletKitInterface {
   Future<void> setConnectedState({
     required String credentialId,
     required String contractId,
-  }) async {
-    _connectedCredentialId = credentialId;
-    _connectedContractId = contractId;
-  }
+  }) async => _writeState(credentialId, contractId);
 
   @override
-  Future<void> setHeadlessConnectedState({required String contractId}) async {
-    _connectedCredentialId = null;
-    _connectedContractId = contractId;
-  }
+  Future<void> setHeadlessConnectedState({required String contractId}) async =>
+      _writeState(null, contractId);
 
   @override
   Future<void> dropRefusedWallet(String contractId) async {
     droppedRefusedWallets.add(contractId);
     final cleared = _connectedContractId == contractId;
-    if (cleared) {
-      _connectedCredentialId = null;
-      _connectedContractId = null;
-    }
+    if (cleared) _writeState(null, null);
     try {
       await removeSessionIfFor(contractId);
     } catch (_) {}
@@ -278,13 +275,30 @@ class FakePipelineKit implements OZSmartAccountWalletKitInterface {
   @override
   Future<void> endConnection() async {
     final endedContractId = _connectedContractId;
-    _connectedCredentialId = null;
-    _connectedContractId = null;
+    _writeState(null, null);
     if (endedContractId != null) {
       _events.emit(
         OZSmartAccountEventWalletDisconnected(contractId: endedContractId),
       );
     }
+  }
+
+  @override
+  int get connectionGeneration => _connectionGeneration;
+
+  @override
+  Future<bool> endConnectionIf({
+    required int generation,
+    required String credentialId,
+    required String contractId,
+  }) async {
+    if (_connectionGeneration != generation ||
+        _connectedCredentialId != credentialId ||
+        _connectedContractId != contractId) {
+      return false;
+    }
+    _writeState(null, null);
+    return true;
   }
 
   @override

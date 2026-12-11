@@ -135,6 +135,19 @@ void main() {
         throwsA(isA<SmartAccountValidationException>()),
       );
     });
+
+    test('a 64-character hash with a character that is not hex throws', () {
+      expect(
+        () => OZBuilders.createCreateContractContextTypeFromHex('g' * 64),
+        throwsA(
+          isA<SmartAccountInvalidInput>().having(
+            (e) => e.cause,
+            'cause',
+            isA<FormatException>(),
+          ),
+        ),
+      );
+    });
   });
 
   group('createCreateContractContextType (bytes)', () {

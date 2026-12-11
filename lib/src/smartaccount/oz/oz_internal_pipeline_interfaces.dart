@@ -213,6 +213,19 @@ abstract class OZSmartAccountKitInterface {
   /// [OZSmartAccountEventWalletDisconnected] when a wallet was connected.
   Future<void> endConnection();
 
+  /// The value of the connection generation, which every write of the
+  /// connection state raises.
+  int get connectionGeneration;
+
+  /// Ends the in-memory connection when it is still the connection of
+  /// [credentialId] and [contractId] at [generation], and returns whether it
+  /// ended it. Emits nothing and touches no storage.
+  Future<bool> endConnectionIf({
+    required int generation,
+    required String credentialId,
+    required String contractId,
+  });
+
   /// The currently connected smart-account contract address, or `null`
   /// when no wallet is connected. Distinct from [requireConnected]: the
   /// throwing path is for state-changing flows that cannot proceed
