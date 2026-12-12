@@ -7,6 +7,18 @@ secret keys. The SDK handles wallet creation, contract deployment,
 transaction signing, signer management, and policy enforcement across
 Android, iOS, and Flutter web.
 
+> [!CAUTION]
+> This SDK's smart-account support, its smart-account demo app, and the relayer proxy that the demo app uses have not received an independent third-party security audit.
+> Defects can cause unauthorized transactions, loss of access, or permanent asset loss.
+> The OpenZeppelin Stellar contracts behind the smart accounts have a [separate audit](https://www.openzeppelin.com/news/stellar-contracts-rc-v0.7.0-audit) with a different scope.
+> The contract builds in current use come from later source revisions than that audit covers.
+> Do not store or control assets you cannot afford to lose.
+> Limit balances, signer permissions, policy allowances, and relayer permissions.
+> Monitor your wallets and keep a recovery path, such as a backup signer.
+> Keep a signer that can authorize an upgrade of the wallet contract.
+> You use this software and related services at your own risk.
+> It comes without warranty under the [MIT License](../../LICENSE). See also [SECURITY.md](../../SECURITY.md).
+
 New to smart accounts? Start with the [onboarding guide](onboarding.md)
 for background on how smart accounts, passkeys, and the on-chain
 contracts work.

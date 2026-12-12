@@ -20,7 +20,7 @@ A smart account is a Soroban contract deployed on Stellar that acts as an accoun
 
 The contract can enforce rules that traditional accounts cannot: requiring multiple signatures, limiting how much can be spent per day, or accepting biometric authentication instead of a secret key.
 
-This SDK uses the OpenZeppelin Soroban contract implementation for smart accounts. OpenZeppelin is a provider of audited, open-source smart contract libraries.
+This SDK uses the OpenZeppelin Soroban contract implementation for smart accounts. The OpenZeppelin contracts have a separate security audit with a different scope. Read the [security note](README.md) before you build with smart accounts.
 
 Recovery works through multiple signers. If a passkey is lost, other signers on the account (a backup passkey, a delegated Stellar account, or an Ed25519 key) can still authorize transactions. Passkeys on modern devices also sync across devices via iCloud Keychain or Google Password Manager.
 
