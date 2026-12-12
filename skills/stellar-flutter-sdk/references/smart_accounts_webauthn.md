@@ -363,7 +363,7 @@ changes during development.
 PlatformWebAuthnProvider({
   required String rpId,
   required String rpName,
-  int timeout = WebAuthnProvider.defaultTimeoutMs, // 60000 ms; forwarded to Credential Manager
+  int timeout = WebAuthnProvider.defaultTimeoutMs, // 60000 ms; passed to Credential Manager on Android; enforced by the plugin on iOS
   String? authenticatorAttachment,     // 'platform' | 'cross-platform' | null
 });
 ```

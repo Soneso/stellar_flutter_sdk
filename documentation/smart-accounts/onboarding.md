@@ -395,6 +395,8 @@ final config = OZSmartAccountConfig(
 
 The kit's simulations and the `fundWallet` source-account conversion use `ADDRESS_V2` credentials (protocol 27). For a relayer that cannot parse protocol 27 authorization XDR, set `useUpgradedAuth: false` in `OZSmartAccountConfig` — simulations then request legacy `ADDRESS` entries and the conversion writes legacy `ADDRESS` credentials, keeping the submitted XDR within the pre-protocol-27 schema. The separate `useUpgradedAuthForWalletSigners` flag covers only the entries a delegated external wallet signs; set it to `false` for wallet software that cannot sign the address-bound `ADDRESS_V2` preimage type.
 
+The smart-account demo app and the relayer proxy it uses work only with testnet; on mainnet, your app needs its own relayer. One option is your own proxy in front of the mainnet endpoint of OpenZeppelin's managed [Channels service](https://docs.openzeppelin.com/relayer/1.10.x/guides/stellar-channels-guide); the service pays the fees. The proxy keeps the Channels API key on your server and applies your own allowlists and rate limits; the kit's [reference proxy](https://github.com/stellar/smart-account-kit/tree/main/relayer-proxy) shows this pattern on testnet. Another option is a self-hosted OpenZeppelin Relayer with the [Channels plugin](https://docs.openzeppelin.com/relayer/plugins/channels), where a funded account of yours pays the fees. Without a relayer, a funded custom `deployerKeypair` sources and pays the wallet's transactions.
+
 ---
 
 ### Verifier Contract

@@ -37,7 +37,7 @@ The hash in `accountWasmHash` needs a digest scheme, from the built-in table or 
 |---|---|---|---|
 | `rpId` | `String` | required | Relying-party domain. Must match the domain in the Associated Domains entitlement and in the hosted AASA file. |
 | `rpName` | `String` | required | Display name shown to the user during the system passkey prompt. |
-| `timeout` | `int` | `60000` | Ceremony timeout in milliseconds. Forwarded to `AuthenticationServices`. |
+| `timeout` | `int` | `60000` | Ceremony timeout in milliseconds. The plugin enforces it: at expiry it dismisses the passkey sheet, and the call throws `WebAuthnRegistrationFailed` or `WebAuthnAuthenticationFailed`. |
 | `authenticatorAttachment` | `String?` | `null` | Ignored on iOS. Apple's `AuthenticationServices` framework does not expose this control; the field is preserved for the Android wiring. |
 
 The provider must be constructed on the root isolate. Method-channel calls anchor system UI to the key window; calls from a background isolate produce `WebAuthnRegistrationFailed` or `WebAuthnAuthenticationFailed`.
@@ -141,7 +141,7 @@ Surface in the SDK: `WebAuthnRegistrationFailed` or `WebAuthnAuthenticationFaile
 
 ### `ASAuthorizationError.canceled` (code 1001)
 
-The user dismissed the system prompt, or the prompt timed out. Maps to `WebAuthnCancelled`. This is also returned when no credential exists for the requested `rpId`; on Apple platforms the system silently dismisses the picker rather than reporting a separate "no credential" result.
+The user dismissed the system prompt. Maps to `WebAuthnCancelled`. This is also returned when no credential exists for the requested `rpId`; on Apple platforms the system silently dismisses the picker rather than reporting a separate "no credential" result. The plugin's own timeout arrives as `WebAuthnRegistrationFailed` or `WebAuthnAuthenticationFailed` (see `timeout` in Step 2).
 
 ### `Application is not associated with domain`
 
