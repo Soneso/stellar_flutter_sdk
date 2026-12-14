@@ -1121,10 +1121,10 @@ typedef OZResolveContextRuleIds = Future<List<int>> Function(
 Without the callback, the SDK resolves one rule ID for each invocation context of an auth entry. It reads the rules through `listContextRules`, which scans the rule IDs lower than `maxContextRuleScanId`. It considers the rules whose type matches the context and leaves out every rule whose `validUntil` lies before the latest ledger. `listContextRules` still returns such rules. The signers that sign are the `selectedSigners` of a multi-signer call, or the connected passkey on the single-passkey path.
 
 - Exactly one rule remains: the SDK uses it, whatever its signers.
-- Several rules remain: two steps compare them with the signers that sign. First, a rule whose signers are exactly those signers; second, a rule without policies whose signers are all among those signers. The first step that leaves exactly one rule decides.
-- Within a step, a rule for the specific context (a contract call, a contract creation) is preferred over a Default rule. A Default rule matches any operation.
+- Several rules remain: three steps compare them with the signers that sign. First, a rule whose signers are exactly those signers; second, a rule without policies whose signers are all among those signers. The first of these two steps that leaves exactly one rule decides. Third, when the second step finds no rule and at least one signer signs, the SDK looks at the rules with policies, a Default rule included. It takes the one whose signers include every signer that signs. Its policies decide on chain whether those signers suffice.
+- In the first two steps, a rule for the specific context (a contract call, a contract creation) is preferred over a Default rule. A Default rule matches any operation.
 
-A threshold rule signed by some of its signers passes neither step, so automatic resolution cannot choose it beside another rule for the same context. Provide a callback when automatic resolution cannot choose one rule or to bypass auto-resolution. A call that names an expired rule through the callback fails in the contract with 3002 `UnvalidatedContext`.
+Provide a callback when automatic resolution cannot choose one rule or to bypass auto-resolution. A call that names an expired rule through the callback fails in the contract with 3002 `UnvalidatedContext`.
 
 ```dart
 // From your app: kit (OZSmartAccountKit), recipient (String), signers (List<OZSelectedSigner>), tokenSac (String)

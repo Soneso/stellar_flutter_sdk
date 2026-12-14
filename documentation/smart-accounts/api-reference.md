@@ -1078,8 +1078,8 @@ Optional callback invoked during signing for each authorisation entry that match
 Automatic resolution picks one rule for each invocation context of the entry. It reads the rules through `listContextRules`, which scans the rule IDs lower than `maxContextRuleScanId`. It considers the rules whose type matches the context and leaves out every rule whose `validUntil` lies before the latest ledger. `listContextRules` still returns such rules. The signers that sign are the connected passkey, or the `selectedSigners` when that list is not empty.
 
 - When exactly one rule remains, automatic resolution uses it, whatever its signers.
-- When several rules remain, two steps compare them with the signers that sign. First: a rule whose signers are exactly those signers. Second: a rule without policies whose signers are all among those signers. The first step that leaves exactly one rule decides.
-- A Default rule matches any operation. Each step prefers rules for a specific context over a Default rule that qualifies with them, then checks whether exactly one rule remains.
+- When several rules remain, three steps compare them with the signers that sign. First: a rule whose signers are exactly those signers. Second: a rule without policies whose signers are all among those signers. The first of these two steps that leaves exactly one rule decides. Third, when the second step finds no rule and at least one signer signs: among the rules with policies, a Default rule included, the one whose signers include every signer that signs. Its policies decide on chain whether those signers suffice.
+- A Default rule matches any operation. Each of the first two steps prefers rules for a specific context over a Default rule that qualifies with them, then checks whether exactly one rule remains.
 
 Provide a callback when automatic resolution cannot choose one rule or to bypass auto-resolution. A call that names an expired rule through the callback fails in the contract with 3002 `UnvalidatedContext`.
 
