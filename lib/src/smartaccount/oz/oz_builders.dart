@@ -19,9 +19,10 @@ import 'oz_validation.dart';
 /// catch-all behaviour, contract-specific calls, and contract-creation
 /// patterns. Four matching types are supported:
 ///
-/// - [OZContextRuleTypeDefault]: matches any operation. When a specific
-///   rule and a Default rule qualify equally, automatic resolution
-///   prefers the specific rule.
+/// - [OZContextRuleTypeDefault]: matches any operation. Within tier 1 or
+///   tier 2 of automatic resolution, a Default rule is dropped when the
+///   same tier also has a specific rule. An earlier tier takes precedence,
+///   and tier 3 has no such preference.
 /// - [OZContextRuleTypeCallContract]: matches invocations of a specific
 ///   contract address.
 /// - [OZContextRuleTypeCreateContract]: matches contract deployments using a
@@ -97,8 +98,9 @@ sealed class OZContextRuleType {
   }
 }
 
-/// Matches any operation. When a specific rule and a Default rule qualify
-/// equally, automatic resolution prefers the specific rule.
+/// Matches any operation. Within tier 1 or tier 2 of automatic resolution, a
+/// Default rule is dropped when the same tier also has a specific rule. An
+/// earlier tier takes precedence, and tier 3 has no such preference.
 final class OZContextRuleTypeDefault extends OZContextRuleType {
   /// Constructs the default rule type.
   const OZContextRuleTypeDefault();
@@ -298,8 +300,10 @@ class OZBuilders {
 
   /// Creates a [OZContextRuleTypeDefault] rule.
   ///
-  /// Default rules match any operation. When a specific rule and a Default
-  /// rule qualify equally, automatic resolution prefers the specific rule.
+  /// Default rules match any operation. Within tier 1 or tier 2 of automatic
+  /// resolution, a Default rule is dropped when the same tier also has a
+  /// specific rule. An earlier tier takes precedence, and tier 3 has no such
+  /// preference.
   static OZContextRuleType createDefaultContextType() {
     return const OZContextRuleTypeDefault();
   }

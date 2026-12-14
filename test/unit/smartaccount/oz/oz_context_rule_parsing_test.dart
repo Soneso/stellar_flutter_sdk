@@ -1159,6 +1159,8 @@ void main() {
   //
   // - Tier 1: exact bidirectional signer-set match.
   // - Tier 2: rule signers subset of selected, no policies.
+  // - Tier 3: rules with policies whose signers include every selected
+  //   signer, when tier 2 matched no rule.
   // - Empty-candidates throws with the "Add a Default rule" hint.
   // - Several candidates that no tier decides throw with the rule-id list.
   // ==========================================================================
@@ -1273,8 +1275,8 @@ void main() {
         'GBVRV25F7XA5I2L3ILSA6XW3OCWLKGGLG4OP2EHKTWC5IHQ3EV26FQLS',
       );
       // Rule has [s1, s2]; selected has [s1]. Sizes differ, so the exact tier
-      // does not match it, and s2 is not selected, so the rule-subset tier
-      // does not match it either.
+      // does not match it; s2 is not selected, so the rule-subset tier does
+      // not match it; it has no policies, so tier 3 does not match it either.
       final rule1 = buildRule(
         id: 31,
         contextType: const OZContextRuleTypeDefault(),
@@ -1318,7 +1320,8 @@ void main() {
         'GBVRV25F7XA5I2L3ILSA6XW3OCWLKGGLG4OP2EHKTWC5IHQ3EV26FQLS',
       );
       // The exact tier misses on size, and the rule-subset tier misses because
-      // s2 and the decoy's signer are not selected.
+      // s2 and the decoy's signer are not selected. Tier 3 misses because
+      // neither rule has policies.
       final rule = buildRule(
         id: 41,
         contextType: const OZContextRuleTypeDefault(),
@@ -1426,60 +1429,59 @@ void main() {
   });
 
   group(
-    'resolveContextRuleIdsForEntry selected subset of rule (no tier decides)',
+    'resolveContextRuleIdsForEntry tier 3 (selected signers inside rules with policies)',
     () {
-      test(
-        'selectedSubsetOfRule_thresholdScenario_throwsAndAsksForRuleIds',
-        () {
-          final manager = _manager(_buildKit());
-          final s1 = OZDelegatedSigner(_validAccountAddress);
-          final s2 = OZDelegatedSigner(
-            'GBVRV25F7XA5I2L3ILSA6XW3OCWLKGGLG4OP2EHKTWC5IHQ3EV26FQLS',
-          );
-          final s3 = OZDelegatedSigner(
-            'GADQQCIKBMGA2DQPCAIREEYUCULBOGAZDINRYHI6D4QCCIRDEQSSMYVS',
-          );
-          // 2-of-3 threshold scenario: rule has 3 signers, user picks 2.
-          final rule = buildRule(
-            id: 71,
+      test('selectedSubsetOfPolicyRule_picksThatRule', () {
+        final manager = _manager(_buildKit());
+        final s1 = OZDelegatedSigner(_validAccountAddress);
+        final s2 = OZDelegatedSigner(
+          'GBVRV25F7XA5I2L3ILSA6XW3OCWLKGGLG4OP2EHKTWC5IHQ3EV26FQLS',
+        );
+        final s3 = OZDelegatedSigner(
+          'GADQQCIKBMGA2DQPCAIREEYUCULBOGAZDINRYHI6D4QCCIRDEQSSMYVS',
+        );
+        final s4 = OZDelegatedSigner(
+          'GAHA6EARCIJRIFIWC4MBSGQ3DQOR4HZAEERCGJBFEYTSQKJKFMWC34NB',
+        );
+        // A Default rule for one other signer, and a token rule with three
+        // signers and a threshold policy.
+        final rules = <OZParsedContextRule>[
+          buildRule(
+            id: 0,
             contextType: const OZContextRuleTypeDefault(),
+            signers: <OZSmartAccountSigner>[s4],
+          ),
+          buildRule(
+            id: 1,
+            contextType: const OZContextRuleTypeCallContract(
+              _validContractAddress2,
+            ),
             signers: <OZSmartAccountSigner>[s1, s2, s3],
-            policies: <String>[_validContractAddress2],
-          );
-          // Decoy candidate so single-candidate fast-path is bypassed.
-          final decoy = buildRule(
-            id: 72,
-            contextType: const OZContextRuleTypeDefault(),
-            signers: <OZSmartAccountSigner>[
-              OZDelegatedSigner(
-                'GAHA6EARCIJRIFIWC4MBSGQ3DQOR4HZAEERCGJBFEYTSQKJKFMWC34NB',
-              ),
-            ],
-          );
-          final entry = buildCallContractEntry();
-          expect(
-            () => manager.resolveContextRuleIdsForEntryWithRules(
-              entry,
-              <OZSmartAccountSigner>[s1, s2],
-              <OZParsedContextRule>[rule, decoy],
-              latestLedger: null,
-            ),
-            throwsA(
-              isA<SmartAccountValidationException>().having(
-                (e) => e.message,
-                'message',
-                allOf(
-                  contains('Unable to resolve a unique context rule for '),
-                  contains(
-                    'Pass the rule IDs through resolveContextRuleIds. '
-                    'Matched 2 rules: 71, 72.',
-                  ),
-                ),
-              ),
-            ),
-          );
-        },
-      );
+            policies: <String>[_validContractAddress],
+          ),
+        ];
+        final entry = buildCallContractEntry();
+        expect(
+          manager.resolveContextRuleIdsForEntryWithRules(
+            entry,
+            <OZSmartAccountSigner>[s2, s3],
+            rules,
+            latestLedger: null,
+          ),
+          <int>[1],
+        );
+        // The resolver does not evaluate policies, so one selected signer
+        // also picks the rule.
+        expect(
+          manager.resolveContextRuleIdsForEntryWithRules(
+            entry,
+            <OZSmartAccountSigner>[s2],
+            rules,
+            latestLedger: null,
+          ),
+          <int>[1],
+        );
+      });
 
       test('selectedSubsetOfMultipleRules_throwsAmbiguous', () {
         final manager = _manager(_buildKit());

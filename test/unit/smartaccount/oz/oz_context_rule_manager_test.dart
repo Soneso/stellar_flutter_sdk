@@ -1045,8 +1045,9 @@ void main() {
       final signerA = _delegated(_accountAddress);
       final signerB = _delegated(_verifierContract);
       // Rule 1 has signerA + a policy, rule 2 has signerB + a policy.
-      // Selected = {A, B}: the exact tier misses on size (1 vs 2) and the
-      // rule-subset tier excludes both rules by their policies, so no tier
+      // Selected = {A, B}: the exact tier misses on size (1 vs 2), the
+      // rule-subset tier excludes both rules by their policies, and tier 3
+      // misses because neither rule holds both selected signers, so no tier
       // decides.
       expect(
         () => mgr.resolveContextRuleIdsForEntryWithRules(
@@ -1080,7 +1081,8 @@ void main() {
 
     test('a tie in the rule-subset tier throws and lists every candidate', () {
       // Tier 1 has no match and tier 2 ties between two contract-specific
-      // rules. The Default rule carries a policy and matches no tier.
+      // rules. The Default rule carries a policy and would qualify for tier
+      // 3, which does not run after a tier 2 tie.
       final h = _buildHarness();
       final mgr = OZContextRuleManager(h.kit);
       final signerA = _delegated(_accountAddress);
@@ -1477,6 +1479,149 @@ void main() {
         ),
       );
     });
+  });
+
+  group('resolveContextRuleIdsForEntryWithRules tier 3', () {
+    final signerA = _delegated(_accountAddress);
+    final signerB = _delegated(_verifierContract);
+    final signerC = _delegated(
+      'GBVRV25F7XA5I2L3ILSA6XW3OCWLKGGLG4OP2EHKTWC5IHQ3EV26FQLS',
+    );
+    final signerD = _delegated(
+      'GADQQCIKBMGA2DQPCAIREEYUCULBOGAZDINRYHI6D4QCCIRDEQSSMYVS',
+    );
+    const callX = OZContextRuleTypeCallContract(_validContractId);
+
+    Matcher asksForRuleIds(int count, String ids) => throwsA(
+      isA<SmartAccountInvalidInput>().having(
+        (e) => e.message,
+        'message',
+        equals(
+          'Invalid input for contextRuleIds: Unable to resolve a unique context rule for $callX. Pass the rule IDs through resolveContextRuleIds. Matched $count rules: $ids.',
+        ),
+      ),
+    );
+
+    test('without selected signers tier 3 does not run', () {
+      final mgr = OZContextRuleManager(_buildHarness().kit);
+      expect(
+        () => mgr.resolveContextRuleIdsForEntryWithRules(
+          _makeSourceAccountEntry(),
+          const <OZSmartAccountSigner>[],
+          <OZParsedContextRule>[
+            _rule(id: 0, signers: <OZSmartAccountSigner>[signerD]),
+            _rule(
+              id: 1,
+              contextType: callX,
+              signers: <OZSmartAccountSigner>[signerA, signerB, signerC],
+              policies: <String>[_verifierContract],
+            ),
+          ],
+          latestLedger: null,
+        ),
+        asksForRuleIds(2, '0, 1'),
+      );
+    });
+
+    test('each context of a nested entry resolves in its own tier', () {
+      final mgr = OZContextRuleManager(_buildHarness().kit);
+      final hash = _wasmHash(5);
+      // The root call resolves by tier 2 to rule 2; the create-contract
+      // sub-invocation resolves by tier 3 to the Default rule, its only match;
+      // rule 3 holds both signers but is a candidate of neither context.
+      final ids = mgr.resolveContextRuleIdsForEntryWithRules(
+        _makeCallWithCreateSubEntry(hash),
+        <OZSmartAccountSigner>[signerA, signerB],
+        <OZParsedContextRule>[
+          _rule(
+            id: 0,
+            signers: <OZSmartAccountSigner>[signerA, signerB, signerC],
+            policies: <String>[_verifierContract],
+          ),
+          _rule(
+            id: 1,
+            contextType: OZContextRuleTypeCreateContract(hash),
+            signers: <OZSmartAccountSigner>[signerA],
+            policies: <String>[_verifierContract],
+          ),
+          _rule(
+            id: 2,
+            contextType: callX,
+            signers: <OZSmartAccountSigner>[signerB],
+          ),
+          _rule(
+            id: 3,
+            contextType: const OZContextRuleTypeCallContract(_verifierContract),
+            signers: <OZSmartAccountSigner>[signerA, signerB],
+            policies: <String>[_verifierContract],
+          ),
+        ],
+        latestLedger: null,
+      );
+      expect(ids, <int>[2, 0]);
+    });
+
+    test('tier 3 sees only the rules the expiry filter keeps', () {
+      final mgr = OZContextRuleManager(_buildHarness().kit);
+      final rules = <OZParsedContextRule>[
+        _rule(
+          id: 1,
+          contextType: callX,
+          signers: <OZSmartAccountSigner>[signerA, signerB, signerC],
+          policies: <String>[_verifierContract],
+          validUntil: 100,
+        ),
+        _rule(
+          id: 2,
+          contextType: callX,
+          signers: <OZSmartAccountSigner>[signerA, signerB, signerC],
+          policies: <String>[_validContractId],
+        ),
+        _rule(
+          id: 3,
+          contextType: callX,
+          signers: <OZSmartAccountSigner>[signerD],
+        ),
+      ];
+      List<int> resolve(int? latestLedger) =>
+          mgr.resolveContextRuleIdsForEntryWithRules(
+            _makeSourceAccountEntry(),
+            <OZSmartAccountSigner>[signerA, signerB],
+            rules,
+            latestLedger: latestLedger,
+          );
+      expect(resolve(101), <int>[2]);
+      expect(() => resolve(100), asksForRuleIds(3, '1, 2, 3'));
+      expect(() => resolve(null), asksForRuleIds(3, '1, 2, 3'));
+    });
+
+    test(
+      'a Default and a specific rule that both match tier 3 throw and list both ids',
+      () {
+        final mgr = OZContextRuleManager(_buildHarness().kit);
+        expect(
+          () => mgr.resolveContextRuleIdsForEntryWithRules(
+            _makeSourceAccountEntry(),
+            <OZSmartAccountSigner>[signerA, signerB],
+            <OZParsedContextRule>[
+              _rule(
+                id: 11,
+                signers: <OZSmartAccountSigner>[signerA, signerB, signerC],
+                policies: <String>[_verifierContract],
+              ),
+              _rule(
+                id: 12,
+                contextType: callX,
+                signers: <OZSmartAccountSigner>[signerA, signerB, signerC],
+                policies: <String>[_verifierContract],
+              ),
+            ],
+            latestLedger: null,
+          ),
+          asksForRuleIds(2, '11, 12'),
+        );
+      },
+    );
   });
 
   group('invocation-tree context-type collection', () {

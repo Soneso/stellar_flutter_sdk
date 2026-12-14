@@ -830,14 +830,21 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   ///   selected signer in rule, every rule signer in selected).
   /// - Tier 2: rule signers form a subset of selected, AND the rule
   ///   carries no policies.
-  /// - Within a tier, when its matches hold a rule whose type is not
+  /// - In tiers 1 and 2, when the matches hold a rule whose type is not
   ///   [OZContextRuleTypeDefault], the Default rules are dropped from that
   ///   tier's matches. A rule for the exact context is preferred over a
   ///   Default rule that matches equally, so the policies of the specific
   ///   rule are checked.
-  /// - The first tier with exactly one remaining match decides. The
-  ///   preference holds per tier: when the specific rules of tier 1 tie,
-  ///   tier 2 can still choose a Default rule.
+  /// - Tier 1 decides when exactly one match remains, tier 2 when tier 1
+  ///   does not decide and exactly one match remains. The preference holds
+  ///   per tier: when the specific rules of tier 1 tie, tier 2 can still
+  ///   choose a Default rule. Two or more remaining tier 2 matches throw.
+  /// - Tier 3, when tier 2 has no match and [selectedSigners] is not empty:
+  ///   the candidates that carry at least one policy and whose signers
+  ///   include every selected signer. Exactly one such rule decides,
+  ///   whatever its type; several, a specific and a Default rule included,
+  ///   throw. The chosen rule's policies decide on chain whether the
+  ///   selected signers suffice.
   /// - When no candidates match, throw with the "Add a Default rule"
   ///   hint and name the rules the first step dropped for the context.
   ///   When several candidates match and no tier decides, throw with
@@ -876,11 +883,13 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
         .toList(growable: false);
   }
 
-  /// Resolves a single context type by walking the two tiers in order.
-  /// Each tier helper returns every rule it matches; a tier decides when
-  /// exactly one rule remains after [_preferSpecificRules]. The error for
-  /// "no candidate" and the error that asks for the rule ids are thrown
-  /// here once no tier has decided.
+  /// Resolves a single context type by walking the three tiers in order.
+  /// Each tier helper returns every rule it matches. Tiers 1 and 2 decide
+  /// when exactly one rule remains after [_preferSpecificRules]; tier 3 runs
+  /// only when tier 2 matches no rule and [selectedSigners] is not empty, and
+  /// decides when it matches exactly one rule. The error for "no candidate"
+  /// and the error that asks for the rule ids are thrown here once no tier
+  /// has decided.
   int _resolveSingleContext(
     OZContextRuleType contextType,
     List<OZSmartAccountSigner> selectedSigners,
@@ -903,6 +912,16 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
       _tier2Matches(candidates, selectedSigners),
     );
     if (signerSubsetMatches.length == 1) return signerSubsetMatches.first.id;
+
+    // Tier 3: the rule has policies and its signers include every selected
+    // signer. A tie in tier 2 skips it, and so does an empty selection, which
+    // every rule would include.
+    if (signerSubsetMatches.isEmpty && selectedSigners.isNotEmpty) {
+      final policySupersetMatches = _tier3Matches(candidates, selectedSigners);
+      if (policySupersetMatches.length == 1) {
+        return policySupersetMatches.first.id;
+      }
+    }
 
     if (candidates.isEmpty) {
       final expiredIds = expiredRules
@@ -962,11 +981,26 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
         .toList(growable: false);
   }
 
-  /// Drops the Default rules from [matches], the matches of one tier, when
-  /// they hold a rule for the exact context. Within a tier a rule for the
-  /// exact context is preferred over a Default rule that matches equally,
-  /// so the policies of the specific rule are checked. A later tier can
-  /// still choose a Default rule.
+  /// Tier 3: the rule's signers include every selected signer, AND the rule
+  /// carries at least one policy.
+  List<OZParsedContextRule> _tier3Matches(
+    List<OZParsedContextRule> candidates,
+    List<OZSmartAccountSigner> selectedSigners,
+  ) {
+    return candidates
+        .where(
+          (rule) =>
+              rule.policies.isNotEmpty &&
+              _everySelectedInRule(rule, selectedSigners),
+        )
+        .toList(growable: false);
+  }
+
+  /// Drops the Default rules from [matches], the matches of tier 1 or tier 2,
+  /// when they hold a rule for the exact context. Within such a tier a rule
+  /// for the exact context is preferred over a Default rule that matches
+  /// equally, so the policies of the specific rule are checked. A later tier
+  /// can still choose a Default rule. Tier 3 has no such preference.
   List<OZParsedContextRule> _preferSpecificRules(
     List<OZParsedContextRule> matches,
   ) {
@@ -977,7 +1011,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   }
 
   /// Predicate: every signer in [selectedSigners] is present in
-  /// [rule.signers]. Used by Tier 1.
+  /// [rule.signers]. Used by Tier 1 and Tier 3.
   bool _everySelectedInRule(
     OZParsedContextRule rule,
     List<OZSmartAccountSigner> selectedSigners,
