@@ -214,7 +214,7 @@ Some SDK namespaces span enough public classes that DartDoc alone does not give 
 
 For namespaces of this shape, a dedicated `api-reference.md` is permitted alongside the conceptual docs. The reference file complements DartDoc: it groups related symbols, surfaces their relationships, and shows worked end-to-end examples that per-symbol pages cannot. Principle 5 (Conciseness Over Completeness) still applies. Link to DartDoc for symbol-level docs (parameter doc-comments, type aliases, source files). Keep the reference file focused on the multi-symbol patterns a consumer needs to wire the namespace together.
 
-Conceptual material (overview, architecture, lifecycle, key concepts) belongs in `README.md` and `onboarding.md`. Per-platform setup (entitlements, association files, hosting) belongs in `webauthn-*.md` (or analogous setup pages for other namespaces).
+Conceptual material (overview, architecture, lifecycle, key concepts) belongs in `README.md` and `onboarding.md`; production material in `trust-and-deployment.md`. Per-platform setup (entitlements, association files, hosting) belongs in `webauthn-*.md` (or analogous setup pages for other namespaces).
 
 ### Example File Standards
 
@@ -403,6 +403,7 @@ documentation/
 ├── smart-accounts/             # OpenZeppelin smart account namespace
 │   ├── README.md              # Overview, architecture, quick start
 │   ├── onboarding.md          # Concepts: signers, context rules, policies, deployer, relayer, verifier, indexer
+│   ├── trust-and-deployment.md # Production: connect checks, account builds, deployers, relayers
 │   ├── api-reference.md       # Public symbol reference for the smart-account namespace
 │   ├── webauthn-ios.md        # iOS WebAuthn setup (Associated Domains + AASA)
 │   ├── webauthn-android.md    # Android WebAuthn setup (Digital Asset Links)

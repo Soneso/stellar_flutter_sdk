@@ -15,6 +15,7 @@ Welcome to the documentation for the Stellar SDK for Flutter. Whether you're bui
 ### Smart Accounts
 - **[Smart Accounts Overview](smart-accounts/README.md)** - OpenZeppelin smart account support (passkeys, multi-signer, policies, context rules)
 - **[Developer Onboarding](smart-accounts/onboarding.md)** - Concepts: signers, context rules, policies, deployer, relayer, verifier, indexer
+- **[Trust and Deployment](smart-accounts/trust-and-deployment.md)** - Production setup: what a connect checks, account builds and upgrades, deployers, mainnet relayers
 - **[API Reference](smart-accounts/api-reference.md)** - Every public symbol under `lib/src/smartaccount/`
 - **[WebAuthn on iOS](smart-accounts/webauthn-ios.md)** - Associated Domains + AASA setup for iOS targets
 - **[WebAuthn on Android](smart-accounts/webauthn-android.md)** - Digital Asset Links setup for Android targets
