@@ -287,6 +287,14 @@ void main() {
             indexer.lookupByCredentialId('!!!invalid-base64url!!!'),
             throwsA(isA<SmartAccountInvalidInput>()),
           );
+          for (final credentialId in <String>['', '====']) {
+            await expectLater(
+              indexer.lookupByCredentialId(credentialId),
+              throwsA(isA<SmartAccountInvalidInput>()),
+              reason: credentialId,
+            );
+          }
+          expect(adapter.capturedUrl, isNull);
         } finally {
           await indexer.close();
         }

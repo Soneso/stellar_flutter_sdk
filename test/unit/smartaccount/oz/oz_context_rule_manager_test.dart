@@ -1695,64 +1695,68 @@ void main() {
       );
     });
 
-    // The binary tag of the two entries, read as UTF-8 with each malformed
-    // sequence replaced by U+FFFD.
-    const binaryTagText = '�\u0000��';
+    // The tag bytes C0 00 FF FE of the two entries are not valid UTF-8. This
+    // is their text with each malformed sequence replaced by U+FFFD.
+    const replacedTagText = '\uFFFD\u0000\uFFFD\uFFFD';
 
     test(
-      'V1 create-contract entry referencing an external executable matches its external-reference rule',
+      'V1 create-contract entry with a tag that is not UTF-8 matches no external-reference rule',
       () {
         final h = _buildHarness();
         final mgr = OZContextRuleManager(h.kit);
-        final ids = mgr.resolveContextRuleIdsForEntryWithRules(
-          _makeCreateExternalRefEntry(),
-          const <OZSmartAccountSigner>[],
-          <OZParsedContextRule>[
-            _rule(
-              id: 11,
-              contextType: const OZContextRuleTypeCreateContractExternalRef(
-                _verifierContract,
-                'other-tag',
+        expect(
+          () => mgr.resolveContextRuleIdsForEntryWithRules(
+            _makeCreateExternalRefEntry(),
+            const <OZSmartAccountSigner>[],
+            <OZParsedContextRule>[
+              _rule(
+                id: 11,
+                contextType: const OZContextRuleTypeCreateContractExternalRef(
+                  _verifierContract,
+                  'other-tag',
+                ),
               ),
-            ),
-            _rule(
-              id: 12,
-              contextType: const OZContextRuleTypeCreateContractExternalRef(
-                _verifierContract,
-                binaryTagText,
+              _rule(
+                id: 12,
+                contextType: const OZContextRuleTypeCreateContractExternalRef(
+                  _verifierContract,
+                  replacedTagText,
+                ),
               ),
-            ),
-          ],
-          latestLedger: null,
+            ],
+            latestLedger: null,
+          ),
+          throwsA(isA<SmartAccountInvalidInput>()),
         );
-        expect(ids, <int>[12]);
       },
     );
 
     test(
-      'V2 create-contract entry referencing an external executable matches its external-reference rule',
+      'V2 create-contract entry with a tag that is not UTF-8 matches no external-reference rule',
       () {
         final h = _buildHarness();
         final mgr = OZContextRuleManager(h.kit);
-        final ids = mgr.resolveContextRuleIdsForEntryWithRules(
-          _makeCreateExternalRefV2Entry(),
-          const <OZSmartAccountSigner>[],
-          <OZParsedContextRule>[
-            _rule(
-              id: 13,
-              contextType: const OZContextRuleTypeCreateContractExternalRef(
-                _verifierContract,
-                binaryTagText,
+        expect(
+          () => mgr.resolveContextRuleIdsForEntryWithRules(
+            _makeCreateExternalRefV2Entry(),
+            const <OZSmartAccountSigner>[],
+            <OZParsedContextRule>[
+              _rule(
+                id: 13,
+                contextType: const OZContextRuleTypeCreateContractExternalRef(
+                  _verifierContract,
+                  replacedTagText,
+                ),
               ),
-            ),
-            _rule(
-              id: 14,
-              contextType: OZContextRuleTypeCreateContract(_wasmHash(1)),
-            ),
-          ],
-          latestLedger: null,
+              _rule(
+                id: 14,
+                contextType: OZContextRuleTypeCreateContract(_wasmHash(1)),
+              ),
+            ],
+            latestLedger: null,
+          ),
+          throwsA(isA<SmartAccountInvalidInput>()),
         );
-        expect(ids, <int>[13]);
       },
     );
 

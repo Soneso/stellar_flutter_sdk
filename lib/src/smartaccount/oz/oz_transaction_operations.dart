@@ -21,8 +21,6 @@ import '../../util.dart';
 import '../../xdr/xdr.dart';
 import '../core/allow_credential.dart';
 import '../core/smart_account_errors.dart';
-import '../core/smart_account_utils.dart';
-import '../core/web_authn_provider.dart';
 import 'oz_address_strkey.dart';
 import 'oz_auth_digest_scheme.dart';
 import 'oz_base64url.dart';
@@ -33,12 +31,12 @@ import 'oz_secure_nonce.dart';
 import 'oz_smart_account_auth.dart';
 import 'oz_smart_account_config.dart';
 import 'oz_smart_account_events.dart';
-import 'oz_smart_account_signatures.dart';
 import 'oz_smart_account_types.dart';
 import 'oz_storage_adapter.dart';
 import 'oz_submission_routing.dart';
 import 'oz_transaction_timeout.dart';
 import 'oz_validation.dart';
+import 'oz_wallet_provenance.dart';
 
 /// Outcome of funding a deployed wallet, separate from its deployment.
 class OZFundWalletResult {
@@ -1029,25 +1027,17 @@ class OZTransactionOperations {
         signingState.authDigestScheme!,
       )).authDigest;
 
-      ozCheckCancellation(cancelToken);
-      final WebAuthnAuthenticationResult authResult;
-      try {
-        authResult = await webauthnProvider.authenticate(
-          challenge: authDigest,
-          allowCredentials: <WebAuthnAllowCredential>[
-            WebAuthnAllowCredential(
-              id: credIdBytes,
-              transports: stored?.transports,
-            ),
-          ],
-        );
-      } catch (e) {
-        if (e is WebAuthnException) rethrow;
-        throw WebAuthnException.authenticationFailed(
-          'WebAuthn authentication failed: $e',
-          cause: e,
-        );
-      }
+      final authResult = await ozWebAuthnAuthenticate(
+        webauthnProvider,
+        challenge: authDigest,
+        allowCredentials: <WebAuthnAllowCredential>[
+          WebAuthnAllowCredential(
+            id: credIdBytes,
+            transports: stored?.transports,
+          ),
+        ],
+        cancelToken: cancelToken,
+      );
 
       // why: the WebAuthn provider is asked to authenticate against a
       // specific credential ID, but a misbehaving or compromised provider
@@ -1060,20 +1050,10 @@ class OZTransactionOperations {
         );
       }
 
-      final compactSig = SmartAccountUtils.normalizeSignature(
-        authResult.signature,
-      );
-
-      final webAuthnSig = OZWebAuthnSignature(
-        authenticatorData: authResult.authenticatorData,
-        clientData: authResult.clientDataJSON,
-        signature: compactSig,
-      );
-
       final signedEntry = await OZSmartAccountAuth.signAuthEntry(
         entry: entry,
         signer: signer,
-        signature: webAuthnSig,
+        signature: ozWebAuthnSignature(authResult),
         expirationLedger: expiration,
         contextRuleIds: resolvedContextRuleIds,
       );
@@ -1670,14 +1650,14 @@ class OZTransactionOperations {
       final mapEntries = ruleScVal.map;
       if (mapEntries == null) continue;
       for (final entry in mapEntries) {
-        final keySym = entry.key.sym;
+        final keySym = ozUtf8Text(entry.key.symBytes);
         if (keySym != 'signers') continue;
         final signerVec = entry.val.vec;
         if (signerVec == null) break;
         for (final signerScVal in signerVec) {
           final parts = signerScVal.vec;
           if (parts == null || parts.isEmpty) continue;
-          final tag = parts[0].sym;
+          final tag = ozUtf8Text(parts[0].symBytes);
           if (tag != 'External' || parts.length < 3) continue;
           final keyDataBytes = parts[2].bytes?.sCBytes;
           if (keyDataBytes == null || keyDataBytes.length <= pubKeySize)

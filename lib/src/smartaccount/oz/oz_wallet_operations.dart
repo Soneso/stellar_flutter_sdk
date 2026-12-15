@@ -985,21 +985,12 @@ class OZWalletOperations {
       }
     }
 
-    ozCheckCancellation(cancelToken);
-
-    final WebAuthnAuthenticationResult authenticationResult;
-    try {
-      authenticationResult = await webauthnProvider.authenticate(
-        challenge: challengeData,
-        allowCredentials: allowCredentials,
-      );
-    } catch (e) {
-      if (e is WebAuthnException) rethrow;
-      throw WebAuthnException.authenticationFailed(
-        'WebAuthn authentication failed: $e',
-        cause: e,
-      );
-    }
+    final authenticationResult = await ozWebAuthnAuthenticate(
+      webauthnProvider,
+      challenge: challengeData,
+      allowCredentials: allowCredentials,
+      cancelToken: cancelToken,
+    );
 
     // why: when the caller restricted the authentication to specific
     // credentialIds, verify the returned credentialId is in the list — a

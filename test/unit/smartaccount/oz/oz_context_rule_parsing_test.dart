@@ -440,6 +440,55 @@ void main() {
         expect(e.message.contains('valid_until'), isTrue);
       }
     });
+
+    test('textNotUtf8_throwsInvalidInput', () {
+      final manager = _manager(_buildKit());
+      final notUtf8 = Uint8List.fromList(<int>[0x61, 0xFF]);
+      expect(
+        () => manager.parseContextRule(
+          XdrSCVal.forMap(<XdrSCMapEntry>[
+            ..._buildFullRuleMap().map!,
+            XdrSCMapEntry(XdrSCVal.forSymbolBytes(notUtf8), XdrSCVal.forVoid()),
+          ]),
+        ),
+        throwsA(
+          isA<SmartAccountInvalidInput>().having(
+            (e) => e.message,
+            'message',
+            'Invalid input for contextRule: Unexpected context rule key: '
+                'invalid UTF-8 symbol 61ff',
+          ),
+        ),
+      );
+      final rules = <String, XdrSCVal>{
+        'name': _ruleWith('name', XdrSCVal.forStringBytes(notUtf8)),
+        'context type': _ruleWith(
+          'context_type',
+          XdrSCVal.forVec(<XdrSCVal>[XdrSCVal.forSymbolBytes(notUtf8)]),
+        ),
+        'external-ref tag': _ruleWith(
+          'context_type',
+          XdrSCVal.forVec(<XdrSCVal>[
+            XdrSCVal.forSymbol('CreateContractExternalRef'),
+            _addressScVal(_validContractAddress),
+            XdrSCVal.forStringBytes(notUtf8),
+          ]),
+        ),
+        'signer': _ruleWith(
+          'signers',
+          XdrSCVal.forVec(<XdrSCVal>[
+            XdrSCVal.forVec(<XdrSCVal>[XdrSCVal.forSymbolBytes(notUtf8)]),
+          ]),
+        ),
+      };
+      for (final rule in rules.entries) {
+        expect(
+          () => manager.parseContextRule(rule.value),
+          throwsA(isA<SmartAccountInvalidInput>()),
+          reason: rule.key,
+        );
+      }
+    });
   });
 
   group('parseContextRule non-Map input', () {

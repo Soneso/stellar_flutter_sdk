@@ -1082,6 +1082,38 @@ void main() {
       },
     );
 
+    test(
+      'test_register_with_an_attestation_text_key_that_is_not_utf8',
+      () async {
+        // A CBOR map whose one key is the text string of the byte FF.
+        Future<WebAuthnRegistrationResult> register(List<int>? spki) =>
+            BrowserWebAuthnProvider.withCredentialsContainer(
+              rpId: 'example.com',
+              rpName: 'Example',
+              credentialsContainer: _FakeCredentialsContainer(
+                createResult: _attestationCredential(
+                  rawId: const <int>[1],
+                  attestationObject: const <int>[0xA1, 0x61, 0xFF, 0x40],
+                  spki: spki,
+                ),
+              ).toJS(),
+            ).register(
+              challenge: Uint8List(32),
+              userId: Uint8List(16),
+              userName: 'alice',
+            );
+
+        final result = await register(_spkiOf(p256GeneratorPublicKey()));
+        expect(result.publicKey, p256GeneratorPublicKey());
+        expect(result.deviceType, isNull);
+        expect(result.backedUp, isNull);
+        await expectLater(
+          register(null),
+          throwsA(isA<WebAuthnRegistrationFailed>()),
+        );
+      },
+    );
+
     test('test_register_throws_when_no_key_can_be_extracted', () async {
       final fake = _FakeCredentialsContainer(
         createResult: _attestationCredential(

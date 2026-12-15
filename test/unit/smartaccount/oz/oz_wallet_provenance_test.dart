@@ -233,6 +233,23 @@ void main() {
               ),
               SmartAccountWalletProvenanceReason.birthProfileMismatch,
             ),
+            'signer type not UTF-8': (
+              (b) => b.creation(
+                constructorArgs: [
+                  XdrSCVal.forVec([
+                    XdrSCVal.forVec([
+                      XdrSCVal.forSymbolBytes(Uint8List.fromList([0x61, 0xFF])),
+                      ...webAuthnSignersScVal(
+                        key,
+                        _credentialId,
+                      ).vec!.single.vec!.skip(1),
+                    ]),
+                  ]),
+                  XdrSCVal.forMap([]),
+                ],
+              ),
+              SmartAccountWalletProvenanceReason.birthProfileMismatch,
+            ),
             'other verifier': (
               (b) => b.creation(
                 constructorArgs: [

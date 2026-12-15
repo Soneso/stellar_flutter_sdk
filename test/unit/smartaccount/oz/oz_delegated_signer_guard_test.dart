@@ -476,6 +476,10 @@ void main() {
           XdrSCVal.forSymbol('Policy'),
           XdrSCVal.forContractAddress(_verifier),
         ]): "Unknown signer type tag: 'Policy'",
+        XdrSCVal.forVec(<XdrSCVal>[
+          XdrSCVal.forSymbolBytes(Uint8List.fromList(<int>[0x61, 0xFF])),
+          XdrSCVal.forContractAddress(_verifier),
+        ]): 'Signer type tag is not valid UTF-8',
       };
       for (final MapEntry(key: value, value: reason) in malformed.entries) {
         await expectLater(

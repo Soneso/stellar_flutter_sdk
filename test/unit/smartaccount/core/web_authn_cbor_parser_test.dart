@@ -512,6 +512,11 @@ void main() {
       final encoded = Uint8List.fromList(const [0x44, 0x01, 0x02, 0x03, 0x04]);
       expect(WebAuthnCborParser.readCborTextString(encoded, 0), isNull);
     });
+
+    test('test_read_cbor_text_string_invalid_utf8_returns_null', () {
+      final encoded = Uint8List.fromList(const [0x62, 0x61, 0xFF]);
+      expect(WebAuthnCborParser.readCborTextString(encoded, 0), isNull);
+    });
   });
 
   // =========================================================================
@@ -1274,22 +1279,15 @@ void main() {
 
         // Each public method must either return a clean result or null.
         // None must crash, throw, or loop indefinitely.
-        try {
-          WebAuthnCborParser.extractAuthenticatorDataFromAttestation(input);
-          WebAuthnCborParser.extractPublicKeyFromCoseKey(input);
-          WebAuthnCborParser.extractPublicKeyFromSpki(input);
-          WebAuthnCborParser.parseAuthenticatorFlags(input);
-          WebAuthnCborParser.readCborByteString(input, 0);
-          WebAuthnCborParser.readCborTextString(input, 0);
-          WebAuthnCborParser.readCborLength(input, 0);
-          WebAuthnCborParser.skipCborValue(input, 0);
-          WebAuthnCborParser.skipCborHead(input, 0);
-        } on FormatException {
-          // UTF-8 decoder may legitimately throw on malformed text-string
-          // content discovered after the head was accepted. The test still
-          // fails the parser if any other unexpected exception bubbles out;
-          // the expectation here is strictly "no crashes".
-        }
+        WebAuthnCborParser.extractAuthenticatorDataFromAttestation(input);
+        WebAuthnCborParser.extractPublicKeyFromCoseKey(input);
+        WebAuthnCborParser.extractPublicKeyFromSpki(input);
+        WebAuthnCborParser.parseAuthenticatorFlags(input);
+        WebAuthnCborParser.readCborByteString(input, 0);
+        WebAuthnCborParser.readCborTextString(input, 0);
+        WebAuthnCborParser.readCborLength(input, 0);
+        WebAuthnCborParser.skipCborValue(input, 0);
+        WebAuthnCborParser.skipCborHead(input, 0);
       }
     });
   });

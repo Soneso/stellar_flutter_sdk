@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:collection/collection.dart';
 import 'package:dio/dio.dart' as dio;
@@ -11,6 +10,7 @@ import 'package:meta/meta.dart';
 
 import '../../util.dart';
 import '../core/smart_account_errors.dart';
+import 'oz_base64url.dart';
 import 'oz_constants.dart';
 import 'oz_http_internal.dart';
 import 'oz_validation.dart';
@@ -958,15 +958,16 @@ class OZIndexerClient {
 
   /// Looks up smart account contracts by WebAuthn credential ID.
   ///
-  /// [credentialId] is a base64url-encoded credential ID (RFC 4648, no
-  /// padding). It is decoded to bytes and re-encoded as lowercase hex for
+  /// [credentialId] is a Base64URL or standard Base64 credential ID, padded
+  /// or unpadded. It is decoded to bytes and re-encoded as lowercase hex for
   /// the indexer API.
   ///
   /// The optional [cancelToken] can be cancelled to abort the in-flight
   /// request; a cancelled request surfaces as [SmartAccountIndexerRequestFailed]
   /// with a `Request cancelled` message.
   ///
-  /// Throws [SmartAccountInvalidInput] when [credentialId] is not valid base64url,
+  /// Throws [SmartAccountInvalidInput] before any request when [credentialId]
+  /// is empty or not Base64 or Base64URL,
   /// [SmartAccountIndexerRequestFailed] for network or non-2xx errors and for
   /// an answer that is no valid schema-2 response for [credentialId], and
   /// [SmartAccountIndexerTimeout] when the request exceeds the configured timeout.
@@ -974,7 +975,7 @@ class OZIndexerClient {
     String credentialId, {
     dio.CancelToken? cancelToken,
   }) async {
-    final hexCredentialId = _base64UrlToHex(credentialId);
+    final hexCredentialId = _credentialIdHex(credentialId);
     final url = '$_baseUrl/api/lookup/$hexCredentialId';
     final body = await _performRequest(url, cancelToken: cancelToken);
     try {
@@ -1220,17 +1221,6 @@ class OZIndexerClient {
     return parsed;
   }
 
-  String _base64UrlToHex(String base64Url) {
-    Uint8List bytes;
-    try {
-      bytes = base64.decode(base64.normalize(base64Url));
-    } on FormatException catch (e) {
-      throw SmartAccountValidationException.invalidInput(
-        'credentialId',
-        'Failed to decode base64url credential ID: $base64Url',
-        cause: e,
-      );
-    }
-    return Util.bytesToHex(bytes);
-  }
+  String _credentialIdHex(String credentialId) =>
+      Util.bytesToHex(ozBase64UrlDecode(ozCanonicalCredentialId(credentialId)));
 }

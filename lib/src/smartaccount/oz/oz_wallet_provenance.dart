@@ -37,6 +37,7 @@ import 'oz_smart_account_types.dart';
 import 'oz_storage_adapter.dart';
 import 'oz_submission_routing.dart';
 import 'oz_transaction_timeout.dart';
+import 'oz_validation.dart';
 
 /// How a credential record relates to the wallet it names.
 @internal
@@ -200,6 +201,35 @@ OZWebAuthnSignature ozWebAuthnSignature(WebAuthnAuthenticationResult result) =>
       clientData: result.clientDataJSON,
       signature: SmartAccountUtils.normalizeSignature(result.signature),
     );
+
+/// Runs the WebAuthn prompt of [provider] over [challenge], restricted to
+/// [allowCredentials] when given, after checking [cancelToken].
+///
+/// A [WebAuthnException] of the provider passes unchanged; any other error
+/// becomes [WebAuthnAuthenticationFailed] with the message
+/// `'$failureMessage: <error>'` and the error as cause.
+@internal
+Future<WebAuthnAuthenticationResult> ozWebAuthnAuthenticate(
+  WebAuthnProvider provider, {
+  required Uint8List challenge,
+  List<WebAuthnAllowCredential>? allowCredentials,
+  dio.CancelToken? cancelToken,
+  String failureMessage = 'WebAuthn authentication failed',
+}) async {
+  ozCheckCancellation(cancelToken);
+  try {
+    return await provider.authenticate(
+      challenge: challenge,
+      allowCredentials: allowCredentials,
+    );
+  } catch (e) {
+    if (e is WebAuthnException) rethrow;
+    throw WebAuthnException.authenticationFailed(
+      '$failureMessage: $e',
+      cause: e,
+    );
+  }
+}
 
 /// A WebAuthn assertion and the challenge it signs.
 @internal
@@ -579,7 +609,7 @@ class OZWalletProvenance {
         ? signer[1].address
         : null;
     final keyData = signer?[2].bytes?.sCBytes;
-    if (signer?[0].sym != 'External' ||
+    if (ozUtf8Text(signer?[0].symBytes) != 'External' ||
         verifier?.discriminant != XdrSCAddressType.SC_ADDRESS_TYPE_CONTRACT ||
         verifier!.toStrKey() != _config.webauthnVerifierAddress ||
         keyData == null ||
@@ -822,27 +852,14 @@ class OZWalletProvenance {
       );
     }
     final challenge = OZSecureNonce.bytes(32);
-    ozCheckCancellation(cancelToken);
-    final WebAuthnAuthenticationResult result;
-    try {
-      result = await webauthnProvider.authenticate(
-        challenge: challenge,
-        allowCredentials: credentialId == null
-            ? null
-            : [
-                WebAuthnAllowCredential(
-                  id: credentialId,
-                  transports: transports,
-                ),
-              ],
-      );
-    } catch (e) {
-      if (e is WebAuthnException) rethrow;
-      throw WebAuthnException.authenticationFailed(
-        'WebAuthn authentication failed: $e',
-        cause: e,
-      );
-    }
+    final result = await ozWebAuthnAuthenticate(
+      webauthnProvider,
+      challenge: challenge,
+      allowCredentials: credentialId == null
+          ? null
+          : [WebAuthnAllowCredential(id: credentialId, transports: transports)],
+      cancelToken: cancelToken,
+    );
     if (credentialId != null &&
         !Util.constantTimeEquals(result.credentialId, credentialId)) {
       throw SmartAccountValidationException.invalidInput(

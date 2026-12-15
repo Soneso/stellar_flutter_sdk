@@ -10,6 +10,7 @@ import '../core/smart_account_errors.dart';
 import 'oz_address_strkey.dart';
 import 'oz_smart_account_builders.dart';
 import 'oz_smart_account_types.dart';
+import 'oz_validation.dart';
 
 /// Represents the AuthPayload format used by the OpenZeppelin Smart Account
 /// contract on Stellar Soroban.
@@ -94,7 +95,7 @@ abstract class OZSmartAccountAuthPayloadCodec {
         // names.
         continue;
       }
-      final keyName = key.sym;
+      final keyName = ozUtf8Text(key.symBytes);
       if (keyName == 'context_rule_ids') {
         final valScVal = entry.val;
         if (valScVal.discriminant == XdrSCValType.SCV_VEC) {
@@ -234,7 +235,7 @@ abstract class OZSmartAccountAuthPayloadCodec {
       );
     }
 
-    final tag = typeTag.sym;
+    final tag = ozUtf8Text(typeTag.symBytes);
     switch (tag) {
       case 'Delegated':
         if (elements.length < 2) {
@@ -276,7 +277,9 @@ abstract class OZSmartAccountAuthPayloadCodec {
         return OZExternalSigner(verifierAddressStr, keyData);
       default:
         throw SmartAccountTransactionException.signingFailed(
-          "Unknown signer type tag: '$tag'",
+          tag == null
+              ? 'Signer type tag is not valid UTF-8'
+              : "Unknown signer type tag: '$tag'",
         );
     }
   }

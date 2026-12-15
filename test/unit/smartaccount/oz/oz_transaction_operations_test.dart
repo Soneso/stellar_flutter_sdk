@@ -1144,6 +1144,67 @@ void main() {
         throwsA(isA<SmartAccountCredentialNotFound>()),
       );
     });
+
+    test('noCredentialInStorage_skipsKeysAndTagsThatAreNotUtf8', () async {
+      final notUtf8 = XdrSCVal.forSymbolBytes(Uint8List.fromList([0x61, 0xFF]));
+      // A rule with a key that is not UTF-8, then its signers: one whose type
+      // tag is not UTF-8 and, with [withExternal], an External signer; both
+      // carry the key data of the unstored credential.
+      Future<SingleSignerRun> run({
+        required bool withExternal,
+      }) => runSingleSignerSubmit(
+        <XdrSorobanAuthorizationEntry>[harnessEntry()],
+        harnessInstanceRead(v080Executable()),
+        call: (kit, resolver) async {
+          await kit.getStorage().delete(kit.credentialId!);
+          final keyData = XdrSCVal.forBytes(
+            Uint8List.fromList(<int>[
+              0x04,
+              ...Uint8List(64),
+              ...base64Url.decode(base64Url.normalize(kit.credentialId!)),
+            ]),
+          );
+          final verifier = XdrSCVal.forAddressStrKey(harnessWebAuthnVerifier);
+          (kit.contextRuleManager as StubContextRuleManager).allRules =
+              <XdrSCVal>[
+                XdrSCVal.forMap(<XdrSCMapEntry>[
+                  XdrSCMapEntry(notUtf8, XdrSCVal.forVoid()),
+                  XdrSCMapEntry(
+                    XdrSCVal.forSymbol('signers'),
+                    XdrSCVal.forVec(<XdrSCVal>[
+                      XdrSCVal.forVec(<XdrSCVal>[notUtf8, verifier, keyData]),
+                      if (withExternal)
+                        XdrSCVal.forVec(<XdrSCVal>[
+                          XdrSCVal.forSymbol('External'),
+                          verifier,
+                          keyData,
+                        ]),
+                    ]),
+                  ),
+                ]),
+              ];
+          return kit.transactionOperations.submit(
+            hostFunction: XdrHostFunction.forInvokingContractWithArgs(
+              XdrInvokeContractArgs(
+                XdrSCAddress.forContractId(harnessWallet),
+                'noop',
+                const <XdrSCVal>[],
+              ),
+            ),
+            auth: const <XdrSorobanAuthorizationEntry>[],
+            resolveContextRuleIds: resolver,
+          );
+        },
+      );
+
+      final found = await run(withExternal: true);
+      expect(found.error, isNull);
+      expect(found.result!.success, isTrue);
+
+      final notFound = await run(withExternal: false);
+      expect(notFound.error, isA<SmartAccountCredentialNotFound>());
+      expect(notFound.provider.authenticateCalls, isEmpty);
+    });
   });
 
   group('submit pipeline: signing path validation', () {

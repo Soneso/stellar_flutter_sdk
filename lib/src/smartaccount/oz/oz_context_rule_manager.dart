@@ -2,13 +2,13 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
-import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
 
 import '../../key_pair.dart';
 import '../../soroban/soroban_auth.dart';
+import '../../util.dart';
 import '../../xdr/xdr.dart';
 import '../core/smart_account_errors.dart';
 import 'oz_address_strkey.dart';
@@ -34,6 +34,16 @@ const Set<String> _contextRuleKeys = <String>{
   'signers',
   'valid_until',
 };
+
+/// The context one invocation needs a rule for, and its name in error
+/// messages. [type] is null for a deployment from an executable reference
+/// whose tag bytes are not valid UTF-8: the contract compares tag bytes and
+/// a rule's tag is a string, so only a Default rule matches it.
+typedef _InvocationContext = ({OZContextRuleType? type, String label});
+
+/// The context of an invocation that the rules of [type] match.
+_InvocationContext _typedContext(OZContextRuleType type) =>
+    (type: type, label: '$type');
 
 /// Manages context rules on OpenZeppelin smart accounts.
 ///
@@ -340,11 +350,17 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
 
     final fields = <String, XdrSCVal>{};
     for (final entry in mapEntries) {
-      final keySymbol = entry.key.sym;
+      final keyBytes = entry.key.symBytes;
+      final keySymbol = ozUtf8Text(keyBytes);
       if (keySymbol == null || !_contextRuleKeys.contains(keySymbol)) {
+        final key =
+            keySymbol ??
+            (keyBytes == null
+                ? '${entry.key.discriminant}'
+                : 'invalid UTF-8 symbol ${Util.bytesToHex(keyBytes)}');
         throw SmartAccountValidationException.invalidInput(
           'contextRule',
-          'Unexpected context rule key: ${entry.key.sym ?? entry.key.discriminant}',
+          'Unexpected context rule key: $key',
         );
       }
       fields[keySymbol] = entry.val;
@@ -359,7 +375,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
     final id = _expectU32(requireField('id'), fieldName: 'id');
 
     final nameField = requireField('name');
-    final name = nameField.str;
+    final name = ozUtf8Text(nameField.strBytes);
     if (name == null) {
       throw SmartAccountValidationException.invalidInput(
         'name',
@@ -414,7 +430,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
         'context_type Vec is empty',
       );
     }
-    final discriminant = vec[0].sym;
+    final discriminant = ozUtf8Text(vec[0].symBytes);
     if (discriminant == null) {
       throw SmartAccountValidationException.invalidInput(
         'context_type',
@@ -473,7 +489,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
             'Expected Address for CreateContractExternalRef owner',
           );
         }
-        final tag = vec[2].str;
+        final tag = ozUtf8Text(vec[2].strBytes);
         if (tag == null) {
           throw SmartAccountValidationException.invalidInput(
             'context_type',
@@ -506,7 +522,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
         'Signer Vec is empty',
       );
     }
-    final discriminant = vec[0].sym;
+    final discriminant = ozUtf8Text(vec[0].symBytes);
     if (discriminant == null) {
       throw SmartAccountValidationException.invalidInput(
         'signer',
@@ -820,11 +836,11 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   ///   that ledger. A rule whose `validUntil` equals the latest ledger is
   ///   still valid, as the contract judges it. Without [latestLedger] no
   ///   rule is dropped.
-  /// - Build the list of [OZContextRuleType]s from the auth entry's
-  ///   invocation tree.
-  /// - For each required type, filter the rules to those whose type
-  ///   matches (Default matches anything; specific types require
-  ///   equality).
+  /// - Build the context of each invocation in the auth entry's tree. A
+  ///   deployment from an executable reference whose tag is not valid
+  ///   UTF-8 has no context type, so only a Default rule matches it.
+  /// - For each context, filter the rules to those whose type matches
+  ///   (Default matches anything; specific types require equality).
   /// - If exactly one candidate remains, use it, whatever its signers.
   /// - Tier 1: exact bidirectional signer-set match (same size, every
   ///   selected signer in rule, every rule signer in selected).
@@ -872,8 +888,8 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
     }
     return contexts
         .map(
-          (contextType) => _resolveSingleContext(
-            contextType,
+          (context) => _resolveSingleContext(
+            context,
             selectedSigners,
             activeRules,
             expiredRules,
@@ -891,14 +907,16 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   /// and the error that asks for the rule ids are thrown here once no tier
   /// has decided.
   int _resolveSingleContext(
-    OZContextRuleType contextType,
+    _InvocationContext context,
     List<OZSmartAccountSigner> selectedSigners,
     List<OZParsedContextRule> rules,
     List<OZParsedContextRule> expiredRules,
     int? latestLedger,
   ) {
     final candidates = rules
-        .where((rule) => _contextRuleTypeMatches(rule.contextType, contextType))
+        .where(
+          (rule) => _contextRuleTypeMatches(rule.contextType, context.type),
+        )
         .toList(growable: false);
 
     if (candidates.length == 1) return candidates[0].id;
@@ -926,7 +944,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
     if (candidates.isEmpty) {
       final expiredIds = expiredRules
           .where(
-            (rule) => _contextRuleTypeMatches(rule.contextType, contextType),
+            (rule) => _contextRuleTypeMatches(rule.contextType, context.type),
           )
           .map((rule) => rule.id.toString())
           .join(', ');
@@ -938,7 +956,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
                 'ledger $latestLedger: $expiredIds.';
       throw SmartAccountValidationException.invalidInput(
         'contextRuleIds',
-        'No context rule matches $contextType. Add a rule for this '
+        'No context rule matches ${context.label}. Add a rule for this '
             'context type or a Default rule.$expiredNote',
       );
     }
@@ -946,7 +964,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
     final ids = candidates.map((r) => r.id.toString()).join(', ');
     throw SmartAccountValidationException.invalidInput(
       'contextRuleIds',
-      'Unable to resolve a unique context rule for $contextType. '
+      'Unable to resolve a unique context rule for ${context.label}. '
           'Pass the rule IDs through resolveContextRuleIds. '
           'Matched ${candidates.length} rules: $ids.',
     );
@@ -1041,10 +1059,10 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   // Invocation-tree walking
   // -------------------------------------------------------------------------
 
-  List<OZContextRuleType> _buildInvocationContextTypes(
+  List<_InvocationContext> _buildInvocationContextTypes(
     XdrSorobanAuthorizationEntry entry,
   ) {
-    final result = <OZContextRuleType>[];
+    final result = <_InvocationContext>[];
     _collectInvocationContextTypes(entry.rootInvocation.function, result);
     _collectSubInvocationContextTypes(
       entry.rootInvocation.subInvocations,
@@ -1055,7 +1073,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
 
   void _collectInvocationContextTypes(
     XdrSorobanAuthorizedFunction function,
-    List<OZContextRuleType> result,
+    List<_InvocationContext> result,
   ) {
     final discriminant = function.discriminant;
     switch (discriminant) {
@@ -1064,8 +1082,10 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
         final contractFn = function.contractFn;
         if (contractFn == null) return;
         result.add(
-          OZContextRuleTypeCallContract(
-            OZAddressStrKey.fromXdrOrEmpty(contractFn.contractAddress),
+          _typedContext(
+            OZContextRuleTypeCallContract(
+              OZAddressStrKey.fromXdrOrEmpty(contractFn.contractAddress),
+            ),
           ),
         );
         break;
@@ -1086,7 +1106,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
 
   void _collectSubInvocationContextTypes(
     List<XdrSorobanAuthorizedInvocation> subInvocations,
-    List<OZContextRuleType> result,
+    List<_InvocationContext> result,
   ) {
     for (final sub in subInvocations) {
       _collectInvocationContextTypes(sub.function, result);
@@ -1095,11 +1115,12 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   }
 
   /// Maps the [executable] of a create-contract invocation to the context
-  /// type the contract matches: [OZContextRuleTypeCreateContract] for a
-  /// WASM hash, [OZContextRuleTypeCreateContractExternalRef] for an
-  /// executable reference. The reference's tag bytes are read as UTF-8,
-  /// with malformed sequences replaced by U+FFFD.
-  OZContextRuleType _createContractContextType(
+  /// the contract matches: [OZContextRuleTypeCreateContract] for a WASM hash,
+  /// [OZContextRuleTypeCreateContractExternalRef] for an executable
+  /// reference. The reference's tag is the text its bytes spell in UTF-8,
+  /// every byte order mark kept. A tag that is not valid UTF-8 gives a
+  /// context without a type, named with the owner and the tag bytes in hex.
+  _InvocationContext _createContractContextType(
     XdrContractExecutable executable,
   ) {
     final type = executable.type;
@@ -1112,7 +1133,9 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
             'WASM contract executable is missing its hash',
           );
         }
-        return OZContextRuleTypeCreateContract(Uint8List.fromList(hash.hash));
+        return _typedContext(
+          OZContextRuleTypeCreateContract(Uint8List.fromList(hash.hash)),
+        );
       case XdrContractExecutableType.CONTRACT_EXECUTABLE_STELLAR_ASSET:
         throw SmartAccountValidationException.invalidInput(
           'executable',
@@ -1128,9 +1151,18 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
                 'reference',
           );
         }
-        return OZContextRuleTypeCreateContractExternalRef(
-          reference.executableOwner.toStrKey(),
-          utf8.decode(reference.tag, allowMalformed: true),
+        final owner = reference.executableOwner.toStrKey();
+        final tag = XdrUtf8.tryDecode(reference.tag);
+        if (tag == null) {
+          return (
+            type: null,
+            label:
+                'CreateContractExternalRef:$owner:invalid UTF-8 tag '
+                '${Util.bytesToHex(reference.tag)}',
+          );
+        }
+        return _typedContext(
+          OZContextRuleTypeCreateContractExternalRef(owner, tag),
         );
       default:
         throw SmartAccountValidationException.invalidInput(
@@ -1142,7 +1174,7 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
 
   bool _contextRuleTypeMatches(
     OZContextRuleType ruleType,
-    OZContextRuleType requiredType,
+    OZContextRuleType? requiredType,
   ) {
     if (ruleType is OZContextRuleTypeDefault) return true;
     return ruleType == requiredType;

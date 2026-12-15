@@ -652,6 +652,13 @@ void main() {
         ),
         throwsA(isA<SmartAccountInvalidInput>()),
       );
+      // A map whose one key is the text string of the byte FF, not UTF-8.
+      expect(
+        () => SmartAccountUtils.extractPublicKeyFromRegistration(
+          attestationObject: Uint8List.fromList([0xA1, 0x61, 0xFF, 0x40]),
+        ),
+        throwsA(isA<SmartAccountInvalidInput>()),
+      );
     });
 
     test('extractPublicKey_attestationObjectCoseKey', () {

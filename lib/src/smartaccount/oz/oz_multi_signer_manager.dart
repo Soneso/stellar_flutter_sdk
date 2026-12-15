@@ -22,7 +22,6 @@ import '../core/allow_credential.dart';
 import '../core/smart_account_constants.dart';
 import '../core/smart_account_errors.dart';
 import '../core/smart_account_utils.dart';
-import '../core/web_authn_provider.dart';
 import 'oz_address_strkey.dart';
 import 'oz_auth_digest_scheme.dart';
 import 'oz_external_signer_manager.dart' show OZExternalSignerManager;
@@ -38,6 +37,7 @@ import 'oz_submission_routing.dart';
 import 'oz_transaction_operations.dart';
 import 'oz_transaction_timeout.dart';
 import 'oz_validation.dart';
+import 'oz_wallet_provenance.dart';
 
 // Re-export the OZSelectedSigner hierarchy; declarations live in oz_selected_signer.dart
 // to avoid a circular import with the sibling managers.
@@ -718,30 +718,15 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
               ]
             : null;
 
-        final WebAuthnAuthenticationResult authResult;
-        try {
-          authResult = await webauthnProvider.authenticate(
-            challenge: authDigest,
-            allowCredentials: allowCredentials,
-          );
-        } catch (e) {
-          if (e is WebAuthnException) rethrow;
-          throw WebAuthnException.authenticationFailed(
-            'WebAuthn authentication failed for passkey signer '
-            '${signerIndex + 1}/${selectedSigners.length}: $e',
-            cause: e,
-          );
-        }
-
-        final compactSig = SmartAccountUtils.normalizeSignature(
-          authResult.signature,
+        final authResult = await ozWebAuthnAuthenticate(
+          webauthnProvider,
+          challenge: authDigest,
+          allowCredentials: allowCredentials,
+          failureMessage:
+              'WebAuthn authentication failed for passkey signer '
+              '${signerIndex + 1}/${selectedSigners.length}',
         );
-
-        final webAuthnSig = OZWebAuthnSignature(
-          authenticatorData: authResult.authenticatorData,
-          clientData: authResult.clientDataJSON,
-          signature: compactSig,
-        );
+        final webAuthnSig = ozWebAuthnSignature(authResult);
 
         // keyData is non-null here: the hoist above throws when any passkey lacks it.
         final passkeySigner = OZExternalSigner(

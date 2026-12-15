@@ -199,6 +199,12 @@ const Set<String> _walletMutationFunctions = <String>{
   'update_context_rule_valid_until',
 };
 
+/// The text of [bytes], the payload of a Symbol or String value, or null when
+/// the value has another type or the bytes are not valid UTF-8.
+@internal
+String? ozUtf8Text(Uint8List? bytes) =>
+    bytes == null ? null : XdrUtf8.tryDecode(bytes);
+
 /// Whether a signing operation runs on a generic signing path or on a
 /// dedicated admin path for smart-account mutations.
 @internal
@@ -470,14 +476,13 @@ Future<void> _requireValidAddedSignerValue(
       'Signer ScVal is not a non-empty Vec',
     );
   }
-  final tag = elements[0].discriminant == XdrSCValType.SCV_SYMBOL
-      ? elements[0].sym
-      : null;
+  if (elements[0].discriminant != XdrSCValType.SCV_SYMBOL) {
+    throw SmartAccountTransactionException.signingFailed(
+      'First element of signer Vec is not a Symbol',
+    );
+  }
+  final tag = ozUtf8Text(elements[0].symBytes);
   switch (tag) {
-    case null:
-      throw SmartAccountTransactionException.signingFailed(
-        'First element of signer Vec is not a Symbol',
-      );
     case 'Delegated':
       final address = elements.length >= 2 ? elements[1].address : null;
       if (address == null) {
@@ -499,7 +504,9 @@ Future<void> _requireValidAddedSignerValue(
       _requireExternalKeySize(keyData.sCBytes);
     default:
       throw SmartAccountTransactionException.signingFailed(
-        "Unknown signer type tag: '$tag'",
+        tag == null
+            ? 'Signer type tag is not valid UTF-8'
+            : "Unknown signer type tag: '$tag'",
       );
   }
 }

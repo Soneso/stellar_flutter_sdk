@@ -293,6 +293,10 @@ void main() {
           OZSmartAccountBuilders.signerMatchesCredentialId(signer, ''),
           isFalse,
         );
+        expect(
+          OZSmartAccountBuilders.signerMatchesCredentialId(signer, '===='),
+          isFalse,
+        );
       },
     );
 
@@ -315,6 +319,27 @@ void main() {
         expect(
           OZSmartAccountBuilders.signerMatchesCredentialId(signer, 'AQ'),
           isTrue,
+        );
+
+        // FB FF FF spells "-___" in Base64URL and "+///" in standard Base64.
+        final signerFbFfFf = OZSmartAccountBuilders.createWebAuthnSigner(
+          webauthnVerifierAddress: kValidContractId,
+          publicKey: _secp256r1Pub(),
+          credentialId: Uint8List.fromList([0xFB, 0xFF, 0xFF]),
+        );
+        expect(
+          OZSmartAccountBuilders.signerMatchesCredentialId(
+            signerFbFfFf,
+            '+///',
+          ),
+          isTrue,
+        );
+        expect(
+          OZSmartAccountBuilders.signerMatchesCredentialId(
+            signerFbFfFf,
+            '-___=',
+          ),
+          isFalse,
         );
       },
     );

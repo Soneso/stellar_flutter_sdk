@@ -447,7 +447,8 @@ class WebAuthnCborParser {
   /// - [offset] Byte offset of the CBOR text string header.
   ///
   /// Returns a record of `(decoded string, offset after the text string)`, or
-  /// `null` if the data is truncated or the major type is not 3.
+  /// `null` if the data is truncated, the major type is not 3, or the bytes
+  /// are not valid UTF-8.
   static (String, int)? readCborTextString(Uint8List data, int offset) {
     if (offset >= data.length) return null;
 
@@ -477,7 +478,12 @@ class WebAuthnCborParser {
 
     if (dataStart + length > data.length) return null;
 
-    final text = utf8.decode(data.sublist(dataStart, dataStart + length));
+    final String text;
+    try {
+      text = utf8.decode(data.sublist(dataStart, dataStart + length));
+    } on FormatException {
+      return null;
+    }
     return (text, dataStart + length);
   }
 
