@@ -2400,6 +2400,40 @@ void main() {
       );
     });
 
+    test('submit_providerPlainError_throwsAuthenticationFailed', () async {
+      final h = await _harness();
+      h.soroban.simulateResponses.add(
+        _simResponseWithAuthEntry(
+          entry: _makeAddressCredsEntry(contractAddress: _contractA),
+        ),
+      );
+      h.soroban.ledgerEntriesResponses.add(
+        walletInstanceLedgerEntries(_contractA, latestLedger: 1000),
+      );
+      final error = Exception('provider failed');
+      h.provider.authenticateResponses.add(error);
+
+      await expectLater(
+        OZTransactionOperations(h.kit).submit(
+          hostFunction: XdrHostFunction.forInvokingContractWithArgs(
+            XdrInvokeContractArgs(
+              Address.forContractId(_contractA).toXdr(),
+              'op',
+              const <XdrSCVal>[],
+            ),
+          ),
+          auth: const <XdrSorobanAuthorizationEntry>[],
+        ),
+        throwsA(
+          isA<WebAuthnAuthenticationFailed>().having(
+            (e) => e.cause,
+            'cause',
+            same(error),
+          ),
+        ),
+      );
+    });
+
     test('submit_sendTransactionError_returnsFailureResult', () async {
       final h = await _harness();
       h.soroban.simulateResponses.add(_simResponseEmpty());
@@ -2421,6 +2455,33 @@ void main() {
       expect(result.success, isFalse);
       expect(result.hash, equals('bad'));
       expect(result.error, equals('AAAA'));
+    });
+
+    test('submit_sendTransactionErrorWithoutHash_returnsBuiltHash', () async {
+      for (final reported in <String?>[null, '']) {
+        final h = await _harness();
+        h.soroban.simulateResponses.add(_simResponseEmpty());
+        h.soroban.getAccountResponses.add(_deployerAccount(h.deployer, seq: 2));
+        h.soroban.simulateResponses.add(_simResponseEmpty());
+        h.soroban.sendResponses.add(_sendError()..hash = reported);
+
+        final result = await OZTransactionOperations(h.kit).submit(
+          hostFunction: XdrHostFunction.forInvokingContractWithArgs(
+            XdrInvokeContractArgs(
+              Address.forContractId(_contractB).toXdr(),
+              'op',
+              const <XdrSCVal>[],
+            ),
+          ),
+          auth: const <XdrSorobanAuthorizationEntry>[],
+        );
+        final network = Network(h.kit.config.networkPassphrase);
+        expect(result.success, isFalse);
+        expect(
+          result.hash,
+          Util.bytesToHex(h.soroban.sendCalls.single.hash(network)),
+        );
+      }
     });
 
     test('submit_pollNotFound_returnsFailureResult', () async {

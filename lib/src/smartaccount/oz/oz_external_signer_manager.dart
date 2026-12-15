@@ -17,6 +17,9 @@ import '../core/smart_account_errors.dart';
 import '../core/smart_account_utils.dart';
 import 'oz_storage_adapter.dart';
 
+/// Size in bytes of an auth digest, a SHA-256 hash.
+const int _authDigestSize = 32;
+
 // OZExternalEd25519SignerAdapter
 
 /// Adapter for out-of-process Ed25519 signing sources.
@@ -298,17 +301,21 @@ class OZExternalSignerManager {
 
   /// Returns `true` when any managed signer (keypair or wallet) can sign
   /// for [address]. Keypair signers are checked first.
+  ///
+  /// Throws [SmartAccountTransactionSigningFailed] when the wallet adapter's
+  /// `canSignFor` throws, with the adapter's error as cause.
   Future<bool> canSignFor(String address) async {
     final hasKeypair = await _withLock<bool>(
       () => _keypairSigners.containsKey(address),
     );
     if (hasKeypair) return true;
 
-    if (walletAdapter != null && walletAdapter!.canSignFor(address)) {
-      return true;
-    }
-
-    return false;
+    final adapter = walletAdapter;
+    return adapter != null &&
+        _adapterCanSign(
+          keyForMessage(address),
+          () => adapter.canSignFor(address),
+        );
   }
 
   /// Returns the signer info for [address], preferring keypair entries
@@ -405,7 +412,8 @@ class OZExternalSignerManager {
   /// signature and the signer's address.
   ///
   /// Throws [SmartAccountSignerNotFound] when no signer is available for [address]
-  /// and [SmartAccountTransactionSigningFailed] when the signing operation fails.
+  /// and [SmartAccountTransactionSigningFailed] when the signing operation fails
+  /// or a wallet adapter call throws, with the adapter's error as cause.
   ///
   /// This method does not check whether the entry changes the smart account;
   /// the signing pipelines of the kit make that check.
@@ -420,7 +428,11 @@ class OZExternalSignerManager {
     }
 
     final adapter = walletAdapter;
-    if (adapter != null && adapter.canSignFor(address)) {
+    if (adapter != null &&
+        _adapterCanSign(
+          keyForMessage(address),
+          () => adapter.canSignFor(address),
+        )) {
       try {
         final result = await adapter.signAuthEntry(
           authEntry,
@@ -548,12 +560,19 @@ class OZExternalSignerManager {
   ///
   /// [verifierAddress] is the C-strkey of the Ed25519 verifier contract.
   /// [publicKey] is the 32-byte Ed25519 public key identifying the signer slot.
+  ///
+  /// Throws [SmartAccountTransactionSigningFailed] when the adapter's
+  /// `canSignFor` throws, with the adapter's error as cause.
   bool canSignEd25519For({
     required String verifierAddress,
     required Uint8List publicKey,
   }) {
     final adapter = ed25519Adapter;
-    if (adapter != null && adapter.canSignFor(verifierAddress, publicKey)) {
+    if (adapter != null &&
+        _adapterCanSign(
+          'verifier ${keyForMessage(verifierAddress)}',
+          () => adapter.canSignFor(verifierAddress, publicKey),
+        )) {
       return true;
     }
     final storeKey = _Ed25519SignerKey(
@@ -578,25 +597,48 @@ class OZExternalSignerManager {
   ///
   /// Returns the 64-byte raw Ed25519 signature over [authDigest].
   ///
-  /// Throws [SmartAccountInvalidInput] when no signing source is registered;
-  /// [SmartAccountTransactionSigningFailed] when the adapter or in-memory keypair fails.
+  /// Throws [SmartAccountInvalidInput] when [authDigest] is not 32 bytes,
+  /// before the adapter is called, or when no signing source is registered.
+  /// Throws [SmartAccountTransactionSigningFailed] when the in-memory keypair
+  /// cannot sign, when the adapter returns a signature of other than 64
+  /// bytes, or when an adapter call throws, with the adapter's error as
+  /// cause.
   ///
-  /// This method does not check whether the entry changes the smart account;
-  /// the signing pipelines of the kit make that check.
+  /// This method does not verify the signature; the multi-signer submission
+  /// does. It does not check whether the entry changes the smart account
+  /// either; the signing pipelines of the kit make that check.
   Future<Uint8List> signEd25519AuthDigest({
     required String verifierAddress,
     required Uint8List publicKey,
     required Uint8List authDigest,
   }) async {
+    if (authDigest.length != _authDigestSize) {
+      throw SmartAccountValidationException.invalidInput(
+        'authDigest',
+        'Auth digest must be exactly $_authDigestSize bytes, '
+            'got ${authDigest.length}',
+      );
+    }
     final adapter = ed25519Adapter;
-    if (adapter != null && adapter.canSignFor(verifierAddress, publicKey)) {
+    final verifier = 'verifier ${keyForMessage(verifierAddress)}';
+    if (adapter != null &&
+        _adapterCanSign(
+          verifier,
+          () => adapter.canSignFor(verifierAddress, publicKey),
+        )) {
       final Uint8List rawSignature;
       try {
         rawSignature = await adapter.signAuthDigest(authDigest, publicKey);
       } catch (e) {
         throw SmartAccountTransactionException.signingFailed(
-          'Ed25519 adapter signing failed for verifier ${keyForMessage(verifierAddress)}: $e',
+          'Ed25519 adapter signing failed for $verifier: $e',
           cause: e,
+        );
+      }
+      if (rawSignature.length != SmartAccountConstants.ed25519SignatureSize) {
+        throw SmartAccountTransactionException.signingFailed(
+          'Ed25519 adapter returned ${rawSignature.length} bytes for '
+          '$verifier; expected ${SmartAccountConstants.ed25519SignatureSize}',
         );
       }
       return rawSignature;
@@ -652,6 +694,20 @@ class OZExternalSignerManager {
   }
 
   // Private signing helpers
+
+  /// Returns what [canSignFor], an adapter's `canSignFor` call, reports. An
+  /// error it throws becomes [SmartAccountTransactionSigningFailed] naming
+  /// [signer], with the error as cause.
+  static bool _adapterCanSign(String signer, bool Function() canSignFor) {
+    try {
+      return canSignFor();
+    } catch (e) {
+      throw SmartAccountTransactionException.signingFailed(
+        'External signer adapter failed to check $signer: $e',
+        cause: e,
+      );
+    }
+  }
 
   Future<OZSignAuthEntryResult> _signWithKeypair(
     KeyPair keypair,

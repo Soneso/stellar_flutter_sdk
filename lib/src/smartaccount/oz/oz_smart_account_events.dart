@@ -2,6 +2,8 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
+import 'package:meta/meta.dart';
+
 import 'oz_storage_adapter.dart';
 
 /// Events emitted by the Smart Account Kit during wallet lifecycle operations.
@@ -364,7 +366,8 @@ class OZSmartAccountEventEmitter {
   /// The handler receives the event being dispatched together with the error
   /// and stack trace produced by the failing listener. Pass `null` to
   /// disable error reporting; thrown errors are then silently caught so a
-  /// single failing listener cannot affect other listeners.
+  /// single failing listener cannot affect other listeners. An error the
+  /// handler throws is dropped.
   void setErrorHandler(OZSmartAccountEventErrorHandler? handler) {
     _errorHandler = handler;
   }
@@ -465,10 +468,12 @@ class OZSmartAccountEventEmitter {
   ///
   /// Listener errors are routed to the error handler when one is set;
   /// otherwise they are silently caught so a single failing listener cannot
-  /// affect other listeners.
+  /// affect other listeners. An error the handler throws is dropped, so the
+  /// later listeners still run and this method returns normally.
   ///
   /// This method is intended for use by the Smart Account Kit's operation
   /// modules.
+  @internal
   void emit(OZSmartAccountEvent event) {
     final eventType = event.eventTypeName;
     // why: snapshot listeners before dispatch so a listener that calls
@@ -488,9 +493,11 @@ class OZSmartAccountEventEmitter {
       try {
         listener(event);
       } catch (err, stackTrace) {
-        final handler = _errorHandler;
-        if (handler != null) {
-          handler(event, err, stackTrace);
+        try {
+          _errorHandler?.call(event, err, stackTrace);
+        } catch (_) {
+          // The handler's own error has no receiver: emit runs inside the
+          // kit operation that emitted, and that operation must not fail.
         }
       }
     }

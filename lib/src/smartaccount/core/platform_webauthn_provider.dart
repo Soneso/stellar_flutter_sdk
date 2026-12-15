@@ -31,8 +31,8 @@ const String _codeNotSupported = 'WEBAUTHN_NOT_SUPPORTED';
 /// WebAuthn plugin via a Flutter method channel.
 ///
 /// On Android the underlying implementation uses the AndroidX Credential
-/// Manager API; on iOS and macOS it uses Apple's `AuthenticationServices`
-/// framework. The Dart bridge serialises call arguments, invokes the platform
+/// Manager API; on iOS it uses Apple's `AuthenticationServices` framework.
+/// The Dart bridge serialises call arguments, invokes the platform
 /// method, and translates results and `PlatformException`s back into the SDK's
 /// typed result and exception surface.
 ///
@@ -65,12 +65,13 @@ class PlatformWebAuthnProvider implements WebAuthnProvider {
 
   /// Relying-party identifier (a domain name such as `example.com`). Must
   /// match the domain declared in the platform's associated-domains
-  /// configuration (Apple App Site Association on iOS / macOS, Digital Asset
-  /// Links on Android).
+  /// configuration (Apple App Site Association on iOS, Digital Asset Links on
+  /// Android).
   final String rpId;
 
-  /// Human-readable relying-party name displayed in the system passkey
-  /// prompt during registration.
+  /// Human-readable relying-party name, sent with the registration request
+  /// on Android. On iOS, Apple's passkey requests take only the relying party
+  /// ID; `rpName` is not sent.
   final String rpName;
 
   /// Timeout for the WebAuthn ceremony in milliseconds. Defaults to
@@ -82,9 +83,9 @@ class PlatformWebAuthnProvider implements WebAuthnProvider {
   /// to built-in biometric authenticators (Face ID / Touch ID / Android
   /// platform authenticator). `"cross-platform"` restricts to security keys.
   ///
-  /// On iOS and macOS the value is currently ignored by the platform
-  /// implementation because Apple's AuthenticationServices framework does
-  /// not expose an equivalent control; the field is preserved across the
+  /// On iOS the value is currently ignored by the platform implementation
+  /// because Apple's AuthenticationServices framework does not expose an
+  /// equivalent control; the field is preserved across the
   /// channel for parity with Android and forward compatibility.
   final String? authenticatorAttachment;
 
@@ -127,11 +128,11 @@ class PlatformWebAuthnProvider implements WebAuthnProvider {
   ///
   /// See [WebAuthnProvider.authenticate] for the contract.
   ///
-  /// Note: On Apple platforms (iOS, macOS) and Web, a missing credential
-  /// surfaces as [WebAuthnCancelled] rather than a distinct error code,
-  /// because the underlying platform APIs do not expose a separate "no
-  /// credential available" result — the system silently dismisses the
-  /// prompt indistinguishably from a user cancellation. On Android the
+  /// Note: On iOS, a missing credential surfaces as [WebAuthnCancelled]
+  /// rather than a distinct error code, because the underlying platform API
+  /// does not expose a separate "no credential available" result: the
+  /// system silently dismisses the prompt indistinguishably from a user
+  /// cancellation. On Android the
   /// equivalent native exception (`NoCredentialException`) is mapped to
   /// [WebAuthnAuthenticationFailed]. Consumers handling missing-credential
   /// separately from user-cancel should branch on `Platform.isAndroid`.

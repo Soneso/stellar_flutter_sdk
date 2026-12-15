@@ -25,15 +25,15 @@ const String _codeNotFound = 'CREDENTIAL_NOT_FOUND';
 ///
 /// On Android the underlying storage is `EncryptedSharedPreferences` backed
 /// by the Android Keystore (AES-256-GCM for values, AES-256-SIV for keys).
-/// On iOS and macOS the underlying storage is the platform Keychain via the
+/// On iOS the underlying storage is the platform Keychain via the
 /// Security framework's `SecItem*` primitives.
 ///
 /// ### Thread safety
 ///
 /// Method-channel calls are dispatched on the platform thread in arrival
 /// order. The native handlers serialise concurrent operations using a
-/// platform-specific mutex (Kotlin coroutines `Mutex` on Android, Swift
-/// `actor` isolation on iOS / macOS). Callers do NOT need to wrap calls on
+/// platform-specific mutex (Kotlin coroutines `Mutex` on Android, a serial
+/// dispatch queue on iOS). Callers do NOT need to wrap calls on
 /// this adapter in a Dart-side lock; the native side provides actual mutual
 /// exclusion of read-modify-write sequences.
 ///

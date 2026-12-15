@@ -1240,6 +1240,31 @@ void main() {
       );
     });
 
+    test('walletSigner_adapterCanSignForThrows_throwsSigningFailed', () async {
+      final kit = FakePipelineKit(
+        externalSigners: OZExternalSignerManager(
+          networkPassphrase: _testNetworkPassphrase,
+          walletAdapter: _ThrowingCanSignWallet(),
+        ),
+      )..setConnected(credentialId: 'test-cred', contractId: _validContractId);
+
+      await expectLater(
+        OZMultiSignerManager(kit).submitWithMultipleSigners(
+          hostFunction: _stubHostFunction(),
+          selectedSigners: <OZSelectedSigner>[
+            OZSelectedSignerWallet(_validAccountAddress),
+          ],
+        ),
+        throwsA(
+          isA<SmartAccountTransactionSigningFailed>().having(
+            (e) => e.cause,
+            'cause',
+            isA<StateError>(),
+          ),
+        ),
+      );
+    });
+
     test('selected signer validation omits secret seeds', () async {
       // No adapter and no in-memory keypair — per-address check fails.
       final kit = _buildConnectedKit();
@@ -1470,6 +1495,34 @@ void main() {
           ],
         ),
         throwsA(isNot(isA<SmartAccountInvalidInput>())),
+      );
+    });
+
+    test('ed25519Signer_adapterCanSignForThrows_throwsSigningFailed', () async {
+      final kit = FakePipelineKit(
+        externalSigners: OZExternalSignerManager(
+          networkPassphrase: _testNetworkPassphrase,
+          ed25519Adapter: _ThrowingCanSignAdapter(),
+        ),
+      )..setConnected(credentialId: 'test-cred', contractId: _validContractId);
+
+      await expectLater(
+        OZMultiSignerManager(kit).submitWithMultipleSigners(
+          hostFunction: _stubHostFunction(),
+          selectedSigners: <OZSelectedSigner>[
+            OZSelectedSignerEd25519(
+              verifierAddress: _verifierA,
+              publicKey: Uint8List(32),
+            ),
+          ],
+        ),
+        throwsA(
+          isA<SmartAccountTransactionSigningFailed>().having(
+            (e) => e.cause,
+            'cause',
+            isA<StateError>(),
+          ),
+        ),
       );
     });
 
@@ -1792,6 +1845,23 @@ class _AlwaysSignAdapter extends OZExternalEd25519SignerAdapter {
   ) async {
     return Uint8List.fromList(keypair.sign(authDigest));
   }
+}
+
+/// Wallet adapter whose [canSignFor] throws a [StateError].
+class _ThrowingCanSignWallet extends _NeverSignWallet {
+  @override
+  bool canSignFor(String address) => throw StateError('canSignFor failure');
+}
+
+/// Adapter whose [canSignFor] throws a [StateError].
+class _ThrowingCanSignAdapter extends OZExternalEd25519SignerAdapter {
+  @override
+  bool canSignFor(String verifierAddress, Uint8List publicKey) =>
+      throw StateError('canSignFor failure');
+
+  @override
+  Future<Uint8List> signAuthDigest(Uint8List authDigest, Uint8List pk) =>
+      throw UnsupportedError('signAuthDigest must not be called');
 }
 
 /// Adapter that claims it can sign for a specific public key but returns

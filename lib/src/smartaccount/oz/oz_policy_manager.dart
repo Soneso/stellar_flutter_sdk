@@ -35,8 +35,8 @@ import 'oz_validation.dart';
 /// convenience helpers [OZPolicyManager.addSimpleThreshold],
 /// [OZPolicyManager.addWeightedThreshold], and
 /// [OZPolicyManager.addSpendingLimit] handle parameter encoding
-/// internally — these `*Params` classes are used directly only when
-/// calling [OZPolicyManager.addPolicy] with custom parameters.
+/// internally. These `*Params` classes are used directly when calling
+/// [OZPolicyManager.addPolicy] or [OZContextRuleManager.addContextRule].
 sealed class OZPolicyInstallParams {
   const OZPolicyInstallParams();
 

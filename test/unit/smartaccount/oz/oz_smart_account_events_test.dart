@@ -151,6 +151,22 @@ void main() {
       expect(capturedError.toString(), contains(errorMessage));
     });
 
+    test('testErrorHandler_throwingHandlerDoesNotStopDispatch', () {
+      final emitter = OZSmartAccountEventEmitter();
+      var secondCalled = false;
+      emitter.addListener((_) => throw StateError('listener failure'));
+      emitter.addListener((_) => secondCalled = true);
+      emitter.setErrorHandler((_, __, ___) {
+        throw StateError('handler failure');
+      });
+
+      emitter.emit(
+        const OZSmartAccountEventWalletDisconnected(contractId: 'CONTRACT'),
+      );
+
+      expect(secondCalled, isTrue);
+    });
+
     test('testSetErrorHandler_nullDisablesHandler', () {
       final emitter = OZSmartAccountEventEmitter();
       var handlerCalled = false;

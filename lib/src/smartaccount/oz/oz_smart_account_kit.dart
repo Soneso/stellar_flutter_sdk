@@ -556,13 +556,15 @@ class OZSmartAccountKit implements OZSmartAccountWalletKitInterface {
 
   /// Creates a new [OZSmartAccountKit] instance.
   ///
-  /// Construction is total — every required input has already been
-  /// validated by the [OZSmartAccountConfig] constructor so this factory
-  /// performs no additional invariant checks. Constructs a [SorobanServer],
-  /// and conditionally an [OZRelayerClient] and [OZIndexerClient], according
-  /// to the supplied [config]. No network requests are made; wallet sessions
-  /// stored from a previous run are restored via
-  /// [OZWalletOperations.connectWallet].
+  /// Constructs a [SorobanServer], and conditionally an [OZRelayerClient] and
+  /// [OZIndexerClient], according to the supplied [config]. No network
+  /// requests are made; wallet sessions stored from a previous run are
+  /// restored via [OZWalletOperations.connectWallet].
+  ///
+  /// Throws [SmartAccountInvalidConfig] when [OZSmartAccountConfig.relayerUrl]
+  /// or the effective indexer URL is blank, has no host, or uses neither
+  /// HTTPS nor `http` on a loopback host; the clients' constructors make
+  /// these checks.
   static OZSmartAccountKit create({required OZSmartAccountConfig config}) {
     final relayerUrl = config.relayerUrl;
     final OZRelayerClient? relayerClient = relayerUrl == null

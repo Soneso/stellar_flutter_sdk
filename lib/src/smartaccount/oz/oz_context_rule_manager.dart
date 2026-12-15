@@ -116,9 +116,9 @@ class OZContextRuleManager implements OZContextRuleManagerInterface {
   /// are both empty, when [signers] exceeds [OZConstants.maxSigners], when
   /// an external signer's key data exceeds [OZConstants.maxExternalKeySize]
   /// bytes, when a Delegated signer is the shared default deployer or the
-  /// wallet itself, when [policies] exceeds [OZConstants.maxPolicies], or
-  /// when any policy address is invalid. Throws [SmartAccountInvalidAddress]
-  /// when a Delegated signer is not a G-address.
+  /// wallet itself, or when [policies] exceeds [OZConstants.maxPolicies].
+  /// Throws [SmartAccountInvalidAddress] when a Delegated signer is not a
+  /// G-address or a policy address is not a contract address.
   ///
   /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in

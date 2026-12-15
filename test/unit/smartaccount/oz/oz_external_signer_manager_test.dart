@@ -359,6 +359,20 @@ void main() {
       );
     });
 
+    test('wallet adapter canSignFor error throws SigningFailed', () async {
+      final adapter = RecordingWalletAdapter()..throwOnCanSignFor = true;
+      await expectLater(
+        _createManager(walletAdapter: adapter).signAuthEntry(_validG1, ''),
+        throwsA(
+          isA<SmartAccountTransactionSigningFailed>().having(
+            (e) => e.cause,
+            'cause',
+            isA<StateError>(),
+          ),
+        ),
+      );
+    });
+
     test(
       'wallet path forwards networkPassphrase and address to adapter',
       () async {
@@ -840,6 +854,85 @@ void main() {
         throwsA(isA<SmartAccountInvalidInput>()),
       );
     });
+
+    test(
+      'test_signEd25519AuthDigest_digestNot32Bytes_throwsBeforeAdapter',
+      () async {
+        for (final length in [0, 31, 33]) {
+          final adapter = _ScriptedEd25519Adapter();
+          await expectLater(
+            OZExternalSignerManager(
+              networkPassphrase: _testNetworkPassphrase,
+              ed25519Adapter: adapter,
+            ).signEd25519AuthDigest(
+              verifierAddress: _validContractVerifier,
+              publicKey: Uint8List(32),
+              authDigest: Uint8List(length),
+            ),
+            throwsA(
+              isA<SmartAccountInvalidInput>().having(
+                (e) => e.message,
+                'message',
+                'Invalid input for authDigest: Auth digest must be exactly 32 '
+                    'bytes, got $length',
+              ),
+            ),
+          );
+          expect(adapter.calls, 0);
+        }
+      },
+    );
+
+    test(
+      'test_signEd25519AuthDigest_adapterSignatureNot64Bytes_throwsSigningFailed',
+      () async {
+        for (final length in [0, 63, 65]) {
+          await expectLater(
+            OZExternalSignerManager(
+              networkPassphrase: _testNetworkPassphrase,
+              ed25519Adapter: _ScriptedEd25519Adapter(
+                signature: Uint8List(length),
+              ),
+            ).signEd25519AuthDigest(
+              verifierAddress: _validContractVerifier,
+              publicKey: Uint8List(32),
+              authDigest: Uint8List(32),
+            ),
+            throwsA(
+              isA<SmartAccountTransactionSigningFailed>().having(
+                (e) => e.message,
+                'message',
+                contains('returned $length bytes'),
+              ),
+            ),
+          );
+        }
+      },
+    );
+
+    test(
+      'test_signEd25519AuthDigest_adapterCanSignForThrows_throwsSigningFailed',
+      () async {
+        final error = StateError('adapter failure');
+        await expectLater(
+          OZExternalSignerManager(
+            networkPassphrase: _testNetworkPassphrase,
+            ed25519Adapter: _ScriptedEd25519Adapter(canSignError: error),
+          ).signEd25519AuthDigest(
+            verifierAddress: _validContractVerifier,
+            publicKey: Uint8List(32),
+            authDigest: Uint8List(32),
+          ),
+          throwsA(
+            isA<SmartAccountTransactionSigningFailed>().having(
+              (e) => e.cause,
+              'cause',
+              same(error),
+            ),
+          ),
+        );
+      },
+    );
   });
   group('removeEd25519', () {
     test('test_removeEd25519_clearsRegistration', () {
@@ -1108,6 +1201,34 @@ void main() {
       expect(info!.type, OZExternalSignerType.keypair);
     });
   });
+}
+
+/// Ed25519 adapter that counts its calls, throws [canSignError] from
+/// [canSignFor] when set, and returns [signature] from [signAuthDigest].
+class _ScriptedEd25519Adapter extends OZExternalEd25519SignerAdapter {
+  _ScriptedEd25519Adapter({this.canSignError, Uint8List? signature})
+    : signature = signature ?? Uint8List(64);
+
+  final Object? canSignError;
+  final Uint8List signature;
+  int calls = 0;
+
+  @override
+  bool canSignFor(String verifierAddress, Uint8List publicKey) {
+    calls++;
+    final error = canSignError;
+    if (error != null) throw error;
+    return true;
+  }
+
+  @override
+  Future<Uint8List> signAuthDigest(
+    Uint8List authDigest,
+    Uint8List publicKey,
+  ) async {
+    calls++;
+    return signature;
+  }
 }
 
 class _FailingEd25519Adapter extends OZExternalEd25519SignerAdapter {

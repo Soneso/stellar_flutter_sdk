@@ -22,6 +22,7 @@ import '../../xdr/xdr.dart';
 import '../core/allow_credential.dart';
 import '../core/smart_account_errors.dart';
 import '../core/smart_account_utils.dart';
+import '../core/web_authn_provider.dart';
 import 'oz_address_strkey.dart';
 import 'oz_auth_digest_scheme.dart';
 import 'oz_base64url.dart';
@@ -113,17 +114,30 @@ class OZTransactionResult {
     this.error,
   });
 
-  /// Whether the transaction was successful.
+  /// Whether the transaction succeeded on-chain.
+  ///
+  /// `false` when the relayer reports a failure, a simulation failure on its
+  /// side included, or no hash, when the RPC rejects the transaction, when
+  /// it fails on-chain, or when polling does not confirm it in time. A failure
+  /// of the local simulation, of signing, or of a send or poll request
+  /// throws instead.
   final bool success;
 
-  /// The transaction hash if submission succeeded, `null` otherwise.
+  /// The transaction hash.
+  ///
+  /// Set on every result except a relayer result without a hash for a
+  /// transaction the relayer builds. A rejection by the RPC carries the
+  /// hash the RPC returned, or the signed transaction's hash when it
+  /// returned none.
   final String? hash;
 
   /// The ledger number where the transaction was confirmed, `null` when the
   /// transaction was not included in a ledger.
   final int? ledger;
 
-  /// Error message if the transaction failed, `null` on success.
+  /// The reason for a `false` [success]: the relayer's error, the RPC's
+  /// error result XDR, the transaction's result XDR after an on-chain
+  /// failure, or a message. `null` on success.
   final String? error;
 
   @override
@@ -1016,15 +1030,24 @@ class OZTransactionOperations {
       )).authDigest;
 
       ozCheckCancellation(cancelToken);
-      final authResult = await webauthnProvider.authenticate(
-        challenge: authDigest,
-        allowCredentials: <WebAuthnAllowCredential>[
-          WebAuthnAllowCredential(
-            id: credIdBytes,
-            transports: stored?.transports,
-          ),
-        ],
-      );
+      final WebAuthnAuthenticationResult authResult;
+      try {
+        authResult = await webauthnProvider.authenticate(
+          challenge: authDigest,
+          allowCredentials: <WebAuthnAllowCredential>[
+            WebAuthnAllowCredential(
+              id: credIdBytes,
+              transports: stored?.transports,
+            ),
+          ],
+        );
+      } catch (e) {
+        if (e is WebAuthnException) rethrow;
+        throw WebAuthnException.authenticationFailed(
+          'WebAuthn authentication failed: $e',
+          cause: e,
+        );
+      }
 
       // why: the WebAuthn provider is asked to authenticate against a
       // specific credential ID, but a misbehaving or compromised provider
@@ -1796,7 +1819,7 @@ class OZTransactionOperations {
       );
       return OZTransactionResult(
         success: false,
-        hash: sendResult.hash ?? '',
+        hash: sentHash != null && sentHash.isNotEmpty ? sentHash : builtHash,
         error: error,
       );
     }

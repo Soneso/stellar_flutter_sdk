@@ -424,7 +424,9 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
   /// [_validateEd25519Signers], and every passkey signer carries the
   /// [OZSelectedSignerPasskey.keyData] that context-rule resolution needs.
   ///
-  /// Throws [SmartAccountInvalidInput] on the first violation.
+  /// Throws [SmartAccountInvalidInput] on the first violation, and
+  /// [SmartAccountTransactionSigningFailed] when a signing adapter's
+  /// `canSignFor` throws.
   @override
   @internal
   Future<void> validateSelectedSigners(
@@ -435,12 +437,9 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
         .toList(growable: false);
 
     for (final walletSigner in walletSigners) {
-      bool canSign;
-      try {
-        canSign = await _kit.externalSigners.canSignFor(walletSigner.address);
-      } catch (_) {
-        canSign = false;
-      }
+      final canSign = await _kit.externalSigners.canSignFor(
+        walletSigner.address,
+      );
       if (!canSign) {
         throw SmartAccountValidationException.invalidInput(
           'selectedSigners',
@@ -996,14 +995,6 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
       // against the registered public key before trusting it downstream. This
       // makes failures actionable before submission rather than producing an
       // opaque on-chain auth failure.
-      if (rawSignature.length != SmartAccountConstants.ed25519SignatureSize) {
-        throw SmartAccountTransactionException.signingFailed(
-          'Ed25519 signing source returned ${rawSignature.length} bytes for '
-          'verifier $verifierAddress; expected '
-          '${SmartAccountConstants.ed25519SignatureSize}',
-        );
-      }
-
       // KeyPair.verify takes the raw message bytes (no pre-hashing); it
       // internally constructs the signed-message structure.
       final verifierKeypair = KeyPair.fromPublicKey(publicKey);
