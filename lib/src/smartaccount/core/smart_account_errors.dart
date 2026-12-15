@@ -4,6 +4,7 @@
 
 import 'package:meta/meta.dart';
 
+import '../../soroban/contract_address_guard.dart';
 import '../../soroban/soroban_transaction_responses.dart';
 import '../../xdr/xdr_diagnostic_event.dart';
 
@@ -611,12 +612,14 @@ sealed class SmartAccountCredentialException extends SmartAccountException {
   ]);
 
   /// Creates a credential-not-found error using the message format
-  /// `"Credential not found: <credentialId>"`.
+  /// `"Credential not found: <credentialId>"`. A [credentialId] that starts
+  /// with `S` or `s` may be a secret seed passed by mistake, so the message
+  /// describes it in place of showing it.
   static SmartAccountCredentialNotFound notFound(
     String credentialId, {
     Object? cause,
   }) => SmartAccountCredentialNotFound(
-    'Credential not found: $credentialId',
+    'Credential not found: ${keyForMessage(credentialId)}',
     cause,
   );
 

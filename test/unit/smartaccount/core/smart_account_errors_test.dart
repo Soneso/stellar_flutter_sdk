@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
+import '../../secret_seed_variants.dart';
 import '../../soroban/simulation_contract_error_fixtures.dart';
 
 /// Canonical mapping of every [SmartAccountErrorCode] to its numeric value.
@@ -587,6 +588,17 @@ void main() {
       expect(
         SmartAccountCredentialException.notFound('cid').message,
         'Credential not found: cid',
+      );
+      final String seed = SeedVariants().seed;
+      expect(
+        SmartAccountCredentialException.notFound(seed).message,
+        'Credential not found: $seedWording',
+      );
+      expect(
+        SmartAccountCredentialException.notFound(
+          'dGVzdC1jcmVkZW50aWFs',
+        ).message,
+        'Credential not found: dGVzdC1jcmVkZW50aWFs',
       );
       expect(
         SmartAccountCredentialException.alreadyExists('cid'),
