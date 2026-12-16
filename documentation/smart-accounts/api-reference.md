@@ -451,15 +451,15 @@ Connects to a wallet of a passkey. [What a connect checks](trust-and-deployment.
 
 | `OZConnectWalletOptions` | Behavior |
 |---|---|
-| Default | Restores the stored session. Returns `null` when there is none. |
-| `prompt: true` | Restores the stored session; without one, prompts for a passkey. |
+| Default | Restores the stored session. Returns `null` when none restores. |
+| `prompt: true` | Restores the stored session; when none restores, prompts for a passkey. |
 | `fresh: true` | Skips the session and prompts for a passkey. |
 | `credentialId` | Connects this passkey. It prompts unless this device approved the passkey's wallet or added the passkey to it; with `fresh: true` it always prompts. |
 | `credentialId` and `contractId` | Connects this passkey to the named contract, which must be an address derived from the passkey or the wallet of its stored credential. |
 
 The wallet is the named contract, else the wallet of the passkey's stored credential, else the one address derived from the passkey for the configured deployer or an `acceptedDeployers` entry that holds a contract. Several such addresses return `OZConnectWalletAmbiguous` without connecting.
 
-A session restore connects only when this device approved the session's wallet or added the session's passkey to it. It ends a session that expired or has neither approval, and one whose wallet is gone or refused with 2005, 2006, or 2007. Ending a session clears it and ends a connection made with it. The restore then emits `OZSmartAccountEventSessionExpired` for an expired session and `OZSmartAccountEventWalletDisconnected` for an ended connection, and returns `null`, or prompts with `prompt: true`.
+A session restore connects only when this device approved the session's wallet or added the session's passkey to it. A session with neither approval stays stored, even when it has expired, and the restore makes no network request. Otherwise it ends a session that expired, and one whose wallet is gone or refused with 2005, 2006, or 2007. Ending a session clears it; either way the restore ends a connection made with it. The restore then emits `OZSmartAccountEventSessionExpired` for an expired session it ends and `OZSmartAccountEventWalletDisconnected` for an ended connection, and returns `null`, or prompts with `prompt: true`.
 
 A successful connect stores this device's approval in the passkey's credential, saves the session, then connects and emits `OZSmartAccountEventWalletConnected`. When the passkey's credential holds the approval of another wallet, the kit keeps that credential, connects, clears the stored session, and saves none.
 
@@ -1717,7 +1717,7 @@ Every event extends `sealed class OZSmartAccountEvent` and has `String get event
 | `OZSmartAccountEventWalletDisconnected` | `contractId` | `disconnect`, `clearAll`, a refusal with 2005, 2006, or 2007, or a session restore ends a connection. |
 | `OZSmartAccountEventCredentialCreated` | `credential` | `createWallet` or `addNewPasskeySigner` stores a new credential. |
 | `OZSmartAccountEventCredentialDeleted` | `credentialId` | `deleteCredential` deletes a credential. |
-| `OZSmartAccountEventSessionExpired` | `contractId`, `credentialId` | A session restore ends an expired session. It needs a storage adapter that returns expired sessions, as the built-in ones do. |
+| `OZSmartAccountEventSessionExpired` | `contractId`, `credentialId` | A session restore ends the expired session of an approved wallet. It needs a storage adapter that returns expired sessions, as the built-in ones do. |
 | `OZSmartAccountEventCredentialSyncFailed` | `credentialId`, `error`, `stackTrace` | `sync` fails after reading the credential; `sync` then throws `error`. |
 | `OZSmartAccountEventTransactionSigned` | `contractId`, `credentialId` | The connected passkey has signed every entry of a single-passkey call. `credentialId` is `null` when the simulation returned no entry. |
 | `OZSmartAccountEventTransactionSubmitted` | `hash`, `success` | The RPC accepted a wallet transaction, or the relayer answered with a hash; `success` is the relayer's answer. It says nothing about the on-chain result. |
@@ -2008,7 +2008,7 @@ Stores the credentials and the one session. A custom adapter follows these rules
 
 - `save` inserts or replaces; `delete` of a missing credential does nothing; `update` of a missing credential throws `SmartAccountCredentialNotFound`.
 - Store and return every field of `OZStoredCredential` unchanged. `deploymentStatus`, `contextRuleId`, and `birthWasmHash` record the approvals of this device, which let a connect skip the creation check; only your app may write them ([Storage holds the approvals](trust-and-deployment.md#storage-holds-the-approvals)).
-- `getSession` returns an expired session too; the kit ends it and emits `OZSmartAccountEventSessionExpired`.
+- `getSession` returns an expired session too; the restore handles it as [`connectWallet`](#connectwallet) describes.
 - A stored entry that cannot be decoded throws `SmartAccountStorageReadFailed` (8001) from the reads.
 - Calls from one isolate may overlap; serialize them where the store needs it.
 

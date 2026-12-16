@@ -453,7 +453,7 @@ class OZConnectWalletOptions {
 | `fresh: true` | Skip session, always WebAuthn | Non-null on success |
 | `credentialId` [+ `contractId`] | Direct connect, skip session; WebAuthn unless this device approved the wallet or added the passkey to it, and always when `fresh: true` is set. A `contractId` that is neither derived from the passkey nor the wallet of its stored credential throws `SmartAccountWalletProvenanceUnverified` (2006, `notDerivedAddress`) before any request | `OZConnectWalletConnected` on success with a `contractId` or a stored credential that names the wallet; with `credentialId` alone, `OZConnectWalletAmbiguous` when several derived addresses hold a wallet; throws `SmartAccountWalletNotFound` if no contract exists on-chain |
 
-When `credentialId` (or `contractId`) is supplied the method takes the direct path; when neither is set and `fresh` is false it attempts silent restore, returning `null` when no valid session exists and `prompt` is false.
+When `credentialId` (or `contractId`) is supplied the method takes the direct path; when neither is set and `fresh` is false it attempts silent restore, returning `null` when no session restores and `prompt` is false.
 
 RPC lookup failures propagate unchanged, including JSON-RPC error responses; an RPC failure during session restore keeps the stored session for retry. A `contractId` that is not a contract address throws `SmartAccountInvalidAddress` (7001).
 
@@ -482,7 +482,7 @@ final class OZConnectWalletAmbiguous extends OZConnectWalletResult {
 
 ### Phase 1: silent restore at app launch
 
-A restore connects only when this device approved the session's wallet or added the session's passkey to it; it still checks code and context rule. The restore ends the session when it has expired or neither holds, before any network read. It also ends it when the wallet is refused with 2005, 2006 or 2007, or is gone (2003). Ending the session clears it and ends a connection made with the session's credential and contract. It emits `OZSmartAccountEventSessionExpired` for an expired session, then `OZSmartAccountEventWalletDisconnected` for an ended connection. Nothing is cleared or emitted when the connection changed after the restore began, or when the stored session was replaced before the restore read it a second time. Phase 1 then returns `null`, and Phase 2 goes on to WebAuthn. A failed clear throws the storage error, keeps the connection and emits no event; a failed request throws and keeps the session.
+A restore connects only when this device approved the session's wallet or added the session's passkey to it; it still checks code and context rule. When neither holds, the session stays stored, even when it has expired, and the restore makes no network read. Otherwise it ends the session when it has expired, and when the wallet is refused with 2005, 2006 or 2007, or is gone (2003). Ending the session clears it; either way the restore ends a connection made with the session's credential and contract. It emits `OZSmartAccountEventSessionExpired` for an expired session it ends, then `OZSmartAccountEventWalletDisconnected` for an ended connection. Nothing is cleared or emitted when the connection changed after the restore began, or when the stored session was replaced before the restore read it a second time. Phase 1 then returns `null`, and Phase 2 goes on to WebAuthn. A failed clear throws the storage error, keeps the connection and emits no event; a failed request throws and keeps the session.
 
 ```dart
 // From the section Direct construction (primary path): config (OZSmartAccountConfig)
@@ -491,7 +491,7 @@ final kit = OZSmartAccountKit.create(config: config);
 final restored = await kit.walletOperations.connectWallet();
 switch (restored) {
   case null:
-    // No saved session — show a Connect button.
+    // Nothing restored: show a Connect button.
     break;
   case OZConnectWalletConnected(:final contractId):
     print('Reconnected to $contractId');

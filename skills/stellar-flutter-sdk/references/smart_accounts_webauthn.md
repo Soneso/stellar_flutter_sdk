@@ -850,9 +850,9 @@ Contracts to satisfy:
   complete; serialise read-modify-write sequences.
 - **Expired-session read**: `getSession()` returns the stored session, an
   expired one included, and never clears it on read. A session restore clears
-  an expired session, ends a connection made with it and emits the events; an
-  adapter that returns null for an expired session leaves that connection in
-  place and emits no event.
+  an expired session of a verified wallet, ends a connection made with it and
+  emits the events; an adapter that returns null for an expired session leaves
+  that connection in place and emits no event.
 - **Every field persisted**: store every field of `OZStoredCredential`,
   `contextRuleId`, `birthWasmHash` and the statuses `deployed` and `occupied`
   included. These fields record whether this device verified the wallet's

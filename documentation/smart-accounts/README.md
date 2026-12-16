@@ -140,7 +140,7 @@ Future<void> sendXlm(OZSmartAccountKit kit, String recipient) async {
 
 ### Reconnect when the app starts
 
-A passkey connect stores a session, so the next app start can restore the connection without a passkey prompt. A connect with a passkey that this device approved for another wallet stores none. Sessions last 7 days by default (`sessionExpiryMs`). Reconnect in two phases. At app start, restore the session silently. When there is none, show a Connect button that asks for the passkey:
+A passkey connect stores a session, so the next app start can restore the connection without a passkey prompt. A connect with a passkey that this device approved for another wallet stores none. Sessions last 7 days by default (`sessionExpiryMs`). Reconnect in two phases. At app start, restore the session silently. When nothing restores, show a Connect button that asks for the passkey:
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
@@ -180,7 +180,7 @@ Future<String> connect(
 }
 ```
 
-The silent restore returns `null` when no valid session exists or the session's wallet fails a check. Phase 2 throws when the wallet fails a check; [Connect errors](trust-and-deployment.md#connect-errors) explains each error. To ask for the passkey even when a session exists, for example before a sensitive operation, pass `OZConnectWalletOptions(fresh: true)`.
+The silent restore returns `null` when no valid session exists, when this device has not approved the session's wallet, or when that wallet fails a check. When this device has not approved the wallet, the session stays stored. Phase 2 throws when the wallet fails a check; [Connect errors](trust-and-deployment.md#connect-errors) explains each error. To ask for the passkey even when a session exists, for example before a sensitive operation, pass `OZConnectWalletOptions(fresh: true)`.
 
 `kit.disconnect()` ends the connection and clears the stored session; the credentials stay for the next connect.
 
