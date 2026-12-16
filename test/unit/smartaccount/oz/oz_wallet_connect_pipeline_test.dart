@@ -32,6 +32,7 @@ void main() {
       'instance read',
       'refused restore',
       'connected event',
+      'unapproved record read',
     ]) {
       test(stage, () async {
         final token = dio.CancelToken();
@@ -60,10 +61,20 @@ void main() {
             connectedAt: 0,
             expiresAt: 1,
           );
+          credentials.inject(
+            wallet.approvedRecord().copyWith(
+              credentialId: 'previous',
+              contractId: _contractA,
+            ),
+          );
           await storage.saveSession(previous);
           kit.events.on<OZSmartAccountEventSessionExpired>(
             (_) => token.cancel(),
           );
+          options = const OZConnectWalletOptions();
+        } else if (stage == 'unapproved record read') {
+          // The session of `previous` has no record.
+          credentials.onGetCredential = token.cancel;
           options = const OZConnectWalletOptions();
         } else if (stage == 'session read') {
           await storage.clearSession();
@@ -514,6 +525,12 @@ void main() {
           provider.authenticateCalls,
           hasLength(restore == 'unapproved' ? 1 : 2),
         );
+        final replaced = (await storage.getSession())!;
+        expect(
+          replaced.expiresAt - replaced.connectedAt,
+          kit.config.sessionExpiryMs,
+          reason: restore,
+        );
       }
     });
 
@@ -833,7 +850,19 @@ void main() {
 
     test('an expired session is cleared before the expiry event', () async {
       final sessions = RecordingSessionStorage();
-      kit = wallet.kit(rpc: rpc, storage: sessions);
+      kit = wallet.kit(
+        rpc: rpc,
+        storage: sessions,
+        credentialManager: credentials,
+      );
+      // A pending addition marker.
+      credentials.inject(
+        wallet.approvedRecord().copyWith(
+          deploymentStatus: OZCredentialDeploymentStatus.pending,
+          contextRuleId: 1,
+          setContextRuleId: true,
+        ),
+      );
       await sessions.saveSession(
         OZStoredSession(
           credentialId: wallet.credentialIdB64,
@@ -867,41 +896,64 @@ void main() {
     });
 
     test(
-      'a restore with an unapproved record clears the session before any read',
+      'a restore with an unapproved record keeps the session without network reads',
       () async {
         credentials.inject(
           wallet.approvedRecord().copyWith(
             deploymentStatus: OZCredentialDeploymentStatus.pending,
           ),
         );
-        await storage.saveSession(
-          OZStoredSession(
+        for (final expired in [false, true]) {
+          final session = OZStoredSession(
             credentialId: wallet.credentialIdB64,
             contractId: wallet.contractId,
             connectedAt: 1,
-            expiresAt: 9999999999999,
-          ),
-        );
-        kit.setConnected(
-          credentialId: wallet.credentialIdB64,
-          contractId: wallet.contractId,
-        );
-        final events = <OZSmartAccountEvent>[];
-        kit.events.addListener(events.add);
+            expiresAt: expired ? 2 : 9999999999999,
+          );
+          await storage.saveSession(session);
+          kit.setConnected(
+            credentialId: wallet.credentialIdB64,
+            contractId: wallet.contractId,
+          );
+          final events = <OZSmartAccountEvent>[];
+          kit.events.addListener(events.add);
 
-        expect(await OZWalletOperations(kit).connectWallet(), isNull);
-        expect(await storage.getSession(), isNull);
-        expect(rpc.ledgerEntriesCalls, isEmpty);
-        expect(kit.isConnected, isFalse);
-        expect(events, [
-          isA<OZSmartAccountEventWalletDisconnected>().having(
-            (e) => e.contractId,
-            'contractId',
-            wallet.contractId,
-          ),
-        ]);
+          expect(await OZWalletOperations(kit).connectWallet(), isNull);
+          expect(await OZWalletOperations(kit).connectWallet(), isNull);
+          expect(await storage.getSession(), session, reason: '$expired');
+          expect(rpc.ledgerEntriesCalls, isEmpty);
+          expect(kit.isConnected, isFalse);
+          expect(events, [
+            isA<OZSmartAccountEventWalletDisconnected>().having(
+              (e) => e.contractId,
+              'contractId',
+              wallet.contractId,
+            ),
+          ], reason: '$expired');
+        }
       },
     );
+
+    test('a kept session names the wallet a prompt cannot find', () async {
+      // The session of `previous` has no record.
+      await connectPrevious(kit, contractId: _contractA);
+      provider.authenticateResponses.add(wallet.assertion());
+      rpc.ledgerEntriesResponses.add(noLedgerEntries());
+
+      await expectLater(
+        connect(byCredential: false),
+        throwsA(isA<SmartAccountWalletNotFound>()),
+      );
+      final kept = (await storage.getSession())!;
+      rpc.getContractDataResponses.add(
+        walletInstanceLedgerEntries(kept.contractId).entries!.single,
+      );
+      await OZWalletOperations(kit).connectToContract(kept.contractId);
+
+      expect(await storage.getSession(), isNull);
+      expect(kit.contractId, _contractA);
+      expect(kit.credentialId, isNull);
+    });
 
     test(
       'a refused restore ends the connection, clears the session and returns null',
@@ -1112,19 +1164,33 @@ void main() {
           'newer connection of another passkey',
           'newer connection with an equal session',
           'replaced session',
+          'newer connection during the unapproved credential-record read',
         ]) {
+          final unapproved = race.endsWith('record read');
           final sessions = RecordingSessionStorage();
           kit = wallet.kit(
             rpc: rpc,
             storage: sessions,
             credentialManager: credentials,
           );
-          credentials.inject(wallet.approvedRecord());
+          credentials.inject(
+            wallet.approvedRecord().copyWith(
+              deploymentStatus: unapproved
+                  ? OZCredentialDeploymentStatus.pending
+                  : null,
+            ),
+          );
           await sessions.saveSession(restored);
           kit.setConnected(
             credentialId: wallet.credentialIdB64,
             contractId: wallet.contractId,
           );
+          if (unapproved) {
+            credentials.onGetCredential = () => kit.setConnected(
+              credentialId: wallet.credentialIdB64,
+              contractId: wallet.contractId,
+            );
+          }
           final disconnected = <OZSmartAccountEventWalletDisconnected>[];
           kit.events.on<OZSmartAccountEventWalletDisconnected>(
             disconnected.add,
@@ -1173,7 +1239,9 @@ void main() {
           );
           expect(
             await sessions.getSession(),
-            race == 'newer connection with an equal session' ? restored : newer,
+            race == 'newer connection with an equal session' || unapproved
+                ? restored
+                : newer,
             reason: race,
           );
         }

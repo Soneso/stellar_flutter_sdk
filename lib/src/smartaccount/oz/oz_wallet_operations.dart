@@ -731,8 +731,11 @@ class OZWalletOperations {
   /// stays, and the connect then saves no session.
   ///
   /// A session restore connects only with an approval or an addition marker
-  /// of this device. A session that expired or lacks both, and a restore
-  /// refused as below or whose wallet is gone, end the session: it is
+  /// of this device. A session that lacks both stays stored, expired or not,
+  /// and the restore makes no network read: a connection with its credential
+  /// and contract ends, then [OZSmartAccountEventWalletDisconnected] is
+  /// emitted. An expired session with either, and a restore refused as below
+  /// or whose wallet is gone, end the session: it is
   /// cleared, a connection with its credential and contract ends, then
   /// [OZSmartAccountEventSessionExpired] is emitted for an expired session
   /// and [OZSmartAccountEventWalletDisconnected] when the connection ended.
@@ -1279,9 +1282,13 @@ class OZWalletOperations {
 
   // Private: passkey connect
 
-  /// Restores the stored session. Returns `null` when there is none, and
-  /// after [_endStaleSession] for a session that expired, that lacks this
-  /// device's approval or addition marker, or whose connect was refused with
+  /// Restores the stored session. Returns `null` when there is none. A
+  /// session that lacks this device's approval or addition marker stays
+  /// stored, expired or not; a connection with its credential and contract
+  /// that has not changed since the restore began ends with
+  /// [OZSmartAccountEventWalletDisconnected], then `null` is returned. Returns
+  /// `null` after [_endStaleSession] for an expired session that has either,
+  /// or one whose connect was refused with
   /// [SmartAccountWalletProvenanceUnverified],
   /// [SmartAccountWalletOwnershipUnverified],
   /// [SmartAccountWalletCodeNotAccepted] or [SmartAccountWalletNotFound].
@@ -1292,18 +1299,28 @@ class OZWalletOperations {
     final generation = _kit.connectionGeneration;
     final session = await _kit.getStorage().getSession();
     if (session == null) return null;
-    if (session.isExpired) {
-      await _endStaleSession(session, generation, cancelToken, expired: true);
-      return null;
-    }
 
     final record = await _credentialManager.getCredential(session.credentialId);
     // Without an approval or an addition marker a restore would need the
-    // passkey prompt, which only `prompt` allows.
+    // passkey prompt, which only `prompt` allows. The session stays: it may be
+    // the only stored copy of the wallet's address.
     if (record == null ||
         record.contractId != session.contractId ||
         !(ozIsApproved(record) || ozIsAdditionMarker(record))) {
-      await _endStaleSession(session, generation, cancelToken);
+      ozCheckCancellation(cancelToken);
+      if (await _kit.endConnectionIf(
+        generation: generation,
+        credentialId: session.credentialId,
+        contractId: session.contractId,
+      )) {
+        _kit.events.emit(
+          OZSmartAccountEventWalletDisconnected(contractId: session.contractId),
+        );
+      }
+      return null;
+    }
+    if (session.isExpired) {
+      await _endStaleSession(session, generation, cancelToken, expired: true);
       return null;
     }
     try {

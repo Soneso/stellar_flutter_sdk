@@ -344,6 +344,7 @@ class StubCredentialManager implements OZWalletCredentialManagerInterface {
 
   Object? createPendingError;
   Object? getCredentialError;
+  void Function()? onGetCredential;
   Object? saveRecordError;
 
   /// Thrown by `saveRecord` for a write that [recordedOutcomes] records.
@@ -364,6 +365,7 @@ class StubCredentialManager implements OZWalletCredentialManagerInterface {
 
   @override
   Future<OZStoredCredential?> getCredential(String credentialId) async {
+    onGetCredential?.call();
     if (getCredentialError != null) throw getCredentialError!;
     return _store[credentialId];
   }

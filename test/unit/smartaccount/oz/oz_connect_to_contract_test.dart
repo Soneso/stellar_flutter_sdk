@@ -566,18 +566,19 @@ void main() {
       );
 
       test(
-        'session restore of A without an approval removes stored session of A before any read',
+        'session restore of A without an approval keeps stored session of A without network reads',
         () async {
           final soroban = MockSorobanServer();
           final storage = OZInMemoryStorageAdapter();
-          await storage.saveSession(sessionFor(_contractA));
+          final session = sessionFor(_contractA);
+          await storage.saveSession(session);
           final kit = buildRealKit(soroban, storage);
           final restored = await kit.walletOperations.connectWallet(
             options: const OZConnectWalletOptions(prompt: false),
           );
           expect(restored, isNull);
           expect(kit.isConnected, isFalse);
-          expect(await storage.getSession(), isNull);
+          expect(await storage.getSession(), session);
           expect(soroban.ledgerEntriesCalls, isEmpty);
           await kit.close();
         },

@@ -86,6 +86,13 @@ OZSmartAccountKit _kitWithMockClients({
 class _RecordingStorage extends OZInMemoryStorageAdapter {
   int clearSessionCalls = 0;
   Future<void> Function()? onClear;
+  Object? getError;
+
+  @override
+  Future<OZStoredCredential?> get(String credentialId) async {
+    if (getError != null) throw getError!;
+    return super.get(credentialId);
+  }
 
   @override
   Future<void> clearSession() async {
@@ -94,6 +101,17 @@ class _RecordingStorage extends OZInMemoryStorageAdapter {
     await onClear?.call();
   }
 }
+
+/// Stores this device's approval of [_validContractId] for [_credentialIdB64].
+Future<void> _saveApproval(OZStorageAdapter storage) => storage.save(
+  OZStoredCredential(
+    credentialId: _credentialIdB64,
+    publicKey: Uint8List(65),
+    contractId: _validContractId,
+    deploymentStatus: OZCredentialDeploymentStatus.deployed,
+    birthWasmHash: _validWasmHash,
+  ),
+);
 
 /// Stub [OZExternalWalletAdapter] for accessor tests. Every operational method raises so accidental invocation surfaces as a test failure.
 class _StubExternalWallet extends OZExternalWalletAdapter {
@@ -503,6 +521,7 @@ void main() {
       final kit = OZSmartAccountKit.create(
         config: _validConfig(storage: storage),
       );
+      await _saveApproval(storage);
       await kit.setConnectedState(
         credentialId: _credentialIdB64,
         contractId: _validContractId,
@@ -535,6 +554,7 @@ void main() {
         final kit = OZSmartAccountKit.create(
           config: _validConfig(storage: storage),
         );
+        await _saveApproval(storage);
         await kit.setConnectedState(
           credentialId: _credentialIdB64,
           contractId: _validContractId,
@@ -562,6 +582,44 @@ void main() {
         expect(disconnected, isEmpty);
       },
     );
+
+    test('a restore of an expired session whose record cannot be read, or '
+        'whose credential ID is malformed, throws and keeps session and '
+        'connection', () async {
+      for (final malformed in [false, true]) {
+        final storage = _RecordingStorage()
+          ..getError = Exception('storage backend unavailable');
+        final kit = OZSmartAccountKit.create(
+          config: _validConfig(storage: storage),
+        );
+        final credentialId = malformed ? 'not base64!' : _credentialIdB64;
+        await kit.setConnectedState(
+          credentialId: credentialId,
+          contractId: _validContractId,
+        );
+        final session = OZStoredSession(
+          credentialId: credentialId,
+          contractId: _validContractId,
+          connectedAt: 0,
+          expiresAt: 1,
+        );
+        await storage.saveSession(session);
+        final events = <OZSmartAccountEvent>[];
+        kit.events.addListener(events.add);
+
+        await expectLater(
+          kit.walletOperations.connectWallet(),
+          throwsA(
+            malformed
+                ? isA<SmartAccountInvalidInput>()
+                : isA<SmartAccountStorageReadFailed>(),
+          ),
+        );
+        expect(kit.contractId, _validContractId);
+        expect(await storage.getSession(), session);
+        expect(events, isEmpty);
+      }
+    });
 
     test('disconnect_whenNotConnected_doesNotEmitEvent', () async {
       final kit = OZSmartAccountKit.create(config: _validConfig());
