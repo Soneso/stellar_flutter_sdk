@@ -291,6 +291,7 @@ class OZCreateWalletResult {
   final OZFundWalletResult? fundResult;             // set with autoSubmit + autoFund
   final String? transactionHash;      // null unless autoSubmit succeeded
   final String? nickname;
+  final SmartAccountStorageException? sessionSaveError; // failed session save after autoSubmit; see Failures
 }
 ```
 
@@ -389,6 +390,7 @@ class OZDeployPendingResult {
   final OZRelayerDeploymentPayload? relayerPayload; // as in OZCreateWalletResult
   final OZFundWalletResult? fundResult;             // set with autoSubmit + autoFund
   final String? transactionHash; // null when autoSubmit was false
+  final SmartAccountStorageException? sessionSaveError; // as in OZCreateWalletResult
 }
 
 Future<OZDeployPendingResult> deployPendingCredential({
@@ -408,7 +410,7 @@ The credential must already exist in storage, `pending` or `failed`, with a `pub
 
 Throws `WebAuthnException`, `SmartAccountValidationException`, `SmartAccountTransactionException`, `SmartAccountCredentialException`, or `SmartAccountStorageException` subtypes. A canceled `cancelToken` replaces any of these with `SmartAccountTransactionSubmissionFailed` (5003). See [Error Handling](#error-handling). With `autoSubmit: true`, the relayer or the RPC must return the hash of the transaction it submits. For a fee bump, that is the fee-bump hash, not the inner one. When the network does not confirm a transaction under the returned hash within the polling time, both methods throw `SmartAccountTransactionTimeout` (5004). The confirmed transaction must have the returned hash and contain the wallet creation the call built, exactly once. Otherwise both methods throw `SmartAccountTransactionSubmissionFailed` (5003), as they do at once for a missing or empty hash. The credential's status after these errors follows the Lifecycle under [Credential Management](#credential-management). With the default deployer or a `deployerSigner` and no relayer route, both methods throw 5003 before the passkey prompt or the build, as described under [Create, deploy, and fund on testnet](#create-deploy-and-fund-on-testnet).
 
-With `autoSubmit: true`, both methods connect the kit to the new wallet once the network confirms the wallet creation, then emit `OZSmartAccountEventWalletConnected` and save the session. An error before the connect, including a failed confirmation check, leaves the kit's previous connection and session as they were. A failed session save, or a failed funding, keeps the kit connected to the new wallet. The exception is a wallet whose code is not in `acceptedWasmHashes`: automatic funding then throws `SmartAccountWalletCodeNotAccepted`, disconnects the kit from that wallet, and removes its stored session. When the app cancels the call before this code check, the check does not run and a connection the call has made stays.
+With `autoSubmit: true`, both methods connect the kit to the new wallet once the network confirms the wallet creation, then emit `OZSmartAccountEventWalletConnected` and save the session. An error before the connect, including a failed confirmation check, leaves the kit's previous connection and session as they were. When the session save throws `SmartAccountStorageWriteFailed` (8002), the call still returns, funds with `autoFund`, and puts the error in `sessionSaveError`. The wallet is connected and usable in this process, but the next app start may not restore it. A failed funding keeps the kit connected to the new wallet. The exception is a wallet whose code is not in `acceptedWasmHashes`: automatic funding then throws `SmartAccountWalletCodeNotAccepted`, disconnects the kit from that wallet, and removes its stored session. When the app cancels the call before this code check, the check does not run and a connection the call has made stays.
 
 A catch for `SmartAccountTransactionSubmissionFailed` receives it; `cancelToken.isCancelled` tells it apart from a failed submission.
 

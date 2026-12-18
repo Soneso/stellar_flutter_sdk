@@ -153,7 +153,7 @@ The indexer and relayer clients report a canceled request in their own way: see 
 
 | Outcome | Call | Stored credential | Kit connection |
 |---|---|---|---|
-| The network confirms a successful transaction that contains this wallet creation exactly once, under the returned hash or the hash of its inner transaction | Returns | `deployed` with `birthWasmHash`: this device approved the wallet | Connected to the new wallet, `OZSmartAccountEventWalletConnected` emitted, session saved |
+| The network confirms a successful transaction that contains this wallet creation exactly once, under the returned hash or the hash of its inner transaction | Returns | `deployed` with `birthWasmHash`: this device approved the wallet | Connected to the new wallet, `OZSmartAccountEventWalletConnected` emitted, session saved; after a failed save, its error in `sessionSaveError` |
 | The network confirms the creation, and the credential cannot be read again or saved | Throws `SmartAccountCredentialNotFound` (3001), `SmartAccountStorageReadFailed` (8001), or `SmartAccountStorageWriteFailed` (8002) | As before the confirmation | Unchanged |
 | The confirmed transaction is unavailable, has another hash, or does not contain the creation exactly once | Throws `SmartAccountTransactionSubmissionFailed` (5003) | `pending` with the hash | Unchanged |
 | No confirmation after 10 polls, 2 seconds apart | Throws `SmartAccountTransactionTimeout` (5004) | `pending` with the hash | Unchanged |
@@ -161,7 +161,7 @@ The indexer and relayer clients report a canceled request in their own way: see 
 | Building or signing the deployment fails, also with `autoSubmit: false` | Throws the error | `failed`, unless the address already holds a contract | Unchanged |
 | The send fails in transport, or no hash comes back | Throws 5003 | `pending` with the hash of the transaction a `deployerKeypair` signed; `failed` without one | Unchanged |
 
-On the failure rows the kit updates the credential on a best-effort basis: a failed write keeps the stored entry and does not replace the error. A failed session save after the connection throws the storage error; the kit stays connected. A canceled call keeps the credential and the connection as they are, apart from an update that had already started.
+On the failure rows the kit updates the credential on a best-effort basis: a failed write keeps the stored entry and does not replace the error. When the session save after the connection throws `SmartAccountStorageWriteFailed` (8002), the call still returns, funds with `autoFund`, and puts the error in `sessionSaveError`. The wallet is connected and usable in this process, but the next app start may not restore it. A canceled call keeps the credential and the connection as they are, apart from an update that had already started.
 
 ### Common errors
 
@@ -584,6 +584,7 @@ class OZCreateWalletResult {
   final OZFundWalletResult? fundResult;
   final String? transactionHash;
   final String? nickname;
+  final SmartAccountStorageException? sessionSaveError;
 }
 ```
 
@@ -597,6 +598,7 @@ class OZCreateWalletResult {
 | `fundResult` | The funding outcome with `autoSubmit` and `autoFund`; `null` otherwise. |
 | `transactionHash` | The deployment's hash with `autoSubmit`; `null` otherwise. |
 | `nickname` | The stored nickname. |
+| `sessionSaveError` | With `autoSubmit`, the `SmartAccountStorageWriteFailed` that the session save after the confirmed creation threw, unless the call was cancelled. A non-null value means the wallet is connected in this process but its session was not confirmed as saved, so the next app start may not restore it by itself. `null` when the session was saved and without `autoSubmit`. |
 
 #### OZDeployPendingResult
 
@@ -607,6 +609,7 @@ class OZDeployPendingResult {
   final OZRelayerDeploymentPayload? relayerPayload;
   final OZFundWalletResult? fundResult;
   final String? transactionHash;
+  final SmartAccountStorageException? sessionSaveError;
 }
 ```
 
