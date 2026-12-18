@@ -1841,7 +1841,7 @@ Why a connect could not verify a wallet's creation (2006). `bool isPermanent` is
 | `creationHashUnknown` | yes | No creation hash is stored and no indexer is configured. |
 | `creationHistoryUnavailable` | yes | Neither the RPC nor Horizon holds the creation transaction. |
 | `indexerMalformed` | no | The indexer answer is no valid schema-2 answer. |
-| `indexerReducerErrors` | no | The indexer answer reports reducer errors. |
+| `indexerReducerErrors` | no | The indexer reports reducer errors and does not list the wallet, without being behind. |
 | `indexerTargetIncomplete` | no | The indexer marks the wallet incomplete, or the wallet lies beyond the indexed ledgers. |
 | `indexerTargetDuplicate` | no | The indexer lists the wallet more than once. |
 | `indexerTargetMissing` | yes | A current indexer answer does not list the wallet. |
