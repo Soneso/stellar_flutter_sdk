@@ -175,7 +175,7 @@ The shared default deployer derives from a public seed. A deployer of your own g
 
 ## Submit transactions on mainnet
 
-The kit submits through the relayer when `relayerUrl` is set, and through the RPC otherwise. The default deployer and a `deployerSigner` never pay a transaction, so with them every deployment and wallet transaction needs a relayer. Only a `deployerKeypair` with its secret can pay through the RPC. Routes and their errors: [`OZSubmissionMethod`](api-reference.md#submission-method).
+The kit submits through the relayer when `relayerUrl` is set, and through the RPC otherwise. The default deployer and a `deployerSigner` never pay a transaction, so with them every deployment and wallet transaction needs a relayer. Only a `deployerKeypair` of your own with its secret can pay through the RPC. Routes and their errors: [`OZSubmissionMethod`](api-reference.md#submission-method).
 
 The smart-account demo app and the relayer proxy it uses work only with testnet. On mainnet, your app needs its own relayer, or a `deployerKeypair` that pays. One relayer option is your own proxy in front of `https://channels.openzeppelin.com`, the mainnet endpoint of OpenZeppelin's managed [Channels service](https://docs.openzeppelin.com/relayer/1.10.x/guides/stellar-channels-guide); the service pays the fees. The proxy keeps the Channels API key on your server and applies your own allowlists and rate limits; the kit's [reference proxy](https://github.com/stellar/smart-account-kit/tree/main/relayer-proxy) shows this pattern on testnet. Another option is a self-hosted OpenZeppelin Relayer with the [Channels plugin](https://docs.openzeppelin.com/relayer/plugins/channels), where a funded account of yours pays the fees.
 

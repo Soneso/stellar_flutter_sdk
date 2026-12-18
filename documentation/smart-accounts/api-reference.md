@@ -593,7 +593,7 @@ class OZCreateWalletResult {
 | `credentialId` | Base64URL credential ID, without padding. |
 | `contractId` | Address of the new wallet. |
 | `publicKey` | The passkey's 65-byte uncompressed P-256 key. |
-| `signedTransactionXdr` | The deployment signed by a `deployerKeypair`, as base64 envelope XDR; `null` otherwise. |
+| `signedTransactionXdr` | The deployment signed by your own `deployerKeypair`, as base64 envelope XDR; `null` otherwise. |
 | `relayerPayload` | The deployment for the relayer's `send` with the shared default deployer or a `deployerSigner`; `null` otherwise. Exactly one of the two is set. |
 | `fundResult` | The funding outcome with `autoSubmit` and `autoFund`; `null` otherwise. |
 | `transactionHash` | The deployment's hash with `autoSubmit`; `null` otherwise. |

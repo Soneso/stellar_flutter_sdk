@@ -503,7 +503,7 @@ The kit chooses the context rule for each call from the signers that sign. When 
 
 ## Deploy a wallet later
 
-`createWallet(autoSubmit: false)` creates the passkey and builds the deployment without sending it. The result carries the deployment: `relayerPayload` for the default deployer and a `deployerSigner`, `signedTransactionXdr` for a `deployerKeypair`. Submit it yourself, or let the kit build and send a new deployment with `deployPendingCredential`. The same call retries a deployment that failed:
+`createWallet(autoSubmit: false)` creates the passkey and builds the deployment without sending it. The result carries the deployment: `relayerPayload` for the default deployer and a `deployerSigner`, `signedTransactionXdr` for a `deployerKeypair` of your own. Submit it yourself, or let the kit build and send a new deployment with `deployPendingCredential`. The same call retries a deployment that failed:
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';

@@ -232,7 +232,7 @@ A typical setup involves 3-5 deployed contracts: the smart account (one per user
 The deployer is the Stellar account that creates the smart-account contract on-chain. It has two roles during deployment:
 
 1. **Address derivation**: The credential ID is hashed (SHA-256) to produce a salt, and the contract address is derived from the deployer's public key, the salt, and the network passphrase. The same passkey and deployer always produce the same contract address.
-2. **Signing**: The deployer authorizes the wallet creation. The default deployer and a deployer behind `deployerSigner` sign only that authorization entry; a `deployerKeypair` with its secret is the source account of the deployment transaction and authorizes the creation by signing that transaction.
+2. **Signing**: The deployer authorizes the wallet creation. The default deployer and a deployer behind `deployerSigner` sign only that authorization entry; a `deployerKeypair` of your own with its secret is the source account of the deployment transaction and authorizes the creation by signing that transaction.
 
 After deployment, the deployer has no privileges over the contract. It cannot move funds, change signers, or modify policies. Only the configured signers can authorize operations.
 
@@ -325,7 +325,7 @@ User (biometric) --> Passkey --> SDK --> Smart Account Contract --> Verifier Con
 4. The public key and credential ID are passed from the platform's WebAuthn API into the SDK by the `WebAuthnProvider` implementation.
 5. The SDK computes the deterministic contract address: it hashes the credential ID (SHA-256) to produce a salt, then derives the address from the deployer's public key, the salt, and the network passphrase.
 6. A deployment transaction is built that creates the smart-account contract on-chain. The contract is initialized with a default context rule (id `0`) containing the passkey as its sole signer, and the deploy-time policies if any.
-7. The deployer signs the deployment. With the default deployer or a `deployerSigner`, the relayer submits it; the transaction of a `deployerKeypair` goes to Soroban RPC or through a relayer for fee sponsoring.
+7. The deployer signs the deployment. With the default deployer or a `deployerSigner`, the relayer submits it; the transaction of your own `deployerKeypair` goes to Soroban RPC or through a relayer for fee sponsoring.
 8. The SDK waits until the network confirms this wallet creation. It then connects the kit to the new wallet and saves the session.
 9. The smart-account contract is live on Stellar at the derived address. It can receive tokens and authorize transactions.
 
@@ -340,7 +340,7 @@ Because smart accounts are contracts, not traditional accounts, they interact wi
 3. It simulates the transaction to determine what authorization entries are needed.
 4. The SDK chooses the context rule, and the operating system shows a biometric prompt. The passkey signs a digest of the authorization entry and the chosen rule ids (not the transaction itself, but the specific on-chain authorization payload).
 5. The signed authorization entry is assembled into the transaction.
-6. The transaction is submitted through the relayer when one is configured, otherwise directly to Soroban RPC with the `deployerKeypair` as fee payer.
+6. The transaction is submitted through the relayer when one is configured, otherwise directly to Soroban RPC with your own `deployerKeypair` as fee payer.
 7. On-chain, Soroban calls the smart-account contract's `__check_auth` function. It verifies the passkey signature through the verifier contract and evaluates the policies of the named context rule (spending limits, thresholds).
 8. If verification passes and all policies are satisfied, the transfer executes.
 
