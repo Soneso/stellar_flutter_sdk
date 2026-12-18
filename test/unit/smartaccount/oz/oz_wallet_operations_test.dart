@@ -34,7 +34,8 @@ OZSmartAccountConfig _configWithoutProvider({String? indexerUrl}) {
 }
 
 void main() {
-  test('deployment result equality includes carriers and funding outcomes', () {
+  test('deployment result equality includes carriers, funding outcomes and '
+      'session save errors', () {
     final payload = OZRelayerDeploymentPayload(func: 'func', auth: ['auth']);
     final samePayload = OZRelayerDeploymentPayload(
       func: 'func',
@@ -79,13 +80,15 @@ void main() {
     Object result(
       bool retry,
       OZRelayerDeploymentPayload? carrier,
-      OZFundWalletResult? funding,
-    ) => retry
+      OZFundWalletResult? funding, [
+      SmartAccountStorageException? saveError,
+    ]) => retry
         ? OZDeployPendingResult(
             contractId: 'contract',
             signedTransactionXdr: carrier == null ? 'xdr' : null,
             relayerPayload: carrier,
             fundResult: funding,
+            sessionSaveError: saveError,
           )
         : OZCreateWalletResult(
             credentialId: 'credential',
@@ -94,24 +97,48 @@ void main() {
             signedTransactionXdr: carrier == null ? 'xdr' : null,
             relayerPayload: carrier,
             fundResult: funding,
+            sessionSaveError: saveError,
           );
+    final saveError = SmartAccountStorageException.writeFailed('session');
     for (final retry in [false, true]) {
-      final a = result(retry, payload, fund);
-      final b = result(retry, samePayload, sameFund);
+      final a = result(retry, payload, fund, saveError);
+      final b = result(
+        retry,
+        samePayload,
+        sameFund,
+        SmartAccountStorageException.writeFailed('session'),
+      );
       expect(a, b);
       expect(a.hashCode, b.hashCode);
       for (final other in [
-        result(retry, null, fund),
-        result(retry, payload, null),
+        result(retry, null, fund, saveError),
+        result(retry, payload, null, saveError),
         result(
           retry,
           OZRelayerDeploymentPayload(func: 'other', auth: ['auth']),
           fund,
+          saveError,
         ),
         result(
           retry,
           OZRelayerDeploymentPayload(func: 'func', auth: ['other']),
           fund,
+          saveError,
+        ),
+        result(retry, payload, fund),
+        result(
+          retry,
+          payload,
+          fund,
+          SmartAccountStorageException.writeFailed('other'),
+        ),
+        result(
+          retry,
+          payload,
+          fund,
+          const SmartAccountStorageReadFailed(
+            'Storage write failed for key: session',
+          ),
         ),
       ]) {
         expect(a, isNot(other));

@@ -371,8 +371,11 @@ void _expectDeploymentFailure(
   expect(credential.deploymentError, reason);
 }
 
+/// Throws [error] from `saveSession` before it writes.
 class _FailingSessionStorage extends OZInMemoryStorageAdapter {
-  final error = StateError('session write failed');
+  _FailingSessionStorage(this.error);
+
+  final Object error;
 
   @override
   Future<void> saveSession(OZStoredSession session) async => throw error;
@@ -1264,6 +1267,47 @@ void main() {
         );
       });
 
+      test('${method}_cancelledSessionSave_skipsFunding', () async {
+        final storageCancel = dio.DioException.requestCancelled(
+          requestOptions: dio.RequestOptions(path: '/session'),
+          reason: 'storage cancelled',
+        );
+        // The save throws the token's cancellation, wraps a cancellation into
+        // a write failure with or without the token cancelled, or returns
+        // after the token was cancelled.
+        for (final save in ['throws', 'wraps', 'wrapsOnly', 'returns']) {
+          final token = dio.CancelToken();
+          final h = _DeploymentHarness(
+            storage: RecordingSessionStorage(() {
+              if (save != 'wrapsOnly') token.cancel();
+              if (save == 'throws') throw token.cancelError!;
+              if (save != 'returns') {
+                throw SmartAccountStorageException.writeFailed(
+                  'session',
+                  cause: storageCancel,
+                );
+              }
+            }),
+          );
+          await prepare(h);
+          h.confirmSubmitted();
+          h.mock.getContractDataDefault = _visibleInstanceEntry();
+          final funding = MockOZTransactionOperations(h.kit);
+          h.kit.setTransactionOperations(funding);
+          expect(
+            await captureError(() => run(h, token, autoFund: true)),
+            cancelledFailure(
+              save == 'wrapsOnly' ? storageCancel : token.cancelError!,
+            ),
+            reason: save,
+          );
+          expect(funding.fundWalletCalls, isEmpty, reason: save);
+          expect(h.mock.getContractDataCalls, isEmpty, reason: save);
+          expect((await h.kit.requireConnected()).contractId, h.contractId);
+          _expectApproved(h);
+        }
+      });
+
       test('${method}_cancelDuringVisibility_keepsRefusedConnection', () async {
         final h = _DeploymentHarness();
         await prepare(h);
@@ -1665,15 +1709,94 @@ void main() {
                     autoFund: true,
                     nativeTokenContract: _contractA,
                   ));
-            final fund = result is OZCreateWalletResult
-                ? result.fundResult
-                : (result as OZDeployPendingResult).fundResult;
+            final (fund, saveError) = result is OZCreateWalletResult
+                ? (result.fundResult, result.sessionSaveError)
+                : (
+                    (result as OZDeployPendingResult).fundResult,
+                    result.sessionSaveError,
+                  );
             expect(fund, funding.fundResultDefault);
+            expect(saveError, isNull);
             _expectApproved(h);
             await _expectConnectedSession(h.kit, h.contractId);
           },
         );
       }
+
+      test('${method}_sessionWriteFailure_returnsErrorAndFunds', () async {
+        final storage = _FailingSessionStorage(
+          SmartAccountStorageException.writeFailed('session'),
+        );
+        final h = _DeploymentHarness(storage: storage);
+        if (retry) h.injectPending();
+        h.confirmSubmitted();
+        h.mock.getContractDataDefault = _visibleInstanceEntry();
+        final funding = MockOZTransactionOperations(h.kit);
+        h.kit.setTransactionOperations(funding);
+        final result = await (retry
+            ? TestWalletOperations(h.kit).deployPendingCredential(
+                credentialId: _credentialIdB64,
+                autoFund: true,
+                nativeTokenContract: _contractA,
+              )
+            : TestWalletOperations(h.kit).createWallet(
+                autoSubmit: true,
+                autoFund: true,
+                nativeTokenContract: _contractA,
+              ));
+        final (fund, saveError) = result is OZCreateWalletResult
+            ? (result.fundResult, result.sessionSaveError)
+            : (
+                (result as OZDeployPendingResult).fundResult,
+                result.sessionSaveError,
+              );
+        expect(saveError, same(storage.error));
+        expect(
+          fund,
+          const OZFundWalletResult(
+            success: true,
+            amount: '100.0000000',
+            transactionHash: 'funding-hash',
+          ),
+        );
+        expect(funding.fundWalletCalls, hasLength(1));
+        expect((await h.kit.requireConnected()).contractId, h.contractId);
+        expect(
+          h.events.whereType<OZSmartAccountEventWalletConnected>(),
+          hasLength(1),
+        );
+        _expectApproved(h);
+        expect(await h.kit.getStorage().getSession(), isNull);
+      });
+
+      test('${method}_approvalWriteFailure_throwsUnconnected', () async {
+        final h = _DeploymentHarness();
+        if (retry) h.injectPending();
+        h.confirmSubmitted();
+        // The build's hash write is best effort; the approval write throws.
+        final error = SmartAccountStorageException.writeFailed(
+          _credentialIdB64,
+        );
+        h.credentials.saveRecordError = error;
+        final funding = MockOZTransactionOperations(h.kit);
+        h.kit.setTransactionOperations(funding);
+        await expectLater(
+          retry
+              ? TestWalletOperations(h.kit).deployPendingCredential(
+                  credentialId: _credentialIdB64,
+                  autoFund: true,
+                  nativeTokenContract: _contractA,
+                )
+              : TestWalletOperations(h.kit).createWallet(
+                  autoSubmit: true,
+                  autoFund: true,
+                  nativeTokenContract: _contractA,
+                ),
+          throwsA(same(error)),
+        );
+        await _expectNoConnection(h.kit, h.events);
+        expect(funding.fundWalletCalls, isEmpty);
+      });
 
       test('${method}_fundingCancellation_staysCancellation', () async {
         final h = _DeploymentHarness();
@@ -1878,6 +2001,7 @@ void main() {
         autoSubmit: false,
       );
       expect(result.contractId, h.contractId);
+      expect(result.sessionSaveError, isNull);
       final record = h.credentials.peek(_credentialIdB64)!;
       expect(record.deploymentStatus, OZCredentialDeploymentStatus.failed);
       expect(
@@ -2508,30 +2632,37 @@ void main() {
     }
 
     test('createWallet_sessionFailure_keepsConnection', () async {
-      final storage = _FailingSessionStorage();
-      final h = _DeploymentHarness(storage: storage);
-      h.confirmSubmitted();
-      final funding = MockOZTransactionOperations(h.kit);
-      h.kit.setTransactionOperations(funding);
-      await expectLater(
-        TestWalletOperations(h.kit).createWallet(
-          autoSubmit: true,
-          autoFund: true,
-          nativeTokenContract: _contractA,
-        ),
-        throwsA(same(storage.error)),
-      );
-      expect(h.mock.sendCalls, hasLength(1));
-      expect(h.mock.getTransactionCalls, hasLength(1));
-      expect((await h.kit.requireConnected()).contractId, h.contractId);
-      expect(
-        h.events.whereType<OZSmartAccountEventWalletConnected>(),
-        hasLength(1),
-      );
-      // The approval comes before the session write.
-      _expectApproved(h);
-      expect(funding.fundWalletCalls, isEmpty);
-      expect(h.mock.getContractDataCalls, isEmpty);
+      // A storage read failure and any other throwable of the save end the
+      // call; only a write failure is reported in the result.
+      for (final error in <Object>[
+        StateError('session write failed'),
+        SmartAccountStorageException.readFailed('session'),
+      ]) {
+        final storage = _FailingSessionStorage(error);
+        final h = _DeploymentHarness(storage: storage);
+        h.confirmSubmitted();
+        final funding = MockOZTransactionOperations(h.kit);
+        h.kit.setTransactionOperations(funding);
+        await expectLater(
+          TestWalletOperations(h.kit).createWallet(
+            autoSubmit: true,
+            autoFund: true,
+            nativeTokenContract: _contractA,
+          ),
+          throwsA(same(error)),
+        );
+        expect(h.mock.sendCalls, hasLength(1));
+        expect(h.mock.getTransactionCalls, hasLength(1));
+        expect((await h.kit.requireConnected()).contractId, h.contractId);
+        expect(
+          h.events.whereType<OZSmartAccountEventWalletConnected>(),
+          hasLength(1),
+        );
+        // The approval comes before the session write.
+        _expectApproved(h);
+        expect(funding.fundWalletCalls, isEmpty);
+        expect(h.mock.getContractDataCalls, isEmpty);
+      }
     });
 
     test('createWallet_cancelAfterSend_keepsPendingUnconnected', () async {
@@ -2613,6 +2744,7 @@ void main() {
         expect(result.relayerPayload, isNull);
         expect(result.fundResult, isNull);
         expect(result.transactionHash, isNull); // no autoSubmit
+        expect(result.sessionSaveError, isNull);
         expect(provider.registerCalls, hasLength(1));
         expect(provider.registerCalls.single.userName, 'Test User');
         await _expectNoConnection(kit, events);

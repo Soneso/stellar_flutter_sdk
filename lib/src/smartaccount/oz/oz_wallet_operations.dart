@@ -93,6 +93,9 @@ class OZRelayerDeploymentPayload {
 /// a deployer with a secret or [relayerPayload] for the shared default
 /// deployer or a `deployerSigner`.
 /// The carrier is built also when `autoSubmit` is false.
+///
+/// A non-null [sessionSaveError] means the kit is connected to the new
+/// wallet but its session was not confirmed as saved.
 class OZCreateWalletResult {
   /// Constructs a wallet-creation result.
   const OZCreateWalletResult({
@@ -104,6 +107,7 @@ class OZCreateWalletResult {
     this.fundResult,
     this.transactionHash,
     this.nickname,
+    this.sessionSaveError,
   }) : assert((signedTransactionXdr == null) != (relayerPayload == null));
 
   /// Base64URL-encoded WebAuthn credential ID (no padding).
@@ -131,6 +135,15 @@ class OZCreateWalletResult {
   /// User display name supplied at wallet-creation time.
   final String? nickname;
 
+  /// The [SmartAccountStorageWriteFailed] that the session save after the
+  /// confirmed creation threw, when the call was not cancelled; `null` when
+  /// the session was saved or `autoSubmit` was false.
+  ///
+  /// When set, the kit is connected to the new wallet and usable in this
+  /// process, but the session was not confirmed as saved, so the next app
+  /// start may not restore this wallet by itself.
+  final SmartAccountStorageException? sessionSaveError;
+
   @override
   bool operator ==(Object other) {
     if (identical(this, other)) return true;
@@ -142,7 +155,9 @@ class OZCreateWalletResult {
         relayerPayload == other.relayerPayload &&
         fundResult == other.fundResult &&
         transactionHash == other.transactionHash &&
-        nickname == other.nickname;
+        nickname == other.nickname &&
+        sessionSaveError?.code == other.sessionSaveError?.code &&
+        sessionSaveError?.message == other.sessionSaveError?.message;
   }
 
   @override
@@ -155,6 +170,8 @@ class OZCreateWalletResult {
     result = 31 * result + fundResult.hashCode;
     result = 31 * result + (transactionHash?.hashCode ?? 0);
     result = 31 * result + (nickname?.hashCode ?? 0);
+    result = 31 * result + (sessionSaveError?.code.hashCode ?? 0);
+    result = 31 * result + (sessionSaveError?.message.hashCode ?? 0);
     return result;
   }
 }
@@ -162,7 +179,9 @@ class OZCreateWalletResult {
 /// Result of deploying a previously-pending credential.
 ///
 /// Returned by [OZWalletOperations.deployPendingCredential] when retrying a
-/// failed or deferred wallet deployment.
+/// failed or deferred wallet deployment. A non-null [sessionSaveError] means
+/// the kit is connected to the wallet but its session was not confirmed as
+/// saved.
 class OZDeployPendingResult {
   /// Constructs a deploy-pending result.
   const OZDeployPendingResult({
@@ -171,6 +190,7 @@ class OZDeployPendingResult {
     this.relayerPayload,
     this.fundResult,
     this.transactionHash,
+    this.sessionSaveError,
   }) : assert((signedTransactionXdr == null) != (relayerPayload == null));
 
   /// Smart account contract address (C-address).
@@ -190,6 +210,15 @@ class OZDeployPendingResult {
   /// `autoSubmit` was false.
   final String? transactionHash;
 
+  /// The [SmartAccountStorageWriteFailed] that the session save after the
+  /// confirmed creation threw, when the call was not cancelled; `null` when
+  /// the session was saved or `autoSubmit` was false.
+  ///
+  /// When set, the kit is connected to the wallet and usable in this
+  /// process, but the session was not confirmed as saved, so the next app
+  /// start may not restore this wallet by itself.
+  final SmartAccountStorageException? sessionSaveError;
+
   @override
   bool operator ==(Object other) {
     if (identical(this, other)) return true;
@@ -198,7 +227,9 @@ class OZDeployPendingResult {
         signedTransactionXdr == other.signedTransactionXdr &&
         relayerPayload == other.relayerPayload &&
         fundResult == other.fundResult &&
-        transactionHash == other.transactionHash;
+        transactionHash == other.transactionHash &&
+        sessionSaveError?.code == other.sessionSaveError?.code &&
+        sessionSaveError?.message == other.sessionSaveError?.message;
   }
 
   @override
@@ -208,6 +239,8 @@ class OZDeployPendingResult {
     relayerPayload,
     fundResult,
     transactionHash,
+    sessionSaveError?.code,
+    sessionSaveError?.message,
   );
 }
 
@@ -500,10 +533,15 @@ class OZWalletOperations {
   /// submitted transaction holds exactly this wallet creation, the record
   /// becomes approved (status `deployed` with the birth WASM hash); then the
   /// kit connects, emits [OZSmartAccountEventWalletConnected] and saves a
-  /// session. With [autoSubmit] `false` the kit does not connect. A
-  /// creation that cannot have landed marks the record `failed`, unless the
-  /// address already holds a contract; an uncertain one leaves it `pending`
-  /// with the transaction hash.
+  /// session. When that session save throws [SmartAccountStorageWriteFailed]
+  /// and the call is not cancelled, the call still returns, funds with
+  /// [autoFund], and reports the error in
+  /// [OZCreateWalletResult.sessionSaveError]; other errors of the save
+  /// throw. The wallet is then connected and usable in this process, but the
+  /// next app start may not restore it by itself. With [autoSubmit] `false`
+  /// the kit does not connect. A creation that cannot have landed marks the
+  /// record `failed`, unless the address already holds a contract; an
+  /// uncertain one leaves it `pending` with the transaction hash.
   ///
   /// [autoFund] requires [autoSubmit] to be `true` and a non-null
   /// [nativeTokenContract]; funding uses Friendbot and is testnet-only.
@@ -664,6 +702,7 @@ class OZWalletOperations {
 
     String? transactionHash;
     OZFundWalletResult? fundResult;
+    SmartAccountStorageException? sessionSaveError;
     if (autoSubmit) {
       ozCheckCancellation(cancelToken);
       transactionHash = await _submitCreation(
@@ -675,7 +714,7 @@ class OZWalletOperations {
       );
       // A cancelled confirmation must leave the previous connection intact.
       ozCheckCancellation(cancelToken);
-      await _connect(
+      sessionSaveError = await _connectCreatedWallet(
         cancelToken: cancelToken,
         credentialId: credentialIdBase64url,
         contractId: contractId,
@@ -700,6 +739,7 @@ class OZWalletOperations {
       transactionHash: transactionHash,
       fundResult: fundResult,
       nickname: userName,
+      sessionSaveError: sessionSaveError,
     );
   }
 
@@ -1045,7 +1085,10 @@ class OZWalletOperations {
   /// The record follows the creation as in
   /// [OZWalletOperations.createWallet]: approved once the network confirms
   /// the wallet creation, then the kit connects; with [autoSubmit] `false`
-  /// it does not connect.
+  /// it does not connect. A session save that throws
+  /// [SmartAccountStorageWriteFailed] is reported in
+  /// [OZDeployPendingResult.sessionSaveError] unless the call is cancelled,
+  /// as for `createWallet`.
   ///
   /// The optional [policies] map installs policies on the wallet's default
   /// context rule at deploy time (through the account constructor), keyed
@@ -1173,7 +1216,7 @@ class OZWalletOperations {
     );
     // A cancelled confirmation must leave the previous connection intact.
     ozCheckCancellation(cancelToken);
-    await _connect(
+    final sessionSaveError = await _connectCreatedWallet(
       credentialId: canonicalId,
       contractId: contractId,
       cancelToken: cancelToken,
@@ -1194,6 +1237,7 @@ class OZWalletOperations {
       relayerPayload: _encodeDeploymentPayload(deployment.relayerPayload),
       transactionHash: hash,
       fundResult: fundResult,
+      sessionSaveError: sessionSaveError,
     );
   }
 
@@ -1619,12 +1663,7 @@ class OZWalletOperations {
         (record.contractId ?? '').isNotEmpty &&
         ozIsApproved(record)) {
       await _kit.getStorage().clearSession();
-      await _connect(
-        cancelToken: cancelToken,
-        credentialId: credentialId,
-        contractId: contractId,
-        saveSession: false,
-      );
+      await _setConnected(credentialId: credentialId, contractId: contractId);
       return;
     } else {
       await _credentialManager.saveRecord(
@@ -1767,17 +1806,25 @@ class OZWalletOperations {
     }
   }
 
-  Future<void> _connect({
+  /// Connects the kit to a confirmed new wallet, then saves its session.
+  /// Returns the [SmartAccountStorageWriteFailed] of a failed save, `null`
+  /// after a saved one; the connection stays either way. A write failure
+  /// that carries a cancellation throws the cancellation.
+  Future<SmartAccountStorageException?> _connectCreatedWallet({
     required dio.CancelToken? cancelToken,
     required String credentialId,
     required String contractId,
-    bool saveSession = true,
   }) async {
     await _setConnected(credentialId: credentialId, contractId: contractId);
-    if (!saveSession) return;
     // Event listeners can cancel after the connection is established.
     ozCheckCancellation(cancelToken);
-    await _saveSession(credentialId: credentialId, contractId: contractId);
+    try {
+      await _saveSession(credentialId: credentialId, contractId: contractId);
+    } on SmartAccountStorageWriteFailed catch (e) {
+      ozCheckCancellation(cancelToken, e);
+      return e;
+    }
+    return null;
   }
 
   /// Sets the connected state and emits [OZSmartAccountEventWalletConnected].
