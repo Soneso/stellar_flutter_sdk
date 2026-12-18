@@ -440,7 +440,8 @@ enum SmartAccountWalletProvenanceReason {
   /// The indexer answer is not a valid schema-2 answer.
   indexerMalformed(isPermanent: false),
 
-  /// The indexer answer reports reducer errors.
+  /// The indexer reports reducer errors and does not list the wallet, without
+  /// being behind.
   indexerReducerErrors(isPermanent: false),
 
   /// The indexer marks the wallet's entry incomplete, or the entry lies

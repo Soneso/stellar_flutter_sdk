@@ -163,6 +163,12 @@ void main() {
         'other ledger': (b, creation) => b.rpc.getTransactionResponses.add(
           transactionFound(creation, ledger: 51),
         ),
+        'other ledger with reducer errors': (b, creation) {
+          b.index(creation, complete: false, reasons: ['reducer_errors']);
+          b.rpc.getTransactionResponses.add(
+            transactionFound(creation, ledger: 51),
+          );
+        },
         'ledger 0': (b, creation) {
           b.index(
             creation,
@@ -206,6 +212,12 @@ void main() {
           _provenance(SmartAccountWalletProvenanceReason.claimMismatch),
           reason: entry.key,
         );
+        final claimed = entry.key == 'two creations'
+            ? b.creation(copies: 2)
+            : creation;
+        expect(b.rpc.getTransactionCalls, [
+          testnetHash(claimed),
+        ], reason: entry.key);
       }
     });
 
@@ -624,6 +636,36 @@ void main() {
         flagged,
         throwsA(isA<SmartAccountWalletIndexerBehind>()),
       );
+
+      for (final behind in [false, true]) {
+        final reducer = _Birth();
+        reducer.index(
+          reducer.creation(),
+          contracts: [],
+          complete: false,
+          indexedThroughLedger: behind ? 999 : 1000,
+          reasons: ['reducer_errors'],
+        );
+        await expectRefusal(
+          reducer,
+          behind
+              ? throwsA(isA<SmartAccountWalletIndexerBehind>())
+              : _provenance(
+                  SmartAccountWalletProvenanceReason.indexerReducerErrors,
+                ),
+        );
+      }
+      final flaggedReducer = _Birth();
+      flaggedReducer.index(
+        flaggedReducer.creation(),
+        contracts: [],
+        complete: false,
+        reasons: ['index_behind', 'reducer_errors'],
+      );
+      await expectRefusal(
+        flaggedReducer,
+        throwsA(isA<SmartAccountWalletIndexerBehind>()),
+      );
     });
 
     test('a duplicate, incomplete or later target is refused', () async {
@@ -660,16 +702,20 @@ void main() {
               SmartAccountWalletProvenanceReason.indexerTargetIncomplete,
             ),
           };
-      for (final entry in cases.entries) {
-        final b = _Birth();
-        b.index(
-          b.creation(),
-          contracts: entry.value.$1(b),
-          complete:
-              entry.key == 'duplicate' ||
-              entry.key == 'created after the indexed ledger',
-        );
-        await expectRefusal(b, _provenance(entry.value.$2));
+      for (final reducer in [false, true]) {
+        for (final entry in cases.entries) {
+          final b = _Birth();
+          b.index(
+            b.creation(),
+            contracts: entry.value.$1(b),
+            complete:
+                !reducer &&
+                (entry.key == 'duplicate' ||
+                    entry.key == 'created after the indexed ledger'),
+            reasons: reducer ? ['reducer_errors'] : null,
+          );
+          await expectRefusal(b, _provenance(entry.value.$2));
+        }
       }
     });
 
@@ -715,21 +761,23 @@ void main() {
       expect((await b.verify()).birthWasmHash, fakeKitWasmHash);
     });
 
-    test(
-      'reducer errors, a malformed answer and an unexplained incomplete answer are refused',
-      () async {
-        final reducer = _Birth();
-        reducer.index(
-          reducer.creation(),
+    test('reducer errors do not block a complete target', () async {
+      for (final behind in [false, true]) {
+        final b = _Birth();
+        final creation = b.creation();
+        b.index(
+          creation,
           complete: false,
-          reasons: ['reducer_errors', 'index_behind'],
-          indexedThroughLedger: 900,
+          reasons: ['reducer_errors', if (behind) 'index_behind'],
         );
-        await expectRefusal(
-          reducer,
-          _provenance(SmartAccountWalletProvenanceReason.indexerReducerErrors),
-        );
+        b.rpc.getTransactionResponses.add(transactionFound(creation));
+        expect((await b.verify()).birthWasmHash, fakeKitWasmHash);
+      }
+    });
 
+    test(
+      'a malformed answer and an unexplained incomplete answer are refused',
+      () async {
         final malformed = _Birth();
         malformed.indexerHarness.adapter.responseBody =
             '{"credentialId": "${Util.bytesToHex(_credentialId)}", '

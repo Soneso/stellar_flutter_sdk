@@ -633,7 +633,8 @@ class OZWalletProvenance {
   }
 
   /// Asks the indexer for the creation of [contractId] and checks the
-  /// wallet's candidate in the answer.
+  /// wallet's candidate in the answer. Reducer errors and a lag do not refuse
+  /// a complete candidate, since only its own creation is used and checked.
   Future<_IndexerClaim> _indexerClaim(
     String contractId,
     Uint8List credentialId,
@@ -664,22 +665,18 @@ class OZWalletProvenance {
       );
     }
     final reasons = answer.incompleteReasons ?? const <String>[];
-    if (reasons.contains('reducer_errors')) {
-      refuse(
-        SmartAccountWalletProvenanceReason.indexerReducerErrors,
-        'The indexer reports reducer errors.',
-      );
-    }
+    final reducerErrors = reasons.contains('reducer_errors');
     final behind =
         reasons.contains('index_behind') ||
         answer.indexedThroughLedger < latestLedger;
     if (!answer.complete &&
         !behind &&
+        !reducerErrors &&
         answer.contracts.every((c) => _parseCandidate(c) != null)) {
       refuse(
         SmartAccountWalletProvenanceReason.indexerMalformed,
-        'The indexer answer is incomplete without being behind or holding '
-        'an incomplete contract.',
+        'The indexer answer is incomplete without being behind, holding an '
+        'incomplete contract or reporting reducer errors.',
       );
     }
     final entries = answer.contracts
@@ -691,6 +688,12 @@ class OZWalletProvenance {
           contractId: contractId,
           indexedThroughLedger: answer.indexedThroughLedger,
           latestLedger: latestLedger,
+        );
+      }
+      if (reducerErrors) {
+        refuse(
+          SmartAccountWalletProvenanceReason.indexerReducerErrors,
+          'The indexer reports reducer errors and does not hold it.',
         );
       }
       refuse(
