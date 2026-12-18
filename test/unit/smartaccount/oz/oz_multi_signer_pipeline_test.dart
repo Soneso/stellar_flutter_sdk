@@ -1184,7 +1184,10 @@ void main() {
 
         final error = await captureError(() => submit(h.kit));
 
-        expect(error, d.refused(h.deployer.accountId));
+        expect(
+          error,
+          d.refused(h.deployer.accountId, sourceAuthorization: true),
+        );
         expect(h.soroban.simulateCalls, hasLength(1));
         expect(h.soroban.getAccountCalls, isEmpty);
         expect(h.soroban.latestLedgerCallCount, 0);
@@ -1242,7 +1245,7 @@ void main() {
 
         final error = await captureError(() => submit(h.kit));
 
-        expect(error, feePayingAccountMissing(h.deployer.accountId));
+        expect(error, sourceAccountMissing(h.deployer.accountId));
         expect(h.soroban.sendCalls, isEmpty);
         expect(relayer?.adapter.capturedUrls, anyOf(isNull, isEmpty));
       });

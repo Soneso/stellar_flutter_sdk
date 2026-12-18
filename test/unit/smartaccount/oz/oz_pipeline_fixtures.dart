@@ -40,6 +40,7 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart'
         OZParsedContextRule,
         Network,
         HostFunction,
+        SorobanAuthorizationEntry,
         InvokeHostFunctionOperation,
         SACClient,
         SmartAccountCredentialException,
@@ -1258,31 +1259,53 @@ FeeBumpTransaction wrapDeploymentFeeBump(Transaction submitted) =>
         .build();
 
 /// Matches the refusal of the shared default deployer [accountId] as the
-/// source or fee payer of a transaction envelope.
-Matcher sharedDeployerSourceRefused(String accountId) => _envelopeSourceRefused(
+/// source or fee payer of a transaction envelope, for a call that needs the
+/// deployer's [sourceAuthorization] or not.
+Matcher sharedDeployerSourceRefused(
+  String accountId, {
+  bool sourceAuthorization = false,
+}) => _envelopeSourceRefused(
   'The shared default deployer, whose key is public, $accountId',
+  sourceAuthorization,
 );
 
 /// Matches the refusal of the `deployerSigner` deployer [accountId] as the
-/// source or fee payer of a transaction envelope.
-Matcher signerDeployerSourceRefused(String accountId) =>
-    _envelopeSourceRefused('The `deployerSigner` deployer $accountId');
+/// source or fee payer of a transaction envelope, for a call that needs the
+/// deployer's [sourceAuthorization] or not.
+Matcher signerDeployerSourceRefused(
+  String accountId, {
+  bool sourceAuthorization = false,
+}) => _envelopeSourceRefused(
+  'The `deployerSigner` deployer $accountId',
+  sourceAuthorization,
+);
 
 /// Matches the refusal of the keypair [accountId] without a secret as the
-/// source or fee payer of a transaction envelope.
-Matcher secretlessSourceRefused(String accountId) =>
-    _envelopeSourceRefused('The deployer without a secret $accountId');
+/// source or fee payer of a transaction envelope, for a call that needs the
+/// deployer's [sourceAuthorization] or not.
+Matcher secretlessSourceRefused(
+  String accountId, {
+  bool sourceAuthorization = false,
+}) => _envelopeSourceRefused(
+  'The deployer without a secret $accountId',
+  sourceAuthorization,
+);
 
-Matcher _envelopeSourceRefused(String deployer) =>
-    isA<SmartAccountTransactionSubmissionFailed>()
-        .having((e) => e.code.code, 'code', 5003)
-        .having(
-          (e) => e.message,
-          'message',
-          'Transaction submission failed: $deployer cannot source or pay a '
-              'transaction. Use a relayer or a `deployerKeypair` with its '
-              'secret.',
-        );
+Matcher _envelopeSourceRefused(String deployer, bool sourceAuthorization) {
+  final advice = sourceAuthorization
+      ? "This call needs the deployer's source-account authorization, which "
+            'a relayer cannot replace: set a `deployerKeypair` with its secret '
+            'key.'
+      : 'Configure a `relayerUrl` and submit through the relayer.';
+  return isA<SmartAccountTransactionSubmissionFailed>()
+      .having((e) => e.code.code, 'code', 5003)
+      .having(
+        (e) => e.message,
+        'message',
+        'Transaction submission failed: $deployer cannot source or pay a '
+            'transaction. $advice',
+      );
+}
 
 /// A deployer whose envelope the SDK refuses to source: the deployer
 /// keypair the kit returns, the [signer] its config carries, and the matcher
@@ -1290,7 +1313,7 @@ Matcher _envelopeSourceRefused(String deployer) =>
 typedef SignOnlyDeployer = ({
   KeyPair deployer,
   RecordingDeployerSigner? signer,
-  Matcher Function(String accountId) refused,
+  Matcher Function(String accountId, {bool sourceAuthorization}) refused,
 });
 
 /// The kinds of [signOnlyDeployer].
@@ -1323,50 +1346,64 @@ Future<SignOnlyDeployer> signOnlyDeployer(String kind) async {
   };
 }
 
-/// An [OZDeployerSigner] that signs with [keyPair] and records each call;
+/// An [OZDeployerSigner] for the account of a key that signs each entry with
+/// [keys], by default that key alone, and records each entry it receives;
 /// [respond], when set, answers in its place.
 class RecordingDeployerSigner extends OZDeployerSigner {
-  RecordingDeployerSigner(this.keyPair, {String? address})
-    : address = address ?? keyPair.accountId;
-
-  final KeyPair keyPair;
+  RecordingDeployerSigner(KeyPair key, {List<KeyPair>? keys})
+    : address = key.accountId,
+      keys = keys ?? [key];
 
   @override
   final String address;
 
-  final calls = <({String preimageXdr, OZSignAuthEntryOptions options})>[];
+  /// The keys that sign, in the order the entry function appends them.
+  List<KeyPair> keys;
 
-  FutureOr<OZSignAuthEntryResult> Function(String preimageXdr)? respond;
+  /// The entries handed to [signAuthEntry], one per call.
+  final calls = <String>[];
 
-  /// The base64 signature of [keyPair] over the SHA-256 hash of the
-  /// [preimageXdr] bytes.
-  String sign(String preimageXdr) =>
-      base64Encode(keyPair.sign(Util.hash(base64Decode(preimageXdr))));
+  FutureOr<String> Function(String entryXdr)? respond;
+
+  /// [entryXdr] signed for testnet with each of [keys].
+  String sign(String entryXdr) {
+    final entry = SorobanAuthorizationEntry.fromBase64EncodedXdr(entryXdr);
+    for (final key in keys) {
+      entry.sign(key, Network.TESTNET);
+    }
+    return entry.toBase64EncodedXdrString();
+  }
 
   @override
-  Future<OZSignAuthEntryResult> signAuthEntry(
-    String preimageXdr, {
-    required OZSignAuthEntryOptions options,
-  }) async {
-    calls.add((preimageXdr: preimageXdr, options: options));
-    return await respond?.call(preimageXdr) ??
-        OZSignAuthEntryResult(signedAuthEntry: sign(preimageXdr));
+  Future<String> signAuthEntry(String entryXdr) async {
+    calls.add(entryXdr);
+    return await (respond ?? sign)(entryXdr);
   }
 }
 
-/// Matches the failure for the missing fee-paying deployer account
-/// [accountId].
-Matcher feePayingAccountMissing(String accountId) =>
+/// [keys] in ascending order of their raw public keys, the order in which
+/// the network takes the signatures of an account.
+List<KeyPair> inAscendingKeyOrder(Iterable<KeyPair> keys) =>
+    keys.toList()..sort((a, b) {
+      for (var i = 0; i < a.publicKey.length; i++) {
+        final order = a.publicKey[i].compareTo(b.publicKey[i]);
+        if (order != 0) return order;
+      }
+      return 0;
+    });
+
+/// Matches the failure for the missing deployer account [accountId] that
+/// would source the transaction.
+Matcher sourceAccountMissing(String accountId) =>
     isA<SmartAccountTransactionSubmissionFailed>()
         .having((e) => e.code.code, 'code', 5003)
         .having(
           (e) => e.message,
           'message',
-          'Transaction submission failed: The fee-paying source account '
-              '$accountId must exist on-chain to submit this transaction. Use '
-              'a relayer (fee sponsoring) so a sponsor account sources fees, '
-              'or configure a dedicated `deployerKeypair` you control and '
-              'fund that account.',
+          "Transaction submission failed: The transaction's source account "
+              '$accountId must exist on-chain. Fund this account. A call that '
+              "does not need this account's authorization can go through a "
+              'relayer instead.',
         );
 
 /// Matches a simulation request whose transaction was built from [accountId]

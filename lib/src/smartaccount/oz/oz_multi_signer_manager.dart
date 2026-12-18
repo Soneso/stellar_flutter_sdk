@@ -551,11 +551,18 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
         .map((e) => e.toXdr())
         .toList(growable: false);
 
+    final sourceAuthorization = ozHasSourceAccountAuth(authEntries);
     final sendsEnvelope =
         ozResolveSubmissionMethod(_kit, forceMethod) !=
             OZSubmissionMethod.relayer ||
-        ozHasSourceAccountAuth(authEntries);
-    if (sendsEnvelope) await ozRequireEnvelopeSource(_kit.config, deployer);
+        sourceAuthorization;
+    if (sendsEnvelope) {
+      await ozRequireEnvelopeSource(
+        _kit.config,
+        deployer,
+        sourceAuthorization: sourceAuthorization,
+      );
+    }
 
     // Steps 2 and 3: validate the auth entries, select the digest scheme and
     // set the expiration once, before any signer is asked, wallet signers of
@@ -1287,7 +1294,7 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
 
   Future<Account> _fetchAccount(String accountId) async {
     final account = await _kit.sorobanServer.getAccount(accountId);
-    if (account == null) throw ozFeePayingAccountMissing(accountId);
+    if (account == null) throw ozSourceAccountMissing(accountId);
     return account;
   }
 

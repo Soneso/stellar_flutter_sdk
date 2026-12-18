@@ -131,9 +131,13 @@ Future<SimulateTransactionRequest> _runCreateWalletSimulation({
 /// A relayer that wraps each `{func, auth}` body in a transaction of its own
 /// channel account and answers with the hash of that transaction.
 class _ChannelRelayer {
-  _ChannelRelayer() {
+  _ChannelRelayer({this.refuses}) {
     harness = buildRelayerHarness(responseForBody: _answer);
   }
+
+  /// Refuses the bodies for which it returns true, as the network refuses a
+  /// creation whose deployer entry lacks signatures.
+  final bool Function(Map<String, dynamic> body)? refuses;
 
   late final RelayerHarness harness;
   final bodies = <Map<String, dynamic>>[];
@@ -142,6 +146,9 @@ class _ChannelRelayer {
   String _answer(String? wire) {
     final body = jsonDecode(wire!) as Map<String, dynamic>;
     bodies.add(body);
+    if (refuses?.call(body) ?? false) {
+      return jsonEncode({'success': false, 'error': 'auth refused'});
+    }
     final payer = KeyPair.random();
     final transaction =
         TransactionBuilder(Account(payer.accountId, BigInt.from(7)))
@@ -546,7 +553,7 @@ void main() {
             'Refusing to source a smart-account deployment from the $deployer '
             '${h.deployer.accountId}. It is sign-only: it may sign the deploy '
             'authorization entry, but must never provide the transaction sequence or '
-            'fees. Configure a `relayerUrl`, or set a dedicated `deployerKeypair` you control.',
+            'fees. Configure a `relayerUrl` and submit through the relayer.',
           );
           await expectLater(
             TestWalletOperations(
@@ -694,22 +701,10 @@ void main() {
       }
     }
 
-    for (final (retry, withSigner) in [
-      (false, false),
-      (true, false),
-      (false, true),
-      (true, true),
-    ]) {
-      test('submits func and auth through relayer retry=$retry '
-          'deployerSigner=$withSigner', () async {
-        final signer = withSigner
-            ? RecordingDeployerSigner(KeyPair.random())
-            : null;
+    for (final retry in [false, true]) {
+      test('submits func and auth through relayer retry=$retry', () async {
         final relayer = _ChannelRelayer();
-        final h = await _sharedHarness(
-          relayer: relayer.harness.client,
-          signer: signer,
-        );
+        final h = await _sharedHarness(relayer: relayer.harness.client);
         if (retry) h.injectPending();
         relayer.confirmOn(h.mock);
         final result = await (retry
@@ -724,16 +719,6 @@ void main() {
         final body = relayer.bodies.single;
         expect(hash, _deploymentHash(submitted));
         expect(body.keys, unorderedEquals(['func', 'auth']));
-        if (signer != null) {
-          final entry = SorobanAuthorizationEntry.fromBase64EncodedXdr(
-            (body['auth'] as List).single as String,
-          );
-          expect(signer.calls, hasLength(1));
-          expect(
-            entry.credentials.addressCredentials!.address.accountId,
-            signer.address,
-          );
-        }
         expect(h.mock.sendCalls, isEmpty);
         expect(h.mock.getAccountCalls, isEmpty);
         _expectApproved(h);
@@ -768,138 +753,127 @@ void main() {
 
   group('deployerSigner deployment', () {
     for (final sharedAddress in [false, true]) {
-      for (final retry in [false, true]) {
-        test('build only signs one legacy entry through the signer '
-            'sharedAddress=$sharedAddress retry=$retry', () async {
-          final signer = RecordingDeployerSigner(
-            sharedAddress
-                ? await OZSmartAccountConfig.createDefaultDeployer()
-                : KeyPair.random(),
-          );
-          final h = await _sharedHarness(signer: signer);
-          if (retry) h.injectPending();
+      for (final signatures in [1, 2]) {
+        for (final retry in [false, true]) {
+          for (final autoSubmit in [false, true]) {
+            test('hands out the creation entry and deploys the returned '
+                'entry sharedAddress=$sharedAddress signatures=$signatures '
+                'retry=$retry autoSubmit=$autoSubmit', () async {
+              final signer = RecordingDeployerSigner(
+                sharedAddress
+                    ? await OZSmartAccountConfig.createDefaultDeployer()
+                    : KeyPair.random(),
+                keys: inAscendingKeyOrder([
+                  for (var i = 0; i < signatures; i++) KeyPair.random(),
+                ]),
+              );
+              // With two signatures the backend also sets its own
+              // expiration, which the deployment keeps.
+              String? returned;
+              signer.respond = (entryXdr) {
+                final entry = SorobanAuthorizationEntry.fromBase64EncodedXdr(
+                  entryXdr,
+                );
+                if (signatures == 2) {
+                  entry
+                          .credentials
+                          .addressCredentials!
+                          .signatureExpirationLedger =
+                      5000;
+                }
+                return returned = signer.sign(entry.toBase64EncodedXdrString());
+              };
+              final relayer = _ChannelRelayer();
+              final h = await _sharedHarness(
+                relayer: relayer.harness.client,
+                signer: signer,
+              );
+              if (retry) h.injectPending();
+              if (autoSubmit) relayer.confirmOn(h.mock);
 
-          final result = await _deploy(h, retry: retry);
+              final result = await _deploy(
+                h,
+                retry: retry,
+                autoSubmit: autoSubmit,
+              );
 
-          final payload = result is OZCreateWalletResult
-              ? result.relayerPayload!
-              : (result as OZDeployPendingResult).relayerPayload!;
-          expect(h.mock.getAccountCalls, isEmpty);
-          final tx = h.mock.simulateCalls.single.transaction;
-          expect(
-            tx.sourceAccount.accountId,
-            'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
-          );
-          expect(tx.operations.single.sourceAccount, isNull);
-          final entry = SorobanAuthorizationEntry.fromBase64EncodedXdr(
-            payload.auth.single,
-          );
-          expect(
-            entry.credentials.arm,
-            XdrSorobanCredentialsType.SOROBAN_CREDENTIALS_ADDRESS,
-          );
-          final address = entry.credentials.addressCredentials!;
-          expect(address.address.accountId, signer.address);
-          expect(address.signatureExpirationLedger, 1234 + 720);
-          final stream = XdrDataOutputStream();
-          XdrHashIDPreimage.encode(
-            stream,
-            entry.buildPreimage(Network.TESTNET),
-          );
-          final call = signer.calls.single;
-          expect(call.preimageXdr, base64Encode(stream.bytes));
-          expect(
-            call.options,
-            OZSignAuthEntryOptions(
-              networkPassphrase: Network.TESTNET.networkPassphrase,
-              address: signer.address,
-            ),
-          );
-          final signature = address.signature.vec!.single.map!;
-          expect(
-            signature
-                .singleWhere((e) => e.key.sym == 'public_key')
-                .val
-                .bytes!
-                .sCBytes,
-            signer.keyPair.publicKey,
-          );
-          expect(
-            base64Encode(
-              signature
-                  .singleWhere((e) => e.key.sym == 'signature')
-                  .val
-                  .bytes!
-                  .sCBytes,
-            ),
-            signer.sign(call.preimageXdr),
-          );
-        });
+              final handedOut = SorobanAuthorizationEntry.fromBase64EncodedXdr(
+                signer.calls.single,
+              );
+              final create = h.mock.simulateCalls.single.transaction
+                  .toXdr()
+                  .operations
+                  .single
+                  .body
+                  .invokeHostFunctionOp!
+                  .function
+                  .createContractV2!;
+              expect(
+                signer.calls.single,
+                SorobanAuthorizationEntry(
+                  SorobanCredentials.forAddressLegacy(
+                    Address.forAccountId(signer.address),
+                    handedOut.credentials.addressCredentials!.nonce,
+                    1234 + 720,
+                    XdrSCVal.forVoid(),
+                  ),
+                  SorobanAuthorizedInvocation(
+                    SorobanAuthorizedFunction.forCreateContractV2HostFunction(
+                      create,
+                    ),
+                  ),
+                ).toBase64EncodedXdrString(),
+              );
+              if (autoSubmit) {
+                expect(relayer.bodies.single['auth'], [returned]);
+                _expectApproved(h);
+                await _expectConnectedSession(h.kit, h.contractId);
+              } else {
+                final payload = result is OZCreateWalletResult
+                    ? result.relayerPayload!
+                    : (result as OZDeployPendingResult).relayerPayload!;
+                expect(payload.auth, [returned]);
+                expect(relayer.bodies, isEmpty);
+              }
+              expect(h.mock.getAccountCalls, isEmpty);
+              expect(h.mock.sendCalls, isEmpty);
+            });
+          }
+        }
       }
     }
 
-    final other = KeyPair.random();
+    String notAnEntry(String address) =>
+        'deployerSigner returned a value that is not a base64 '
+        'SorobanAuthorizationEntry XDR for the deployer $address';
     final failures =
         <
           (
             String,
-            OZSignAuthEntryResult Function(RecordingDeployerSigner, String),
+            String Function(RecordingDeployerSigner, String),
             String Function(String address),
           )
         >[
           (
             'error',
             (_, _) => throw Exception('backend down'),
-            (_) =>
-                'deployerSigner failed to sign the deployment authorization: '
-                'Exception: backend down',
-          ),
-          (
-            'malformed base64',
-            (_, _) => const OZSignAuthEntryResult(signedAuthEntry: 'n0t*b64'),
-            (_) => 'deployerSigner returned no 64-byte base64 signature',
-          ),
-          (
-            '63 bytes',
-            (s, p) => OZSignAuthEntryResult(
-              signedAuthEntry: base64Encode(
-                base64Decode(s.sign(p)).sublist(0, 63),
-              ),
-            ),
-            (_) => 'deployerSigner returned no 64-byte base64 signature',
-          ),
-          (
-            '65 bytes',
-            (s, p) => OZSignAuthEntryResult(
-              signedAuthEntry: base64Encode([...base64Decode(s.sign(p)), 0]),
-            ),
-            (_) => 'deployerSigner returned no 64-byte base64 signature',
-          ),
-          (
-            'another key',
-            (_, p) => OZSignAuthEntryResult(
-              signedAuthEntry: RecordingDeployerSigner(other).sign(p),
-            ),
             (address) =>
-                'deployerSigner signature does not verify for $address',
+                'deployerSigner failed to sign the deployment authorization '
+                'entry of $address: Exception: backend down',
           ),
+          ('not base64', (_, _) => 'n0t*b64', notAnEntry),
           (
-            'foreign signerAddress',
-            (s, p) => OZSignAuthEntryResult(
-              signedAuthEntry: s.sign(p),
-              signerAddress: other.accountId,
-            ),
-            (address) =>
-                'deployerSigner reported the signer ${other.accountId} '
-                'instead of the deployer $address',
+            'truncated entry',
+            (s, e) => base64Encode(base64Decode(s.sign(e)).sublist(0, 40)),
+            notAnEntry,
           ),
         ];
     for (final (name, answer, reason) in failures) {
       for (final retry in [false, true]) {
         test('signer $name fails signing, marks the credential failed and '
-            'a retry with a valid signature deploys retry=$retry', () async {
+            'a retry with a signed entry deploys retry=$retry', () async {
           final signer = RecordingDeployerSigner(KeyPair.random());
-          signer.respond = (p) => answer(signer, p);
+          signer.respond = (e) => answer(signer, e);
           final relayer = _ChannelRelayer();
           final h = await _sharedHarness(
             relayer: relayer.harness.client,
@@ -913,11 +887,9 @@ void main() {
             await captureError(
               () => _deploy(h, retry: retry, autoSubmit: true),
             ),
-            isA<SmartAccountTransactionSigningFailed>().having(
-              (e) => e.message,
-              'message',
-              message,
-            ),
+            isA<SmartAccountTransactionSigningFailed>()
+                .having((e) => e.message, 'message', message)
+                .having((e) => e.cause, 'cause', isNotNull),
           );
           _expectDeploymentFailure(h.credentials, message);
           expect(signer.calls, hasLength(1));
@@ -941,15 +913,23 @@ void main() {
 
     for (final retry in [false, true]) {
       for (final autoSubmit in [false, true]) {
-        for (final fails in [false, true]) {
+        for (final source in ['token', 'token and failure', 'signer']) {
           test('cancellation during the signer leaves no outcome retry=$retry '
-              'autoSubmit=$autoSubmit signerFails=$fails', () async {
+              'autoSubmit=$autoSubmit source=$source', () async {
             final token = dio.CancelToken();
+            // A backend request cancelled on a token of its own.
+            final ownCancel = dio.DioException.requestCancelled(
+              requestOptions: dio.RequestOptions(),
+              reason: 'backend request cancelled',
+            );
             final signer = RecordingDeployerSigner(KeyPair.random());
-            signer.respond = (p) {
+            signer.respond = (e) {
+              if (source == 'signer') throw ownCancel;
               token.cancel();
-              if (fails) throw Exception('backend down');
-              return OZSignAuthEntryResult(signedAuthEntry: signer.sign(p));
+              if (source == 'token and failure') {
+                throw Exception('backend down');
+              }
+              return signer.sign(e);
             };
             final relayer = _ChannelRelayer();
             final h = await _sharedHarness(
@@ -968,7 +948,9 @@ void main() {
                   cancelToken: token,
                 ),
               ),
-              cancelledFailure(token.cancelError!),
+              cancelledFailure(
+                source == 'signer' ? ownCancel : token.cancelError!,
+              ),
             );
             expect(h.credentials.recordedOutcomes, isEmpty);
             if (retry) {
@@ -987,13 +969,23 @@ void main() {
     }
 
     for (final retry in [false, true]) {
-      test('relayer failure is final, without an RPC submission '
-          'retry=$retry', () async {
+      test('a refused submission is final, without an RPC submission, and a '
+          'retry with enough signatures deploys retry=$retry', () async {
+        final keys = inAscendingKeyOrder([KeyPair.random(), KeyPair.random()]);
+        final signer = RecordingDeployerSigner(
+          KeyPair.random(),
+          keys: [keys.first],
+        );
+        final relayer = _ChannelRelayer(
+          refuses: (body) =>
+              SorobanAuthorizationEntry.fromBase64EncodedXdr(
+                (body['auth'] as List).single as String,
+              ).credentials.addressCredentials!.signature.vec!.length <
+              2,
+        );
         final h = await _sharedHarness(
-          relayer: buildRelayerHarness(
-            responseBody: '{"success":false,"error":"not allowlisted"}',
-          ).client,
-          signer: RecordingDeployerSigner(KeyPair.random()),
+          relayer: relayer.harness.client,
+          signer: signer,
         );
         if (retry) h.injectPending();
 
@@ -1009,6 +1001,19 @@ void main() {
         expect(h.mock.sendCalls, isEmpty);
         expect(h.mock.getAccountCalls, isEmpty);
         await _expectNoConnection(h.kit, h.events);
+
+        signer.keys = keys;
+        relayer.confirmOn(h.mock);
+        final result = await _deploy(h, retry: true, autoSubmit: true);
+
+        expect(relayer.bodies.last['auth'], [signer.sign(signer.calls.last)]);
+        expect(
+          (result as OZDeployPendingResult).transactionHash,
+          _deploymentHash(relayer.submitted.single),
+        );
+        expect(h.provider.registerCalls, hasLength(retry ? 0 : 1));
+        _expectApproved(h);
+        await _expectConnectedSession(h.kit, h.contractId);
       });
     }
 
@@ -1034,8 +1039,9 @@ void main() {
                 () => _deploy(h, retry: retry, autoSubmit: autoSubmit),
               ),
               _submissionFailure(
-                'The deployer $address holds no secret. Configure a '
-                '`deployerSigner` or a `deployerKeypair` with its secret.',
+                'The deployer $address holds no secret key, so it cannot sign '
+                'its deployment authorization entry. Set a `deployerSigner` '
+                'for this account instead of the `deployerKeypair`.',
               ),
             );
             expect(h.provider.registerCalls, isEmpty);

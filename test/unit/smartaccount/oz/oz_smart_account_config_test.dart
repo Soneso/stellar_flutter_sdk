@@ -1586,10 +1586,8 @@ class _TestDeployerSigner extends OZDeployerSigner {
   final String address;
 
   @override
-  Future<OZSignAuthEntryResult> signAuthEntry(
-    String preimageXdr, {
-    required OZSignAuthEntryOptions options,
-  }) => throw UnsupportedError('not used in config tests');
+  Future<String> signAuthEntry(String entryXdr) =>
+      throw UnsupportedError('not used in config tests');
 
   @override
   bool operator ==(Object other) => other is _TestDeployerSigner;

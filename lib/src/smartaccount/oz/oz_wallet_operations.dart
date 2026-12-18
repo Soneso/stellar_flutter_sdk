@@ -2,7 +2,6 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
-import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:collection/collection.dart';
@@ -11,7 +10,6 @@ import 'package:meta/meta.dart';
 
 import '../../account.dart';
 import '../../invoke_host_function_operation.dart';
-import '../../key_pair.dart';
 import '../../memo.dart';
 import '../../muxed_account.dart';
 import '../../network.dart';
@@ -1257,8 +1255,9 @@ class OZWalletOperations {
     final deployer = _kit.config.deployerKeypair;
     if (deployer != null && !deployer.canSign()) {
       throw SmartAccountTransactionException.submissionFailed(
-        'The deployer ${deployer.accountId} holds no secret. Configure a '
-        '`deployerSigner` or a `deployerKeypair` with its secret.',
+        'The deployer ${deployer.accountId} holds no secret key, so it '
+        'cannot sign its deployment authorization entry. Set a '
+        '`deployerSigner` for this account instead of the `deployerKeypair`.',
       );
     }
   }
@@ -1274,8 +1273,7 @@ class OZWalletOperations {
         'Refusing to source a smart-account deployment from the $kind '
         '${deployer.accountId}. It is sign-only: it may sign the deploy '
         'authorization entry, but must never provide the transaction sequence or '
-        'fees. Configure a `relayerUrl`, or set a dedicated '
-        '`deployerKeypair` you control.',
+        'fees. $ozRelayerRouteAdvice',
       );
     }
   }
@@ -2034,7 +2032,7 @@ class OZWalletOperations {
           'Deploy simulation returned authorization for the wrong deployer',
         );
       }
-      final signed = SorobanAuthorizationEntry(
+      final entry = SorobanAuthorizationEntry(
         SorobanCredentials.forAddressLegacy(
           Address.forAccountId(deployer.accountId),
           OZSecureNonce.generateBigInt(),
@@ -2044,14 +2042,16 @@ class OZWalletOperations {
         invocation,
       );
       final deployerSigner = _kit.config.deployerSigner;
+      final XdrSorobanAuthorizationEntry deployerAuth;
       if (deployerSigner == null) {
-        signed.sign(deployer, Network(_kit.config.networkPassphrase));
+        entry.sign(deployer, Network(_kit.config.networkPassphrase));
+        deployerAuth = entry.toXdr();
       } else {
-        await _signWithDeployerSigner(signed, deployerSigner, deployer);
+        deployerAuth = await _signWithDeployerSigner(entry, deployerSigner);
       }
       return (
         transaction: null,
-        relayerPayload: (func: hostFunction, auth: signed.toXdr()),
+        relayerPayload: (func: hostFunction, auth: deployerAuth),
         creationArgs: createContractArgs,
       );
     }
@@ -2101,59 +2101,31 @@ class OZWalletOperations {
     );
   }
 
-  /// Signs [entry] for [deployer] through [signer] and sets the signature
-  /// once it is checked. With `autoSubmit` false the entry leaves the SDK
-  /// unsimulated, so a bad signature must fail here.
-  Future<void> _signWithDeployerSigner(
+  /// Hands the unsigned [entry] to [signer] and returns the entry it
+  /// answers with, unchanged.
+  Future<XdrSorobanAuthorizationEntry> _signWithDeployerSigner(
     SorobanAuthorizationEntry entry,
     OZDeployerSigner signer,
-    KeyPair deployer,
   ) async {
-    final stream = XdrDataOutputStream();
-    XdrHashIDPreimage.encode(
-      stream,
-      entry.buildPreimage(Network(_kit.config.networkPassphrase)),
-    );
-    final preimage = Uint8List.fromList(stream.bytes);
-    Never fail(String reason, [Object? cause]) =>
-        throw SmartAccountTransactionException.signingFailed(
-          'deployerSigner $reason',
-          cause: cause,
-        );
-    final OZSignAuthEntryResult result;
+    final String answer;
     try {
-      result = await signer.signAuthEntry(
-        base64Encode(preimage),
-        options: OZSignAuthEntryOptions(
-          networkPassphrase: _kit.config.networkPassphrase,
-          address: deployer.accountId,
-        ),
-      );
+      answer = await signer.signAuthEntry(entry.toBase64EncodedXdrString());
     } catch (e) {
-      fail('failed to sign the deployment authorization: $e', e);
-    }
-    Uint8List? signature;
-    try {
-      signature = base64Decode(result.signedAuthEntry);
-    } on FormatException {
-      signature = null;
-    }
-    if (signature == null || signature.length != 64) {
-      fail('returned no 64-byte base64 signature');
-    }
-    final signerAddress = result.signerAddress;
-    if (signerAddress != null && signerAddress != deployer.accountId) {
-      fail(
-        'reported the signer ${keyForMessage(signerAddress)} instead of the '
-        'deployer ${deployer.accountId}',
+      throw SmartAccountTransactionException.signingFailed(
+        'deployerSigner failed to sign the deployment authorization entry '
+        'of ${signer.address}: $e',
+        cause: e,
       );
     }
-    if (!deployer.verify(Util.hash(preimage), signature)) {
-      fail('signature does not verify for ${deployer.accountId}');
+    try {
+      return XdrSorobanAuthorizationEntry.fromBase64EncodedXdrString(answer);
+    } catch (e) {
+      throw SmartAccountTransactionException.signingFailed(
+        'deployerSigner returned a value that is not a base64 '
+        'SorobanAuthorizationEntry XDR for the deployer ${signer.address}',
+        cause: e,
+      );
     }
-    entry.credentials.addressCredentials!.signature = XdrSCVal.forVec([
-      AccountEd25519Signature(deployer.xdrPublicKey, signature).toXdrSCVal(),
-    ]);
   }
 
   // Private: submit deploy transaction

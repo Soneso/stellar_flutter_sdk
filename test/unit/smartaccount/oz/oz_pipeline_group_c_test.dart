@@ -2047,7 +2047,10 @@ void main() {
                   ),
           );
 
-          expect(error, d.refused(h.deployer.accountId));
+          expect(
+            error,
+            d.refused(h.deployer.accountId, sourceAuthorization: true),
+          );
           // addNewPasskeySigner registers before the simulation shows the
           // source-account entry; no authorization prompt follows.
           expect(h.provider.registerCalls, hasLength(register ? 1 : 0));
@@ -2121,7 +2124,7 @@ void main() {
           ),
         );
 
-        expect(error, feePayingAccountMissing(h.deployer.accountId));
+        expect(error, sourceAccountMissing(h.deployer.accountId));
         expect(h.soroban.sendCalls, isEmpty);
         expect(relayer?.adapter.capturedUrls, anyOf(isNull, isEmpty));
       });
@@ -2330,7 +2333,13 @@ void main() {
         ),
       );
 
-      expect(error, sharedDeployerSourceRefused(h.deployer.accountId));
+      expect(
+        error,
+        sharedDeployerSourceRefused(
+          h.deployer.accountId,
+          sourceAuthorization: true,
+        ),
+      );
       expect(h.provider.authenticateCalls, isEmpty);
       expect(relayer.adapter.capturedUrls, isEmpty);
     });

@@ -750,9 +750,15 @@ class OZTransactionOperations {
     final useRelayer =
         ozResolveSubmissionMethod(_kit, forceMethod) ==
         OZSubmissionMethod.relayer;
-    final sendsEnvelope =
-        !useRelayer || ozHasSourceAccountAuth(simulatedAuthEntries);
-    if (sendsEnvelope) await ozRequireEnvelopeSource(_kit.config, deployer);
+    final sourceAuthorization = ozHasSourceAccountAuth(simulatedAuthEntries);
+    final sendsEnvelope = !useRelayer || sourceAuthorization;
+    if (sendsEnvelope) {
+      await ozRequireEnvelopeSource(
+        _kit.config,
+        deployer,
+        sourceAuthorization: sourceAuthorization,
+      );
+    }
 
     ozCheckCancellation(cancelToken);
 
@@ -1706,7 +1712,11 @@ class OZTransactionOperations {
     // uncertain send can still be looked up later.
     String? builtHash;
     if (!useRelayer || hasSourceAuth) {
-      await ozRequireEnvelopeSource(_kit.config, signer);
+      await ozRequireEnvelopeSource(
+        _kit.config,
+        signer,
+        sourceAuthorization: hasSourceAuth,
+      );
       final network = Network(_kit.config.networkPassphrase);
       transaction.sign(signer, network);
       builtHash = Util.bytesToHex(transaction.hash(network));
@@ -1966,7 +1976,7 @@ class OZTransactionOperations {
   /// Fetches an account from Soroban RPC, throwing
   /// [SmartAccountTransactionException.submissionFailed] when the account is not found
   /// or when the RPC call fails. A missing [feePayingDeployer] account fails
-  /// with the [ozFeePayingAccountMissing] text.
+  /// with the [ozSourceAccountMissing] text.
   Future<Account> _fetchAccount(
     String accountId, {
     bool feePayingDeployer = false,
@@ -1982,7 +1992,7 @@ class OZTransactionOperations {
     }
     if (account == null) {
       throw feePayingDeployer
-          ? ozFeePayingAccountMissing(accountId)
+          ? ozSourceAccountMissing(accountId)
           : SmartAccountTransactionException.submissionFailed(
               'Account not found: $accountId',
             );

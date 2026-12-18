@@ -149,12 +149,15 @@ Future<void> ozRefuseDeployerEnvelopeSource(
 }
 
 /// Throws [SmartAccountTransactionSubmissionFailed] when [source] may not
-/// source or pay a transaction envelope.
+/// source or pay a transaction envelope. [sourceAuthorization] tells that
+/// the call needs the deployer's source-account authorization, which no
+/// relayer can give.
 @internal
 Future<void> ozRequireEnvelopeSource(
   OZSmartAccountConfig config,
-  KeyPair source,
-) async {
+  KeyPair source, {
+  bool sourceAuthorization = false,
+}) async {
   final String who;
   if (config.deployerSigner != null && !source.canSign()) {
     who = 'The `deployerSigner` deployer';
@@ -166,21 +169,32 @@ Future<void> ozRequireEnvelopeSource(
     return;
   }
   throw SmartAccountTransactionException.submissionFailed(
-    '$who ${source.accountId} cannot source or pay a transaction. Use a '
-    'relayer or a `deployerKeypair` with its secret.',
+    '$who ${source.accountId} cannot source or pay a transaction. '
+    '${sourceAuthorization ? ozSourceAuthorizationAdvice : ozRelayerRouteAdvice}',
   );
 }
 
-/// The failure for a missing deployer account [accountId] that would source
-/// and pay a transaction envelope.
+/// The advice of a refusal that a submission through the relayer resolves.
 @internal
-SmartAccountTransactionSubmissionFailed ozFeePayingAccountMissing(
+const ozRelayerRouteAdvice =
+    'Configure a `relayerUrl` and submit through the relayer.';
+
+/// The advice of a refusal for a call that needs the deployer's
+/// source-account authorization.
+@internal
+const ozSourceAuthorizationAdvice =
+    "This call needs the deployer's source-account authorization, which a "
+    'relayer cannot replace: set a `deployerKeypair` with its secret key.';
+
+/// The failure for a missing deployer account [accountId] that would source
+/// a transaction envelope.
+@internal
+SmartAccountTransactionSubmissionFailed ozSourceAccountMissing(
   String accountId,
 ) => SmartAccountTransactionException.submissionFailed(
-  'The fee-paying source account $accountId must exist on-chain to submit '
-  'this transaction. Use a relayer (fee sponsoring) so a sponsor account '
-  'sources fees, or configure a dedicated `deployerKeypair` you control and '
-  'fund that account.',
+  "The transaction's source account $accountId must exist on-chain. Fund "
+  "this account. A call that does not need this account's authorization can "
+  'go through a relayer instead.',
 );
 
 /// A new simulation source: the null account

@@ -105,13 +105,13 @@ abstract class OZDeployerSigner {
   /// The deployer account (G...). Every wallet address derives from it.
   String get address;
 
-  /// Returns the base64 Ed25519 signature of [address] over SHA-256 of the
-  /// base64-decoded bytes of [preimageXdr], a `HashIDPreimage` XDR. The SDK
-  /// verifies it.
-  Future<OZSignAuthEntryResult> signAuthEntry(
-    String preimageXdr, {
-    required OZSignAuthEntryOptions options,
-  });
+  /// Returns [entryXdr] signed, as base64 `SorobanAuthorizationEntry` XDR.
+  ///
+  /// [entryXdr] is the base64 XDR of the wallet creation entry of [address],
+  /// complete except for the signature. The SDK deploys the returned entry
+  /// as it is; the network checks its signatures against the account's
+  /// signers and thresholds.
+  Future<String> signAuthEntry(String entryXdr);
 }
 
 /// Configuration for OpenZeppelin Smart Account operations.
@@ -491,21 +491,26 @@ class OZSmartAccountConfig {
   /// WebAuthn/passkeys.
   final String webauthnVerifierAddress;
 
-  /// Keypair used for deploying smart account contracts.
-  ///
-  /// When neither it nor [deployerSigner] is set, a deployer is derived from
-  /// `SHA256("openzeppelin-smart-account-kit")`. Production apps typically
-  /// use a custom deployer for attribution and traceability. A custom deployer
-  /// supplies the sequence and pays the fees of deployments and transactions
-  /// sent through the RPC. The shared default signs only the deployment
-  /// authorization and never sources or pays a transaction, so with it the
-  /// deployment and every transaction need a relayer. Neither controls user
-  /// wallets.
+  /// The keypair of the app's own deployer account. It signs wallet
+  /// creations, sources the transactions the SDK builds itself, and pays
+  /// their fees when they do not go through a relayer. Its secret key is in
+  /// the app and can be extracted from it; [deployerSigner] with a relayer is
+  /// recommended instead. Without either, the kit uses the shared default
+  /// deployer, derived from `SHA256("openzeppelin-smart-account-kit")`,
+  /// which needs a relayer. No deployer controls user wallets.
   final KeyPair? deployerKeypair;
 
   /// Signs the deployments of the app's own deployer without its secret.
   /// That deployer never sources or pays a transaction, so submissions need
   /// a relayer. Mutually exclusive with [deployerKeypair]. Default: `null`.
+  ///
+  /// If the signer throws or does not return a valid entry, the call throws
+  /// [SmartAccountTransactionSigningFailed] (5002).
+  /// `deployPendingCredential` tries the deployment again, also after the
+  /// network refused the signatures. A call cancelled through its
+  /// `cancelToken`, or by a Dio cancellation the signer throws, throws
+  /// [SmartAccountTransactionSubmissionFailed] (5003) with "Operation
+  /// cancelled".
   final OZDeployerSigner? deployerSigner;
 
   /// Session expiry time in milliseconds. Sessions enable silent
@@ -527,10 +532,9 @@ class OZSmartAccountConfig {
   /// Default: 30.
   final int timeoutInSeconds;
 
-  /// Optional relayer endpoint URL for fee sponsoring.
-  ///
-  /// When set, enables gasless transactions by submitting through a
-  /// fee-bump relayer. Allows users with empty wallets to transact.
+  /// The relayer that submits wallet creations and wallet transactions and
+  /// pays their fees. Recommended for every app; required to submit with the
+  /// shared default deployer or a [deployerSigner].
   final String? relayerUrl;
 
   /// Optional indexer endpoint URL for the creation claims of wallets.

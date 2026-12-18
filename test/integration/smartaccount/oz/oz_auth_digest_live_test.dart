@@ -51,7 +51,11 @@ import '../../../tests_util.dart';
 import '../../../unit/smartaccount/oz/mock_dio_adapter.dart';
 import '../../../unit/smartaccount/oz/oz_auth_digest_fixtures.dart';
 import '../../../unit/smartaccount/oz/oz_pipeline_fixtures.dart'
-    show indexerAnswer, indexerCandidate;
+    show
+        RecordingDeployerSigner,
+        inAscendingKeyOrder,
+        indexerAnswer,
+        indexerCandidate;
 import 'oz_indexer_probe.dart';
 
 /// An account build with the spending-limit policy its rules use.
@@ -157,66 +161,76 @@ void main() {
     },
   );
   test(
-    'deployerSigner deployer through v0.11.0 relayer',
+    'deployerSigner deployer with two signers through v0.11.0 relayer',
     timeout: _liveTimeout,
     () async {
-      final deployer = KeyPair.fromSecretSeedList(
-        Util.hash(
-          Uint8List.fromList(
-            utf8.encode('soneso-smart-account-deployer-signer-test'),
-          ),
-        ),
-      );
+      final deployer = _seededKey('soneso-smart-account-deployer-signer-test');
       expect(
         deployer.accountId,
         'GDQPJLYUUOATPPYMSLTSTVVW4N3XV73CDY3YH4EPFC34I5EISQYWT5PS',
       );
-      final server = SorobanServer(_rpcUrl);
-      try {
-        if (await server.getAccount(deployer.accountId) == null) {
-          await fundTestAccountAndAwaitVisibility(
-            deployer.accountId,
-            rpc: server,
-          );
-        }
-      } finally {
-        server.close();
-      }
+      final signers = inAscendingKeyOrder([
+        _seededKey('soneso-smart-account-deployer-signer-test-signer-1'),
+        _seededKey('soneso-smart-account-deployer-signer-test-signer-2'),
+      ]);
+      await _ensureTwoSignerDeployer(deployer, signers);
+      final signer = RecordingDeployerSigner(deployer, keys: [signers.first]);
       final kit = _kit(
         _v080,
         null,
-        deployerSigner: _LocalDeployerSigner(deployer),
+        deployerSigner: signer,
         webauthnProvider: _SoftwareP256WebAuthnProvider(),
         relayerUrl: _relayerUrl,
       );
       try {
-        final created = await kit.walletOperations.createWallet(
-          autoSubmit: true,
+        Object? refusal;
+        try {
+          await kit.walletOperations.createWallet(autoSubmit: true);
+        } catch (e) {
+          refusal = e;
+        }
+        expect(
+          refusal,
+          isA<SmartAccountTransactionSubmissionFailed>().having(
+            (e) => e.message,
+            'message',
+            'Transaction submission failed: Deployment relayer error: '
+                'Submission simulation failed',
+          ),
         );
-        expect(created.transactionHash, isNotEmpty);
-        expect(created.signedTransactionXdr, isNull);
+        final record = (await kit.getStorage().getAll()).single;
+        expect(record.deploymentStatus, OZCredentialDeploymentStatus.failed);
+
+        signer.keys = signers;
+        final deployed = await kit.walletOperations.deployPendingCredential(
+          credentialId: record.credentialId,
+        );
+        expect(deployed.transactionHash, isNotEmpty);
+        expect(deployed.contractId, record.contractId);
         final instance = await kit.walletOperations.waitForContractVisibleToRpc(
-          created.contractId,
+          deployed.contractId,
           null,
         );
-        final contractData = instance.ledgerEntryDataXdr.contractData!;
         expect(
-          StrKey.encodeContractIdHex(
-            Address.fromXdr(contractData.contract).contractId!,
+          Util.bytesToHex(
+            instance
+                .ledgerEntryDataXdr
+                .contractData!
+                .val
+                .instance!
+                .executable
+                .wasmHash!
+                .hash,
           ),
-          created.contractId,
-        );
-        expect(
-          Util.bytesToHex(contractData.val.instance!.executable.wasmHash!.hash),
           _v080WasmHash,
         );
         expect(kit.isConnected, isTrue);
-        expect(kit.contractId, created.contractId);
+        expect(kit.contractId, deployed.contractId);
         _result(
-          'deployer-signer-relayer-deploy',
+          'deployer-signer-two-signers-relayer-deploy',
           _v080,
-          created.contractId,
-          hash: created.transactionHash,
+          deployed.contractId,
+          hash: deployed.transactionHash,
         );
       } finally {
         await kit.close();
@@ -1635,24 +1649,74 @@ void _result(
   );
 }
 
-/// Signs deployer authorization entries locally with [keyPair].
-class _LocalDeployerSigner extends OZDeployerSigner {
-  _LocalDeployerSigner(this.keyPair);
+/// The key whose seed is SHA-256 of [label].
+KeyPair _seededKey(String label) => KeyPair.fromSecretSeedList(
+  Util.hash(Uint8List.fromList(utf8.encode(label))),
+);
 
-  final KeyPair keyPair;
+/// Brings [deployer] into the state the test needs: master key weight 0,
+/// each of [signers] weight 1, all thresholds 2. Funds the account when it
+/// is missing, for example after a testnet reset.
+Future<void> _ensureTwoSignerDeployer(
+  KeyPair deployer,
+  List<KeyPair> signers,
+) async {
+  final horizon = StellarSDK.TESTNET;
+  bool ready(AccountResponse account) {
+    final weights = {for (final s in account.signers) s.key: s.weight};
+    final t = account.thresholds;
+    return (weights[deployer.accountId] ?? 0) == 0 &&
+        signers.every((k) => weights[k.accountId] == 1) &&
+        [t.lowThreshold, t.medThreshold, t.highThreshold].every((v) => v == 2);
+  }
 
-  @override
-  String get address => keyPair.accountId;
+  AccountResponse account;
+  try {
+    account = await horizon.accounts.account(deployer.accountId);
+  } on ErrorResponse catch (e) {
+    if (e.code != 404) rethrow;
+    final rpc = SorobanServer(_rpcUrl);
+    try {
+      await fundTestAccountAndAwaitVisibility(
+        deployer.accountId,
+        rpc: rpc,
+        horizon: horizon,
+      );
+    } finally {
+      rpc.close();
+    }
+    account = await horizon.accounts.account(deployer.accountId);
+  }
+  if (ready(account)) return;
 
-  @override
-  Future<OZSignAuthEntryResult> signAuthEntry(
-    String preimageXdr, {
-    required OZSignAuthEntryOptions options,
-  }) async => OZSignAuthEntryResult(
-    signedAuthEntry: base64Encode(
-      keyPair.sign(Util.hash(base64Decode(preimageXdr))),
-    ),
+  // A SetOptions operation adds one signer, so the setup takes two.
+  final transaction =
+      TransactionBuilder(account)
+          .addOperation(
+            SetOptionsOperationBuilder()
+                .setSigner(signers[0].xdrSignerKey, 1)
+                .build(),
+          )
+          .addOperation(
+            SetOptionsOperationBuilder()
+                .setSigner(signers[1].xdrSignerKey, 1)
+                .setMasterKeyWeight(0)
+                .setLowThreshold(2)
+                .setMediumThreshold(2)
+                .setHighThreshold(2)
+                .build(),
+          )
+          .build()
+        ..sign(deployer, _network);
+  final submitted = await horizon.submitTransaction(transaction);
+  expect(
+    submitted.success,
+    isTrue,
+    reason:
+        'setup of ${deployer.accountId}: '
+        '${submitted.extras?.resultCodes?.transactionResultCode}',
   );
+  expect(ready(await horizon.accounts.account(deployer.accountId)), isTrue);
 }
 
 /// A WebAuthn authenticator in software: a P-256 key generated per
