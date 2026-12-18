@@ -824,6 +824,7 @@ void main() {
       await w.store(w.pending(contractId: ''));
       w.wallet.queueInstance(w.rpc);
       w.wallet.queueCreation(w.rpc);
+      w.wallet.queueRule(w.rpc);
 
       expect(await w.manager.sync(w.id), isTrue);
       expect(w.rpc.ledgerEntriesCalls.single, [_instanceKey(w.contractId)]);
@@ -890,6 +891,7 @@ void main() {
       await w.store(record);
       w.wallet.queueInstance(w.rpc);
       w.wallet.queueCreation(w.rpc);
+      w.wallet.queueRule(w.rpc);
 
       expect(await w.manager.sync(w.id), isTrue);
       expect(await w.stored(), record);
@@ -909,6 +911,7 @@ void main() {
         await w.store(record);
         w.wallet.queueInstance(w.rpc);
         w.wallet.queueCreation(w.rpc);
+        w.wallet.queueRule(w.rpc);
 
         expect(await w.manager.sync(w.id), isTrue, reason: '$status');
         expect(
@@ -979,6 +982,7 @@ void main() {
           contains(entry.value.$2),
           reason: entry.key,
         );
+        expect(w.rpc.simulateCalls, isEmpty, reason: entry.key);
       }
     });
 
@@ -1189,6 +1193,214 @@ void main() {
     );
   });
 
+  group('OZCredentialManager.sync of an unapproved birth signer record whose '
+      'birth verifies', () {
+    const neitherId = 'AQI';
+    OZStoredCredential unchanged(OZStoredCredential record) => record;
+    OZStoredCredential toPending(OZStoredCredential record) => record.copyWith(
+      deploymentStatus: OZCredentialDeploymentStatus.pending,
+      setDeploymentError: true,
+    );
+
+    // Per start state: the stored status, the record after a sync whose
+    // rule read does not throw, and the outcome when rule 0 does not hold
+    // the passkey exactly once. The deployed record has no birth WASM hash.
+    final starts =
+        <
+          OZCredentialDeploymentStatus,
+          (
+            OZStoredCredential Function(OZStoredCredential),
+            OZCredentialSyncOutcome,
+          )
+        >{
+          OZCredentialDeploymentStatus.pending: (
+            unchanged,
+            OZCredentialSyncOutcome.pending,
+          ),
+          OZCredentialDeploymentStatus.failed: (
+            toPending,
+            OZCredentialSyncOutcome.pending,
+          ),
+          OZCredentialDeploymentStatus.occupied: (
+            toPending,
+            OZCredentialSyncOutcome.pending,
+          ),
+          OZCredentialDeploymentStatus.deployed: (
+            unchanged,
+            OZCredentialSyncOutcome.signerAbsent,
+          ),
+        };
+
+    // Answers of rule 0 that do not hold the passkey exactly once.
+    final notHeld = <String, void Function(_SyncWallet)>{
+      'signer absent': (w) => w.rpc.simulateResponses.add(
+        simulationReturning(contextRuleScVal(signers: const [])),
+      ),
+      'rule expired': (w) => w.wallet.queueRule(w.rpc, validUntil: 999),
+      'rule missing': (w) => w.rpc.simulateResponses.add(
+        simulationFailing('HostError: Error(Contract, #3000)'),
+      ),
+      'rule undecodable': (w) =>
+          w.rpc.simulateResponses.add(simulationReturning(XdrSCVal.forU32(7))),
+      'signer twice': (w) {
+        final signer = webAuthnSignersScVal(
+          w.wallet.publicKey,
+          w.wallet.credentialId,
+        ).vec!;
+        w.rpc.simulateResponses.add(
+          simulationReturning(
+            contextRuleScVal(signers: [...signer, ...signer]),
+          ),
+        );
+      },
+    };
+
+    void ruleReadFails(_SyncWallet w) => w.rpc.simulateResponses.add(
+      simulationFailing('HostError: Error(WasmVm, InvalidAction)'),
+    );
+
+    // A wallet whose birth verifies and whose rule 0 [rule] answers, with
+    // the unapproved record of its birth signer in [status] stored and a
+    // record of neither kind stored after it.
+    Future<(_SyncWallet, OZStoredCredential)> walletWith(
+      OZCredentialDeploymentStatus status,
+      void Function(_SyncWallet) rule,
+    ) async {
+      final w = _SyncWallet();
+      final record = w.pending().copyWith(
+        deploymentStatus: status,
+        deploymentError:
+            status == OZCredentialDeploymentStatus.failed ||
+                status == OZCredentialDeploymentStatus.occupied
+            ? 'earlier error'
+            : null,
+      );
+      await w.store(record);
+      await w.store(
+        OZStoredCredential(
+          credentialId: neitherId,
+          publicKey: _testPublicKey(),
+          contractId: _contractB,
+        ),
+      );
+      w.wallet.queueInstance(w.rpc);
+      w.wallet.queueCreation(w.rpc);
+      rule(w);
+      return (w, record);
+    }
+
+    OZSyncResult syncResult(
+      String id,
+      OZCredentialSyncOutcome outcome, {
+      Object? error,
+    }) => OZSyncResult(
+      deployed: outcome == OZCredentialSyncOutcome.deployed ? 1 : 0,
+      pending: outcome == OZCredentialSyncOutcome.pending ? 1 : 0,
+      failed: 0,
+      signerAbsent: outcome == OZCredentialSyncOutcome.signerAbsent ? 1 : 0,
+      notApplicable: 1,
+      outcomes: {id: outcome, neitherId: OZCredentialSyncOutcome.notApplicable},
+      errors: error == null ? const {} : {id: error},
+    );
+
+    test('a live rule 0 gives true, and a failed or occupied record returns '
+        'to pending without an approval', () async {
+      for (final start in starts.entries) {
+        final reason = start.key.name;
+        final after = start.value.$1;
+        final (w, record) = await walletWith(
+          start.key,
+          (w) => w.wallet.queueRule(w.rpc),
+        );
+
+        expect(await w.manager.sync(w.id), isTrue, reason: reason);
+        expect(await w.stored(), after(record), reason: reason);
+        expect(
+          simulatedInvocation(
+            w.rpc.simulateCalls.single,
+          ).args.single.u32!.uint32,
+          0,
+          reason: reason,
+        );
+
+        final (all, allRecord) = await walletWith(
+          start.key,
+          (w) => w.wallet.queueRule(w.rpc),
+        );
+        expect(
+          await all.manager.syncAll(),
+          syncResult(all.id, OZCredentialSyncOutcome.deployed),
+          reason: reason,
+        );
+        expect(await all.stored(), after(allRecord), reason: reason);
+      }
+    });
+
+    test('rule 0 without the passkey exactly once gives false, and a failed '
+        'or occupied record returns to pending', () async {
+      for (final start in starts.entries) {
+        final (after, outcome) = start.value;
+        for (final rule in notHeld.entries) {
+          final reason = '${start.key.name}, ${rule.key}';
+          final (w, record) = await walletWith(start.key, rule.value);
+
+          expect(await w.manager.sync(w.id), isFalse, reason: reason);
+          expect(await w.stored(), after(record), reason: reason);
+
+          final (all, allRecord) = await walletWith(start.key, rule.value);
+          expect(
+            await all.manager.syncAll(),
+            syncResult(all.id, outcome),
+            reason: reason,
+          );
+          expect(await all.stored(), after(allRecord), reason: reason);
+        }
+      }
+    });
+
+    test('a rule read that throws makes the sync throw, emits the sync '
+        'failure and leaves the record unchanged', () async {
+      for (final status in starts.keys) {
+        final reason = status.name;
+        final (w, record) = await walletWith(status, ruleReadFails);
+        final events = <OZSmartAccountEventCredentialSyncFailed>[];
+        w.kit.events.on<OZSmartAccountEventCredentialSyncFailed>(events.add);
+
+        Object? thrown;
+        try {
+          await w.manager.sync(w.id);
+        } catch (e) {
+          thrown = e;
+        }
+        expect(
+          thrown,
+          isA<SmartAccountTransactionSimulationFailed>(),
+          reason: reason,
+        );
+        expect(events.single.error, same(thrown), reason: reason);
+        expect(await w.stored(), record, reason: reason);
+
+        final (all, allRecord) = await walletWith(status, ruleReadFails);
+        final result = await all.manager.syncAll();
+        expect(
+          result.errors[all.id],
+          isA<SmartAccountTransactionSimulationFailed>(),
+          reason: reason,
+        );
+        expect(
+          result,
+          syncResult(
+            all.id,
+            OZCredentialSyncOutcome.error,
+            error: result.errors[all.id],
+          ),
+          reason: reason,
+        );
+        expect(await all.stored(), allRecord, reason: reason);
+      }
+    });
+  });
+
   group('OZCredentialManager.syncAll outcomes', () {
     test('reports and counts every credential, a thrown sync with its error, '
         'and continues', () async {
@@ -1339,6 +1551,57 @@ void main() {
         expect(deleted.single.credentialId, w.id);
       },
     );
+
+    test('deletes an unapproved birth signer record whose verified wallet '
+        'does not hold its passkey in rule 0', () async {
+      final w = _SyncWallet();
+      await w.store(w.pending());
+      void queueSync() {
+        w.wallet.queueInstance(w.rpc);
+        w.wallet.queueCreation(w.rpc);
+        w.rpc.simulateResponses.add(
+          simulationFailing('HostError: Error(Contract, #3000)'),
+        );
+      }
+
+      queueSync();
+      expect(await w.manager.sync(w.id), isFalse);
+      queueSync();
+      final deleted = <OZSmartAccountEventCredentialDeleted>[];
+      w.kit.events.on<OZSmartAccountEventCredentialDeleted>(deleted.add);
+
+      await w.manager.deleteCredential(credentialId: w.id);
+
+      expect(await w.stored(), isNull);
+      expect(deleted.single.credentialId, w.id);
+    });
+
+    test('refuses an unapproved birth signer record whose rule read '
+        'throws', () async {
+      final w = _SyncWallet();
+      final record = w.pending();
+      await w.store(record);
+      void queueSync() {
+        w.wallet.queueInstance(w.rpc);
+        w.wallet.queueCreation(w.rpc);
+        w.rpc.simulateResponses.add(
+          simulationFailing('HostError: Error(WasmVm, InvalidAction)'),
+        );
+      }
+
+      queueSync();
+      await expectLater(
+        w.manager.sync(w.id),
+        throwsA(isA<SmartAccountTransactionSimulationFailed>()),
+      );
+      queueSync();
+
+      await expectLater(
+        w.manager.deleteCredential(credentialId: w.id),
+        throwsA(isA<SmartAccountTransactionSimulationFailed>()),
+      );
+      expect(await w.stored(), record);
+    });
 
     test('names clearAll when the record cannot be read', () async {
       final faulting = _FaultingStorageAdapter(getError: Exception('corrupt'));

@@ -177,11 +177,12 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
   ///
   /// - The record of a wallet's birth signer is checked at its wallet or,
   ///   without one, at the address derived for the configured deployer; no
-  ///   wallet there gives `false`. With this device's approval, the result
-  ///   is whether context rule 0 is unexpired and holds the passkey exactly
-  ///   once. Without it, the result is whether the wallet's creation
-  ///   verifies with the record's passkey as birth signer; a `failed` or
-  ///   `occupied` record then returns to `pending`. A creation that
+  ///   wallet there gives `false`. The result is whether context rule 0 is
+  ///   unexpired and holds the passkey exactly once. Without this device's
+  ///   approval, the wallet's creation must first verify with the record's
+  ///   passkey as birth signer; once it verifies and rule 0 is read, a
+  ///   `failed` or `occupied` record returns to `pending`, also when the
+  ///   result is `false`. The record is not approved. A creation that
   ///   contradicts the birth profile or the accepted lists marks the record
   ///   `occupied` with the reason in `deploymentError` and gives `false`.
   /// - The record of an added passkey gives `false` when its wallet is
@@ -238,14 +239,14 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
     );
   }
 
-  /// Deletes a credential from storage unless its passkey may still be a
-  /// signer of its wallet.
+  /// Deletes a credential from storage after a [sync] that returns `false`.
   ///
   /// Runs [sync] first and refuses the deletion when it returns `true` or
   /// throws, except when it throws because the wallet's creation can never
-  /// be verified ([SmartAccountWalletProvenanceReason.isPermanent]). After
-  /// the deletion an [OZSmartAccountEventCredentialDeleted] event is
-  /// emitted.
+  /// be verified ([SmartAccountWalletProvenanceReason.isPermanent]). A
+  /// `false` result permits deletion; it does not prove that the passkey has
+  /// no authority over the wallet. After the deletion an
+  /// [OZSmartAccountEventCredentialDeleted] event is emitted.
   ///
   /// Throws [SmartAccountCredentialNotFound] when the credential is missing,
   /// [SmartAccountStorageReadFailed] naming [clearAll] when it cannot be
@@ -550,17 +551,23 @@ class OZCredentialManager implements OZWalletCredentialManagerInterface {
       }
       return _markOccupied(record, e.message);
     }
+    final holdsRule = await provenance.holdsLiveRule(
+      contractId: contractId,
+      ruleId: 0,
+      publicKey: record.publicKey,
+      credentialId: credentialId,
+    );
+    var synced = record;
     if (record.deploymentStatus == OZCredentialDeploymentStatus.failed ||
         record.deploymentStatus == OZCredentialDeploymentStatus.occupied) {
-      await saveRecord(
-        record.copyWith(
-          deploymentStatus: OZCredentialDeploymentStatus.pending,
-          deploymentError: null,
-          setDeploymentError: true,
-        ),
+      synced = record.copyWith(
+        deploymentStatus: OZCredentialDeploymentStatus.pending,
+        deploymentError: null,
+        setDeploymentError: true,
       );
+      await saveRecord(synced);
     }
-    return OZCredentialSyncOutcome.deployed;
+    return holdsRule ? OZCredentialSyncOutcome.deployed : _outcomeOf(synced);
   }
 
   /// Marks [record] occupied by a wallet whose creation contradicts it, for
