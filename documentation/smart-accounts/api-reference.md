@@ -163,6 +163,14 @@ The indexer and relayer clients report a canceled request in their own way: see 
 
 On the failure rows the kit updates the credential on a best-effort basis: a failed write keeps the stored entry and does not replace the error. When the session save after the connection throws `SmartAccountStorageWriteFailed` (8002), the call still returns, funds with `autoFund`, and puts the error in `sessionSaveError`. The wallet is connected and usable in this process, but the next app start may not restore it. A canceled call keeps the credential and the connection as they are, apart from an update that had already started.
 
+#### After a call that throws
+
+A `SmartAccountTransactionException` or a `SmartAccountStorageException` can come after the network received the creation, so the wallet may exist or still appear. Offering the creation again then gives the user a second passkey and possibly a second wallet; funds the user holds stay in the first. To finish the open creation while your app keeps running:
+
+1. Before `createWallet`, keep the credential IDs that `kit.credentialManager.getAllCredentials()` returns. After the call threw, the record with a new `credentialId` is this call's; that ID is `id`. This holds while your app writes no other credential during the call: it creates one wallet at a time and adds no passkey. Without a new record, the kit sent nothing; offer the creation again.
+2. Call `kit.walletOperations.connectWallet(options: OZConnectWalletOptions(credentialId: id))`. The kit checks an existing wallet and connects, usually after one passkey prompt; without one, the call throws `SmartAccountWalletNotFound` without a prompt.
+3. After `SmartAccountWalletNotFound`, call `deployPendingCredential(credentialId: id)` with the `policies` of the call that threw. After a `SmartAccountTransactionException`, or a `SmartAccountCredentialInvalid` for a creation the network already confirmed, repeat step 2 later.
+
 ### Common errors
 
 The kit's own exceptions are [`SmartAccountException`](#errors)s with a numeric code. An error of the storage adapter or a request can also reach the caller unchanged. The method entries list only the errors specific to a method. Every method that signs and submits a wallet transaction can also throw:
