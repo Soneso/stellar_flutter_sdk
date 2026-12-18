@@ -140,7 +140,7 @@ Future<void> sendXlm(OZSmartAccountKit kit, String recipient) async {
 
 ### Reconnect when the app starts
 
-A passkey connect stores a session, so the next app start can restore the connection without a passkey prompt. A connect with a passkey that this device approved for another wallet stores none. Sessions last 7 days by default (`sessionExpiryMs`). Reconnect in two phases. At app start, restore the session silently. When nothing restores, show a Connect button that asks for the passkey:
+A passkey connect stores a session, so the next app start can restore the connection without a passkey prompt. A connect with a passkey that this device approved for another wallet stores none. Sessions last 7 days by default (`sessionExpiryMs`) from the connect or restore that stored them, so each restore starts the 7 days again. Reconnect in two phases. At app start, restore the session silently. When nothing restores, show a Connect button that asks for the passkey:
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
@@ -180,7 +180,7 @@ Future<String> connect(
 }
 ```
 
-The silent restore returns `null` when no valid session exists, when this device has not approved the session's wallet, or when that wallet fails a check. When this device has not approved the wallet, the session stays stored. Phase 2 throws when the wallet fails a check; [Connect errors](trust-and-deployment.md#connect-errors) explains each error. To ask for the passkey even when a session exists, for example before a sensitive operation, pass `OZConnectWalletOptions(fresh: true)`.
+The silent restore returns `null` when no valid session exists, when this device has not approved the session's wallet, or when that wallet fails a check. When this device has not approved the wallet, the session stays stored. Phase 2 throws when the wallet fails a check; [Connect errors](trust-and-deployment.md#connect-errors) explains each error. To ask for the passkey even when a session exists, for example before a sensitive operation, pass `OZConnectWalletOptions(fresh: true)`. The session expiry does not limit a connect with a `credentialId`: to a wallet this device approved, it asks for the passkey only with `fresh: true`.
 
 `kit.disconnect()` ends the connection and clears the stored session; the credentials stay for the next connect.
 
@@ -540,7 +540,7 @@ The optional fields:
 | `deployerSigner` | `OZDeployerSigner?` | `null` | Your own deployer, signed on your backend. Not together with `deployerKeypair`. See [Keep the deployer key on your backend](trust-and-deployment.md#keep-the-deployer-key-on-your-backend). |
 | `indexerUrl` | `String?` | `null` | Indexer that finds a wallet's creation transaction. `null` uses the default indexer of testnet and mainnet. |
 | `horizonUrl` | `OZHorizonUrl` | `OZHorizonUrlNetworkDefault()` | Horizon server that serves creation transactions beyond the RPC's history: SDF's Horizon on testnet and mainnet, `OZHorizonUrlCustom(url)`, or none with `OZHorizonUrlDisabled()`. |
-| `sessionExpiryMs` | `int` | `604800000` (7 days) | How long a stored session restores without a prompt. |
+| `sessionExpiryMs` | `int` | `604800000` (7 days) | How long a `connectWallet()` without `credentialId` can restore the stored session, counted from the connect or restore that stored it. |
 | `signatureExpirationLedgers` | `int` | `720` (about 1 hour) | How many ledgers a signed authorization stays valid: at least 1, and at most the network's `maxEntryTTL`, which the network applies when the kit sends the transaction. |
 | `timeoutInSeconds` | `int` | `30` | How long a built transaction stays valid for submission. `0` means no time limit. |
 | `defaultPolicies` | `Map<String, OZPolicyInstallParams>` | `{}` | Policies installed on rule 0 of a new wallet when `createWallet` or `deployPendingCredential` gets no `policies`, keyed by policy C-address. See [Policies](onboarding.md#policies). |

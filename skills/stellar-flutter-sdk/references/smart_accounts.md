@@ -84,7 +84,7 @@ The constructor throws `SmartAccountConfigurationException` when `accountWasmHas
 |-------|------|---------|-------|
 | `deployerKeypair` | `KeyPair?` | `null` | Null without `deployerSigner` means use the deterministic default deployer, which submits only through `relayerUrl` (see [Submission modes](#submission-modes)) |
 | `deployerSigner` | `OZDeployerSigner?` | `null` | Signs the deployments of your own deployer account, for example on your backend, so that the app holds no secret of it; submissions then need `relayerUrl`. Throws `SmartAccountInvalidConfig` (1001) when set together with `deployerKeypair` or when its `address` is not a G-address (see [Deployer signer](#deployer-signer)) |
-| `sessionExpiryMs` | `int` | `604800000` (7 days) | Session duration for silent reconnect (milliseconds) |
+| `sessionExpiryMs` | `int` | `604800000` (7 days) | How long `connectWallet()` without `credentialId` can restore the session, in milliseconds, counted from the connect or restore that stored it |
 | `signatureExpirationLedgers` | `int` | `720` (`Util.ledgersPerHour`, ~1 h) | Auth-entry expiration in ledgers (not seconds); replay window. Must be `>= 1`. No client-side upper bound; the network's `maxEntryTTL` (CAP-0046-11) is the real ceiling, enforced by the host at submission |
 | `timeoutInSeconds` | `int` | `30` | Sets each transaction's `TimeBounds` max_time (min_time is always 0); `0` means no time bound (never expires). Must be `>= 0` |
 | `relayerUrl` | `String?` | `null` | Enables fee-sponsoring relayer; required for submissions with the default deployer or a `deployerSigner` |
