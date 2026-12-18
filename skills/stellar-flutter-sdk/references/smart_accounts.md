@@ -1028,7 +1028,7 @@ pending, failed           --[building or submitting the deployment fails, or it 
 pending, failed           --[confirmation times out or its check fails]--> pending (deploymentError, deploymentTransactionHash set)
 pending, failed, occupied --[verified connectWallet with this credentialId or its passkey]--> deployed (birthWasmHash set)
 pending, failed, occupied --[sync, passkey the wallet was created with, not approved, creation outside the birth profile or naming another passkey]--> occupied
-failed, occupied          --[sync, passkey the wallet was created with, creation verifies]--> pending
+failed, occupied          --[sync, passkey the wallet was created with, creation verifies, rule 0 read does not throw]--> pending
 pending, failed           --[sync, passkey added on this device, birthWasmHash stored, its rule holds the passkey]--> deployed
 pending                   --[sync, passkey added on this device, wallet exists, signer absent, addition transaction failed]--> failed
 any                       --[deleteCredential]--> runs sync first; deleted only when the sync allows it

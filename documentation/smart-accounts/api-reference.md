@@ -867,7 +867,7 @@ The outcome of a submission; [Transaction results](#transaction-results) lists w
 
 | Status | Meaning | Set by |
 |---|---|---|
-| `pending` | The creation or the addition is not confirmed on this device, or the app saved the credential. | `createWallet`, `addNewPasskeySigner`, `createPendingCredential`, `saveCredential`; an uncertain deployment; a `sync` that verifies the creation of a `failed` or `occupied` credential |
+| `pending` | The creation or the addition is not confirmed on this device, or the app saved the credential. | `createWallet`, `addNewPasskeySigner`, `createPendingCredential`, `saveCredential`; an uncertain deployment; a `sync` that verifies the creation of a `failed` or `occupied` credential and reads its rule 0 without throwing |
 | `failed` | The creation or the addition failed; `deploymentError` holds the reason. | A refused or failed deployment or addition |
 | `deployed` | This device approved the wallet; `birthWasmHash` holds the build the wallet was created with. | A confirmed `createWallet` or `deployPendingCredential`; a verified connect; `confirmPasskeySigner`; a `sync` that finds an added passkey in its rule |
 | `occupied` | A wallet at the passkey's address fails the creation check: another deployer, build, constructor, or passkey. | `sync` |
@@ -880,7 +880,7 @@ Future<bool> sync(String credentialId)
 
 Returns whether the credential's passkey is a signer of its wallet, and updates the status as the table shows:
 
-- The passkey that created the wallet: with this device's approval, whether rule 0 is unexpired and holds it once; without, whether the wallet's creation verifies with this passkey. A creation that fails the check marks the credential `occupied`.
+- The passkey that created the wallet: whether rule 0 is unexpired and holds it once. Without this device's approval, the wallet's creation must verify with this passkey first, and `sync` approves nothing. A creation that fails the check marks the credential `occupied`.
 - A passkey added to a wallet: whether its stored rule is unexpired and holds it once. When it does not and the stored addition transaction failed, an unapproved credential becomes `failed`.
 - Any other credential: `false`.
 
@@ -913,7 +913,7 @@ Throws:
 Future<void> deleteCredential({required String credentialId})
 ```
 
-Deletes a stored credential whose passkey is not a signer of its wallet (`sync` returns `false`), and emits `OZSmartAccountEventCredentialDeleted`. When `sync` throws `SmartAccountWalletProvenanceUnverified` with `reason.isPermanent`, it deletes the credential too.
+Deletes a stored credential when `sync` returns `false`, and emits `OZSmartAccountEventCredentialDeleted`. When `sync` throws `SmartAccountWalletProvenanceUnverified` with `reason.isPermanent`, it deletes the credential too. A `false` result permits deletion; it does not prove that the passkey has no authority over the wallet.
 
 Throws:
 
