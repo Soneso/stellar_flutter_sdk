@@ -388,14 +388,11 @@ The Horizon server from which a connect reads a wallet's creation transaction wh
 abstract class OZDeployerSigner {
   const OZDeployerSigner();
   String get address;
-  Future<OZSignAuthEntryResult> signAuthEntry(
-    String preimageXdr, {
-    required OZSignAuthEntryOptions options,
-  });
+  Future<String> signAuthEntry(String entryXdr);
 }
 ```
 
-Signs the wallet deployments of your own deployer account `address` (`G...`), so that its secret stays on your backend. The kit passes the base64 `HashIDPreimage` XDR of the deployer's authorization entry and options with the network passphrase and the deployer address. The result carries the base64 Ed25519 signature of 64 bytes over SHA-256 of the preimage bytes, and a `signerAddress` that is `null` or the deployer address. The kit verifies the signature. A failed check or a thrown error ends the call with `SmartAccountTransactionSigningFailed` (5002) and marks the stored credential `failed`. Deployments and wallet transactions with a `deployerSigner` need a relayer. [Keep the deployer key on your backend](trust-and-deployment.md#keep-the-deployer-key-on-your-backend) shows the check a signing backend runs.
+Signs the wallet deployments of your own deployer account `address` (`G...`), so that its secret stays on your backend. The kit passes the deployer's authorization entry of the creation as base64 `SorobanAuthorizationEntry` XDR, complete except for the signature, and deploys the entry the method returns as it is. If the signer throws or does not return a valid entry, the call throws `SmartAccountTransactionSigningFailed` (5002). `deployPendingCredential` tries the deployment again, also after the network refused the signatures. A call cancelled through its `cancelToken`, or by a Dio cancellation the signer throws, throws `SmartAccountTransactionSubmissionFailed` (5003) with "Operation cancelled". Deployments and wallet transactions with a `deployerSigner` need a relayer. [Keep the deployer key on your backend](trust-and-deployment.md#keep-the-deployer-key-on-your-backend) shows the check a signing backend runs.
 
 ## Wallet operations
 

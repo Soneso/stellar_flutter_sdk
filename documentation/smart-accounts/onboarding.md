@@ -238,7 +238,7 @@ After deployment, the deployer has no privileges over the contract. It cannot mo
 
 The SDK provides a default deployer derived from `SHA-256("openzeppelin-smart-account-kit")`, where the hash is used as the Ed25519 seed to generate a deterministic keypair. Its secret key is publicly derivable, so the SDK never lets it source or pay a transaction: with the default deployer, the deployment and every wallet transaction go through a relayer. Other OpenZeppelin Smart Account SDK implementations use the same derivation, so all compatible SDKs produce identical results from the same inputs. Production wallet applications will typically use a custom deployer (`deployerKeypair` or `deployerSigner` in the config) for attribution and traceability, since the deployer's public key is visible on-chain: see [Own deployer](trust-and-deployment.md#own-deployer).
 
-Every deployer must exist as an account on the network, and the deployer key's weight must meet the account's medium threshold. The default deployer's account exists on testnet and mainnet; a deployer of your own needs its own account.
+Every deployer must exist as an account on the network, and the weights of the keys that sign the deployment must together reach the account's medium threshold. The default deployer's account exists on testnet and mainnet; a deployer of your own needs its own account.
 
 On testnet, accounts are funded through Friendbot at no cost. On mainnet, deployment and contract operations require XLM for transaction fees and contract storage rent.
 

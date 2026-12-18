@@ -187,15 +187,11 @@ The kit's simulations and the `fundWallet` source-account conversion use `ADDRES
 
 ## Keep the deployer key on your backend
 
-Set `deployerSigner` to create wallets with your own deployer account while its secret key stays on your backend. An `OZDeployerSigner` gives the deployer's `address` (a `G...` address) and a `signAuthEntry` method that returns the deployer's signature. Do not set it together with `deployerKeypair`.
+Set `deployerSigner` to create wallets with your own deployer account while its secret key stays on your backend. An `OZDeployerSigner` gives the deployer's `address` (a `G...` address) and a `signAuthEntry` method. Do not set it together with `deployerKeypair`.
 
-When the kit builds a deployment, it calls `signAuthEntry` with the base64 `HashIDPreimage` XDR of the deployer's authorization entry and checks the signature it returns. The options, the signature format, and the errors are in [OZDeployerSigner](api-reference.md#ozdeployersigner).
+When the kit builds a deployment, it calls `signAuthEntry` with the deployer's authorization entry as base64 `SorobanAuthorizationEntry` XDR, complete except for the signature. Your backend returns the entry signed, and the kit deploys it as returned. The network accepts it when its signatures reach the medium threshold of the deployer account, so the account may sign with its own key or with several signers. If the signer throws or does not return a valid entry, the call throws `SmartAccountTransactionSigningFailed` (5002). `deployPendingCredential` tries the deployment again, also after the network refused the signatures.
 
-With `autoSubmit: true`, the relayer receives the host function and the signed authorization entry, builds the transaction, and pays the fees, so `relayerUrl` is required. With `autoSubmit: false`, the deployment is returned in `relayerPayload` and needs no relayer. Wallet transactions always go through the relayer.
-
-A wallet address derives from the deployer address, the credential ID, and the network. A `deployerSigner` for the account of your former `deployerKeypair` keeps every wallet address.
-
-The signer forwards the preimage to your backend:
+The signer forwards the entry to your backend:
 
 ```dart
 import 'package:dio/dio.dart';
@@ -211,19 +207,14 @@ class BackendDeployerSigner extends OZDeployerSigner {
   final Dio _dio = Dio();
 
   @override
-  Future<OZSignAuthEntryResult> signAuthEntry(
-    String preimageXdr, {
-    required OZSignAuthEntryOptions options,
-  }) async {
+  Future<String> signAuthEntry(String entryXdr) async {
     // Send the user's session with the request, so that the backend can
     // authenticate the caller.
     final response = await _dio.post<Map<String, dynamic>>(
       signUrl,
-      data: {'preimageXdr': preimageXdr},
+      data: {'entryXdr': entryXdr},
     );
-    return OZSignAuthEntryResult(
-      signedAuthEntry: response.data!['signature'] as String,
-    );
+    return response.data!['entryXdr'] as String;
   }
 }
 
@@ -242,51 +233,42 @@ final config = OZSmartAccountConfig(
 );
 ```
 
-The backend signs only a preimage that creates one of your wallets. Any other signature lets the caller deploy other code, or wallets with other signers, under your deployer:
+The backend signs only an entry that creates one of your wallets. Any other signature lets the caller deploy other code, or wallets with other signers, under your deployer. `sign` binds the signature to the network you pass, so the signed entry is valid only on your network:
 
 ```dart
-import 'dart:convert';
-
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
-/// Returns the base64 signature of [deployer] over [preimageXdr] when the
-/// preimage authorizes exactly the creation of one of your wallets, and
-/// null otherwise. Authenticate the user who asks before you call it.
-/// [expectedPolicies] is `OZPolicyManager.policiesToScVal({})` for wallets
-/// without deploy-time policies.
+/// Returns [entryXdr] signed with [signingKey] when the entry authorizes
+/// exactly the creation of one of your wallets by the deployer account
+/// [deployerAddress], and null otherwise. [signingKey] is a signer of that
+/// account, its master key or another one. Authenticate the user who asks
+/// before you call it. [expectedPolicies] is
+/// `OZPolicyManager.policiesToScVal({})` for wallets without deploy-time
+/// policies.
 String? signWalletDeployment(
-  String preimageXdr, {
-  required KeyPair deployer, // with its secret, kept on the backend
+  String entryXdr, {
+  required String deployerAddress,
+  required KeyPair signingKey, // with its secret, kept on the backend
   required Network network,
   required String accountWasmHash,
   required String webauthnVerifierAddress,
   required XdrSCVal expectedPolicies,
 }) {
-  // The preimage is untrusted: any decoding error refuses it.
+  // The entry is untrusted: any decoding error refuses it.
   try {
-    final bytes = base64Decode(preimageXdr);
-    final preimage = XdrHashIDPreimage.decode(XdrDataInputStream(bytes));
-    // Sign only bytes that decode to exactly this preimage.
-    final reencoded = XdrDataOutputStream();
-    XdrHashIDPreimage.encode(reencoded, preimage);
-    final auth = preimage.sorobanAuthorization;
-    if (base64Encode(reencoded.bytes) != base64Encode(bytes) ||
-        preimage.discriminant !=
-            XdrEnvelopeType.ENVELOPE_TYPE_SOROBAN_AUTHORIZATION ||
-        auth == null ||
-        Util.bytesToHex(auth.networkID.hash) !=
-            Util.bytesToHex(network.networkId) ||
-        auth.invocation.subInvocations.isNotEmpty) {
-      return null;
-    }
+    final entry = SorobanAuthorizationEntry.fromBase64EncodedXdr(entryXdr);
 
-    // The wallet creation: your deployer, your account WASM.
-    final create = auth.invocation.function.createContractV2HostFn;
+    // Your deployer's entry for one creation of your account WASM from
+    // your deployer address.
+    final create = entry.rootInvocation.function.createContractV2HostFn;
     final from = create?.contractIDPreimage.fromAddress;
     final wasmHash = create?.executable.wasmHash;
-    if (create == null ||
+    if (entry.credentials.addressCredentials?.address.accountId !=
+            deployerAddress ||
+        entry.rootInvocation.subInvocations.isNotEmpty ||
+        create == null ||
         from == null ||
-        Address.fromXdr(from.address).accountId != deployer.accountId ||
+        Address.fromXdr(from.address).accountId != deployerAddress ||
         wasmHash == null ||
         Util.bytesToHex(wasmHash.hash) != accountWasmHash.toLowerCase() ||
         create.constructorArgs.length != 2) {
@@ -305,6 +287,7 @@ String? signWalletDeployment(
         signer![0].sym != 'External' ||
         StrKey.encodeContractId(verifier!.hash) != webauthnVerifierAddress ||
         keyData.length <= 65 ||
+        keyData.length > OZConstants.maxExternalKeySize ||
         create.constructorArgs[1].toBase64EncodedXdrString() !=
             expectedPolicies.toBase64EncodedXdrString()) {
       return null;
@@ -320,12 +303,25 @@ String? signWalletDeployment(
         Util.bytesToHex(Util.hash(credentialId))) {
       return null;
     }
-    return base64Encode(deployer.sign(Util.hash(bytes)));
+    entry.sign(signingKey, network);
+    return entry.toBase64EncodedXdrString();
   } catch (_) {
     return null;
   }
 }
 ```
+
+An account with several signers calls `sign` once per key. `sign` appends the signatures in call order. The network accepts them only in ascending order of the raw public-key bytes, which can differ from the order of the `G...` addresses as text.
+
+### Move a released deployer key to your backend
+
+A wallet address derives from the deployer address, the credential ID, and the network, so a `deployerSigner` for the account of your former `deployerKeypair` keeps every wallet address. If app versions with that keypair are released:
+
+1. Add a signer whose weight reaches the account's medium threshold, and keep its key on your backend.
+2. Release the app with `deployerSigner` for the same address.
+3. Once your users have updated, remove the old key from the account with `setMasterKeyWeight(0)`. Before that, the remaining signers' weights must also reach the high threshold, or nobody can change the account's signers or thresholds again.
+
+The old app versions then can no longer create wallets or pay fees with the old key. They still connect to existing wallets.
 
 ## Connect without a passkey
 
