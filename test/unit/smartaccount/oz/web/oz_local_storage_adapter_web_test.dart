@@ -25,19 +25,26 @@ import 'package:web/web.dart' as web;
 /// [web.Storage] extension-type contract via a JS object whose
 /// methods are wired to a Dart-side [Map]. The shim is structurally
 /// indistinguishable from `window.localStorage` for the methods
-/// [OZLocalStorageAdapter] uses.
+/// [OZLocalStorageAdapter] uses. [failures] maps a call `<method>:<key>`
+/// of `getItem`, `setItem` or `removeItem` to the error that call throws.
 web.Storage _makeFakeStorage({
   Map<String, String>? seed,
   bool throwQuotaExceeded = false,
   bool throwSecurityError = false,
+  Map<String, Object> failures = const <String, Object>{},
 }) {
   final store = <String, String>{};
   if (seed != null) store.addAll(seed);
   final obj = JSObject();
+  void failIfSet(String method, JSString jsKey) {
+    final failure = failures['$method:${jsKey.toDart}'];
+    if (failure != null) throw failure;
+  }
 
   obj.setProperty(
     'getItem'.toJS,
     ((JSString jsKey) {
+      failIfSet('getItem', jsKey);
       final value = store[jsKey.toDart];
       return value?.toJS;
     }).toJS,
@@ -46,6 +53,7 @@ web.Storage _makeFakeStorage({
   obj.setProperty(
     'setItem'.toJS,
     ((JSString jsKey, JSString jsValue) {
+      failIfSet('setItem', jsKey);
       if (throwQuotaExceeded) {
         throw _domException(
           'QuotaExceededError',
@@ -62,6 +70,7 @@ web.Storage _makeFakeStorage({
   obj.setProperty(
     'removeItem'.toJS,
     ((JSString jsKey) {
+      failIfSet('removeItem', jsKey);
       store.remove(jsKey.toDart);
     }).toJS,
   );
@@ -101,6 +110,9 @@ JSObject _domException(String name, String message) {
   obj.setProperty('message'.toJS, message.toJS);
   return obj;
 }
+
+Matcher _failedWith<T extends SmartAccountStorageException>(Object cause) =>
+    throwsA(isA<T>().having((e) => e.cause, 'cause', same(cause)));
 
 OZStoredCredential _credential({
   String credentialId = 'cred-1',
@@ -579,18 +591,22 @@ void main() {
       final adapter = OZLocalStorageAdapter.withStorage(storage: storage);
       await adapter.save(_credential(credentialId: 'good'));
       storage.setItem('stellar_sa_credential_index', '{not-a-list}');
-      await expectLater(
-        adapter.getAll(),
-        throwsA(isA<SmartAccountStorageReadFailed>()),
+      final decodingFailure = throwsA(
+        isA<SmartAccountStorageReadFailed>().having(
+          (e) => e.cause,
+          'cause',
+          allOf(
+            isNot(isA<SmartAccountException>()),
+            predicate((Object? c) => '$c'.contains('FormatException')),
+          ),
+        ),
       );
+      await expectLater(adapter.getAll(), decodingFailure);
       await expectLater(
         adapter.save(_credential(credentialId: 'other')),
         throwsA(isA<SmartAccountStorageReadFailed>()),
       );
-      await expectLater(
-        adapter.delete('good'),
-        throwsA(isA<SmartAccountStorageReadFailed>()),
-      );
+      await expectLater(adapter.delete('good'), decodingFailure);
       expect(
         storage.getItem('stellar_sa_credential_index'),
         '{not-a-list}',
@@ -598,6 +614,67 @@ void main() {
       );
       expect(storage.getItem('stellar_sa_cred_other'), isNull);
       expect(storage.getItem('stellar_sa_cred_good'), isNotNull);
+    });
+
+    test('test_delete_storage_failures_throw_typed_with_cause', () async {
+      for (final (call, isWrite) in [
+        ('getItem:stellar_sa_credential_index', false),
+        ('removeItem:stellar_sa_cred_good', true),
+        ('setItem:stellar_sa_credential_index', true),
+      ]) {
+        final failures = <String, Object>{};
+        final storage = _makeFakeStorage(failures: failures);
+        final adapter = OZLocalStorageAdapter.withStorage(storage: storage);
+        await adapter.save(_credential(credentialId: 'good'));
+        final error = failures[call] = _domException('InvalidStateError', call);
+        await expectLater(
+          adapter.delete('good'),
+          isWrite
+              ? _failedWith<SmartAccountStorageWriteFailed>(error)
+              : _failedWith<SmartAccountStorageReadFailed>(error),
+          reason: call,
+        );
+        if (!isWrite) {
+          expect(storage.getItem('stellar_sa_cred_good'), isNotNull);
+        }
+      }
+    });
+
+    test('test_raw_storage_failures_throw_typed_with_cause', () async {
+      final cases =
+          <(String, Future<Object?> Function(OZStorageAdapter), bool)>[
+            ('getItem:stellar_sa_cred_good', (a) => a.get('good'), false),
+            ('getItem:stellar_sa_credential_index', (a) => a.getAll(), false),
+            (
+              'getItem:stellar_sa_session_current',
+              (a) => a.getSession(),
+              false,
+            ),
+            ('removeItem:stellar_sa_cred_good', (a) => a.clear(), true),
+            ('removeItem:stellar_sa_credential_index', (a) => a.clear(), true),
+            ('removeItem:stellar_sa_session_current', (a) => a.clear(), true),
+            (
+              'removeItem:stellar_sa_session_current',
+              (a) => a.clearSession(),
+              true,
+            ),
+          ];
+      for (final (call, operation, isWrite) in cases) {
+        final failures = <String, Object>{};
+        final adapter = OZLocalStorageAdapter.withStorage(
+          storage: _makeFakeStorage(failures: failures),
+        );
+        await adapter.save(_credential(credentialId: 'good'));
+        await adapter.saveSession(_session(credentialId: 'good'));
+        final error = failures[call] = _domException('InvalidStateError', call);
+        await expectLater(
+          operation(adapter),
+          isWrite
+              ? _failedWith<SmartAccountStorageWriteFailed>(error)
+              : _failedWith<SmartAccountStorageReadFailed>(error),
+          reason: call,
+        );
+      }
     });
 
     test('test_clear_removes_undecodable_entries_by_prefix', () async {

@@ -381,9 +381,12 @@ class OZSmartAccountEventEmitter {
   /// safe and removes only the registration created by this `addListener`
   /// call.
   void Function() addListener(OZSmartAccountEventListener listener) {
-    _globalListeners.add(listener);
+    // A wrapper per call, so that removal finds this registration and no
+    // other registration of the same function.
+    void registration(OZSmartAccountEvent event) => listener(event);
+    _globalListeners.add(registration);
     return () {
-      _globalListeners.remove(listener);
+      _globalListeners.remove(registration);
     };
   }
 

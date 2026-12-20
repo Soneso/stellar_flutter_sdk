@@ -146,8 +146,9 @@ class OZLocalStorageAdapter implements OZStorageAdapter {
   /// lock-held body.
   List<OZStoredCredential> _readAllCredentials() {
     final storage = _requireLocalStorage();
+    final index = _reading(_credIndexKey, () => _readIndex(storage));
     final result = <OZStoredCredential>[];
-    for (final credentialId in _readIndex(storage)) {
+    for (final credentialId in index) {
       final credential = _readCredential(storage, credentialId);
       if (credential != null) result.add(credential);
     }
@@ -161,7 +162,10 @@ class OZLocalStorageAdapter implements OZStorageAdapter {
     web.Storage storage,
     String credentialId,
   ) {
-    final json = storage.getItem(_credentialKey(credentialId));
+    final json = _reading(
+      'credential:$credentialId',
+      () => storage.getItem(_credentialKey(credentialId)),
+    );
     if (json == null) return null;
     try {
       return _deserializeCredential(json);
@@ -180,9 +184,18 @@ class OZLocalStorageAdapter implements OZStorageAdapter {
     return _withLock<void>(() {
       final storage = _requireLocalStorage();
       // Read first, so an unreadable index fails the delete before any change.
-      final index = _readIndex(storage);
-      storage.removeItem(_credentialKey(credentialId));
-      _writeIndex(storage, List<String>.from(index)..remove(credentialId));
+      final index = _reading(_credIndexKey, () => _readIndex(storage));
+      _writing(
+        'credential:$credentialId',
+        () => storage.removeItem(_credentialKey(credentialId)),
+      );
+      _writing(
+        _credIndexKey,
+        () => _writeIndex(
+          storage,
+          List<String>.from(index)..remove(credentialId),
+        ),
+      );
     });
   }
 
@@ -214,19 +227,21 @@ class OZLocalStorageAdapter implements OZStorageAdapter {
     return _withLock<void>(() {
       final storage = _requireLocalStorage();
       final credentialPrefix = _prefixedKey(_credKeyPrefix);
-      // Collected first: removing items while iterating shifts the indexes.
-      final credentialKeys = <String>[];
-      for (var i = 0; i < storage.length; i++) {
-        final key = storage.key(i);
-        if (key != null && key.startsWith(credentialPrefix)) {
-          credentialKeys.add(key);
+      _writing('credentials', () {
+        // Collected first: removing items while iterating shifts the indexes.
+        final credentialKeys = <String>[];
+        for (var i = 0; i < storage.length; i++) {
+          final key = storage.key(i);
+          if (key != null && key.startsWith(credentialPrefix)) {
+            credentialKeys.add(key);
+          }
         }
-      }
-      for (final key in credentialKeys) {
-        storage.removeItem(key);
-      }
-      storage.removeItem(_prefixedKey(_credIndexKey));
-      _clearSessionUnlocked(storage);
+        for (final key in credentialKeys) {
+          storage.removeItem(key);
+        }
+        storage.removeItem(_prefixedKey(_credIndexKey));
+        _clearSessionUnlocked(storage);
+      });
     });
   }
 
@@ -255,7 +270,10 @@ class OZLocalStorageAdapter implements OZStorageAdapter {
   Future<OZStoredSession?> getSession() {
     return _withLock<OZStoredSession?>(() {
       final storage = _requireLocalStorage();
-      final json = storage.getItem(_prefixedKey(_sessionKey));
+      final json = _reading(
+        'session',
+        () => storage.getItem(_prefixedKey(_sessionKey)),
+      );
       if (json == null) return null;
       try {
         return _deserializeSession(json);
@@ -280,7 +298,33 @@ class OZLocalStorageAdapter implements OZStorageAdapter {
   /// Removes the session entry without acquiring [_withLock]. Must only
   /// be called from inside a lock-held body.
   void _clearSessionUnlocked(web.Storage storage) {
-    storage.removeItem(_prefixedKey(_sessionKey));
+    _writing('session', () => storage.removeItem(_prefixedKey(_sessionKey)));
+  }
+
+  /// Returns the result of the storage read [body]; a raw browser failure
+  /// is thrown as [SmartAccountStorageReadFailed] for [key] with the failure
+  /// as cause, and a storage exception of [body] passes unchanged.
+  T _reading<T>(String key, T Function() body) {
+    try {
+      return body();
+    } on SmartAccountStorageException {
+      rethrow;
+    } on Object catch (e) {
+      throw SmartAccountStorageException.readFailed(key, cause: e);
+    }
+  }
+
+  /// Runs the storage write [body]; a raw browser failure is thrown as
+  /// [SmartAccountStorageWriteFailed] for [key] with the failure as cause,
+  /// and a storage exception of [body] passes unchanged.
+  void _writing(String key, void Function() body) {
+    try {
+      body();
+    } on SmartAccountStorageException {
+      rethrow;
+    } on Object catch (e) {
+      throw SmartAccountStorageException.writeFailed(key, cause: e);
+    }
   }
 
   // ---------------------------------------------------------------------------

@@ -533,6 +533,68 @@ void main() {
         _provenance(SmartAccountWalletProvenanceReason.creationHashUnknown),
       );
     });
+
+    test(
+      'without indexer a local hash nobody holds is missing history',
+      () async {
+        final b = _Birth(indexer: false);
+        final hash = testnetHash(b.creation());
+        b.rpc.getTransactionResponses.add(transactionNotFound());
+        await expectLater(
+          b.verify(localHash: hash),
+          throwsA(
+            isA<SmartAccountWalletProvenanceUnverified>()
+                .having(
+                  (e) => e.reason,
+                  'reason',
+                  SmartAccountWalletProvenanceReason.creationHistoryUnavailable,
+                )
+                .having(
+                  (e) => e.message,
+                  'message',
+                  allOf(
+                    contains(hash),
+                    contains(
+                      'Configure a full-history Horizon server as horizonUrl.',
+                    ),
+                  ),
+                ),
+          ),
+        );
+      },
+    );
+
+    test(
+      'without indexer a failed or unrelated local hash is no usable hash',
+      () async {
+        for (final local in ['failed', 'unrelated']) {
+          final b = _Birth(indexer: false);
+          final creation = b.creation();
+          final unrelated = walletCreation(
+            deployer: b.deployer,
+            credentialId: Uint8List.fromList([4]),
+          );
+          b.rpc.getTransactionResponses.add(
+            local == 'failed'
+                ? transactionFound(creation, successful: false)
+                : transactionFound(unrelated),
+          );
+          await expectLater(
+            b.verify(localHash: testnetHash(creation)),
+            throwsA(
+              isA<SmartAccountWalletProvenanceUnverified>()
+                  .having(
+                    (e) => e.reason,
+                    'reason',
+                    SmartAccountWalletProvenanceReason.creationHashUnknown,
+                  )
+                  .having((e) => e.message, 'message', contains('No usable')),
+            ),
+            reason: local,
+          );
+        }
+      },
+    );
   });
 
   group('creation history source', () {

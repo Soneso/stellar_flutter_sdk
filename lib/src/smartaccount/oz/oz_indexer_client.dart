@@ -1018,7 +1018,8 @@ class OZIndexerClient {
   /// with a `Request cancelled` message.
   ///
   /// Throws [SmartAccountInvalidAddress] when [address] is not a valid Stellar address,
-  /// [SmartAccountIndexerRequestFailed] for network or non-2xx errors, and
+  /// [SmartAccountIndexerRequestFailed] for network or non-2xx errors and an
+  /// answer it cannot decode, and
   /// [SmartAccountIndexerTimeout] when the request exceeds the configured timeout.
   Future<OZAddressLookupResponse> lookupByAddress(
     String address, {
@@ -1027,7 +1028,7 @@ class OZIndexerClient {
     requireStellarAddress(address, fieldName: 'address');
     final url = '$_baseUrl/api/lookup/address/$address';
     final body = await _performRequest(url, cancelToken: cancelToken);
-    return OZAddressLookupResponse.fromJson(_decodeJsonObject(body));
+    return _decodeModel(body, OZAddressLookupResponse.fromJson);
   }
 
   /// Gets detailed information about a smart account contract.
@@ -1039,7 +1040,8 @@ class OZIndexerClient {
   /// with a `Request cancelled` message.
   ///
   /// Throws [SmartAccountInvalidAddress] when [contractId] is not a valid contract
-  /// address, [SmartAccountIndexerRequestFailed] for network or non-2xx errors, and
+  /// address, [SmartAccountIndexerRequestFailed] for network or non-2xx errors
+  /// and an answer it cannot decode, and
   /// [SmartAccountIndexerTimeout] when the request exceeds the configured timeout.
   Future<OZContractDetailsResponse> getContract(
     String contractId, {
@@ -1048,7 +1050,7 @@ class OZIndexerClient {
     requireContractAddress(contractId, fieldName: 'contractId');
     final url = '$_baseUrl/api/contract/$contractId';
     final body = await _performRequest(url, cancelToken: cancelToken);
-    return OZContractDetailsResponse.fromJson(_decodeJsonObject(body));
+    return _decodeModel(body, OZContractDetailsResponse.fromJson);
   }
 
   /// Gets aggregate statistics from the indexer.
@@ -1057,14 +1059,15 @@ class OZIndexerClient {
   /// request; a cancelled request surfaces as [SmartAccountIndexerRequestFailed]
   /// with a `Request cancelled` message.
   ///
-  /// Throws [SmartAccountIndexerRequestFailed] for network or non-2xx errors, and
-  /// [SmartAccountIndexerTimeout] when the request exceeds the configured timeout.
+  /// Throws [SmartAccountIndexerRequestFailed] for network or non-2xx errors
+  /// and an answer it cannot decode, and [SmartAccountIndexerTimeout] when
+  /// the request exceeds the configured timeout.
   Future<OZIndexerStatsResponse> getStats({
     dio.CancelToken? cancelToken,
   }) async {
     final url = '$_baseUrl/api/stats';
     final body = await _performRequest(url, cancelToken: cancelToken);
-    return OZIndexerStatsResponse.fromJson(_decodeJsonObject(body));
+    return _decodeModel(body, OZIndexerStatsResponse.fromJson);
   }
 
   /// Checks whether the indexer service is healthy and reachable.
@@ -1219,6 +1222,21 @@ class OZIndexerClient {
       );
     }
     return parsed;
+  }
+
+  /// Decodes [body] into a response model with [fromJson]. An answer the
+  /// model cannot read is thrown as [SmartAccountIndexerRequestFailed] with
+  /// the decoding error as cause.
+  T _decodeModel<T>(String body, T Function(Map<String, dynamic>) fromJson) {
+    final json = _decodeJsonObject(body);
+    try {
+      return fromJson(json);
+    } catch (e) {
+      throw SmartAccountIndexerException.requestFailed(
+        'Indexer response does not fit the expected fields: $e',
+        cause: e,
+      );
+    }
   }
 
   String _credentialIdHex(String credentialId) =>

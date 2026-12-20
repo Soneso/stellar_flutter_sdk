@@ -593,6 +593,51 @@ void main() {
         await indexer.close();
       }
     });
+
+    test('testLookupByAddress_wrongTypedField_throwsIndexerException', () async {
+      final indexer = _client(
+        MockDioAdapter.json(
+          '{"signerAddress": "$_testAccountId", "contracts": "x", "count": 0}',
+        ),
+      );
+      try {
+        await expectLater(
+          indexer.lookupByAddress(_testAccountId),
+          throwsA(
+            isA<SmartAccountIndexerRequestFailed>().having(
+              (e) => e.cause,
+              'cause',
+              isA<TypeError>(),
+            ),
+          ),
+        );
+      } finally {
+        await indexer.close();
+      }
+    });
+
+    test('testGetContract_wrongTypedField_throwsIndexerException', () async {
+      final indexer = _client(
+        MockDioAdapter.json(
+          '{"contractId": 7, "summary": $_contractSummaryJson, '
+          '"contextRules": []}',
+        ),
+      );
+      try {
+        await expectLater(
+          indexer.getContract(_testContractId),
+          throwsA(
+            isA<SmartAccountIndexerRequestFailed>().having(
+              (e) => e.cause,
+              'cause',
+              isA<TypeError>(),
+            ),
+          ),
+        );
+      } finally {
+        await indexer.close();
+      }
+    });
   });
 
   group('OZIndexerClient - getContract', () {
@@ -810,6 +855,24 @@ void main() {
         } on SmartAccountIndexerRequestFailed catch (e) {
           expect(e.message.contains('500'), isTrue);
         }
+      } finally {
+        await indexer.close();
+      }
+    });
+
+    test('testGetStats_wrongTypedField_throwsIndexerException', () async {
+      final indexer = _client(MockDioAdapter.json('{"stats": []}'));
+      try {
+        await expectLater(
+          indexer.getStats(),
+          throwsA(
+            isA<SmartAccountIndexerRequestFailed>().having(
+              (e) => e.cause,
+              'cause',
+              isA<TypeError>(),
+            ),
+          ),
+        );
       } finally {
         await indexer.close();
       }

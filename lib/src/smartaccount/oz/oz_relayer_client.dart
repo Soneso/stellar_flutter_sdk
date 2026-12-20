@@ -405,7 +405,21 @@ class OZRelayerClient {
         ),
       );
     }
-    return (response: _readAnswer(response), uncertain: false);
+    try {
+      return (response: _readAnswer(response), uncertain: false);
+    } catch (e) {
+      // An unreadable received answer is classified as a refusal.
+      return (
+        response: OZRelayerResponse(
+          success: false,
+          error: genericErrorMessage(
+            e,
+            defaultText: 'Relayer response could not be read',
+          ),
+        ),
+        uncertain: false,
+      );
+    }
   }
 
   /// Reads the relayer's HTTP answer, a success or a refusal.
@@ -420,11 +434,11 @@ class OZRelayerClient {
       );
     }
 
-    final responseContentType = response.headers.value('content-type');
-    if (!isJsonContentType(responseContentType)) {
+    final contentTypes = response.headers['content-type'] ?? const <String>[];
+    if (contentTypes.isNotEmpty && !contentTypes.any(isJsonContentType)) {
       return OZRelayerResponse(
         success: false,
-        error: 'Unexpected Content-Type: $responseContentType',
+        error: 'Unexpected Content-Type: ${contentTypes.join(', ')}',
       );
     }
 

@@ -356,8 +356,9 @@ class OZWalletProvenance {
     required String? localHash,
     required int latestLedger,
   }) async {
+    _FetchedTransaction? local;
     if (localHash != null) {
-      final local = await _fetchTransaction(localHash);
+      local = await _fetchTransaction(localHash);
       if (local != null && local.successful) {
         final creations = _targetCreations(contractId, local);
         if (creations.v1 || creations.v2.isNotEmpty) {
@@ -372,17 +373,30 @@ class OZWalletProvenance {
         }
       }
     }
-    final claim = await _indexerClaim(contractId, credentialId, latestLedger);
-    final fetched = await _fetchTransaction(claim.hash);
-    if (fetched == null) {
+    final indexer = _kit.indexerClient;
+    if (indexer == null) {
+      if (localHash != null && local == null) {
+        throw _historyUnavailable(contractId, localHash);
+      }
       throw _provenance(
         contractId,
-        SmartAccountWalletProvenanceReason.creationHistoryUnavailable,
-        'Its creation transaction ${claim.hash} is available neither from '
-        'the RPC nor from the configured Horizon server. Configure a '
-        'full-history Horizon server as horizonUrl.',
+        SmartAccountWalletProvenanceReason.creationHashUnknown,
+        localHash == null
+            ? 'No hash of its creation transaction is known: this device '
+                  'holds none, and no indexer is configured.'
+            : 'No usable hash of its creation transaction is known on this '
+                  'device: its transaction $localHash failed or holds no '
+                  'creation of it, and no indexer is configured.',
       );
     }
+    final claim = await _indexerClaim(
+      indexer,
+      contractId,
+      credentialId,
+      latestLedger,
+    );
+    final fetched = await _fetchTransaction(claim.hash);
+    if (fetched == null) throw _historyUnavailable(contractId, claim.hash);
     return _verifyCreation(
       contractId: contractId,
       transaction: fetched,
@@ -636,20 +650,13 @@ class OZWalletProvenance {
   /// wallet's candidate in the answer. Reducer errors and a lag do not refuse
   /// a complete candidate, since only its own creation is used and checked.
   Future<_IndexerClaim> _indexerClaim(
+    OZIndexerClient indexer,
     String contractId,
     Uint8List credentialId,
     int latestLedger,
   ) async {
     Never refuse(SmartAccountWalletProvenanceReason reason, String details) =>
         throw _provenance(contractId, reason, details);
-    final indexer = _kit.indexerClient;
-    if (indexer == null) {
-      refuse(
-        SmartAccountWalletProvenanceReason.creationHashUnknown,
-        'No hash of its creation transaction is known: this device holds '
-        'none, and no indexer is configured.',
-      );
-    }
     final OZCredentialLookupResponse answer;
     try {
       answer = await indexer.lookupByCredentialId(
@@ -999,5 +1006,16 @@ class OZWalletProvenance {
     reason: reason,
     details: details,
     cause: cause,
+  );
+
+  SmartAccountWalletProvenanceUnverified _historyUnavailable(
+    String contractId,
+    String hash,
+  ) => _provenance(
+    contractId,
+    SmartAccountWalletProvenanceReason.creationHistoryUnavailable,
+    'Its creation transaction $hash is available neither from the RPC nor '
+    'from the configured Horizon server. Configure a full-history Horizon '
+    'server as horizonUrl.',
   );
 }

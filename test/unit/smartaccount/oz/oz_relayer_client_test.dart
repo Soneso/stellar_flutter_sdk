@@ -907,6 +907,42 @@ void main() {
 
   group('OZRelayerClient - JSON body parsing', () {
     test(
+      'testSendClassified_severalContentTypes_readsJsonAndRefusesOthers',
+      () async {
+        for (final (types, holdsJson) in [
+          (['text/plain', 'application/json; charset=utf-8'], true),
+          (['text/plain', 'text/html'], false),
+        ]) {
+          final relayer = _client(
+            MockDioAdapter.response(
+              responseBody: '{"success": true, "hash": "abc"}',
+              extraResponseHeaders: {'content-type': types},
+            ),
+          );
+          try {
+            final result = await relayer.sendClassified(
+              _testHostFunction(),
+              <XdrSorobanAuthorizationEntry>[_testAuthEntry()],
+            );
+            expect(result.uncertain, isFalse, reason: '$types');
+            if (holdsJson) {
+              expect(result.response.success, isTrue);
+              expect(result.response.hash, 'abc');
+            } else {
+              expect(result.response.success, isFalse);
+              expect(
+                result.response.error,
+                'Unexpected Content-Type: text/plain, text/html',
+              );
+            }
+          } finally {
+            await relayer.close();
+          }
+        }
+      },
+    );
+
+    test(
       'testSend_validJsonContentTypeWithMalformedBody_returnsFailedToParse',
       () async {
         final adapter = MockDioAdapter.response(

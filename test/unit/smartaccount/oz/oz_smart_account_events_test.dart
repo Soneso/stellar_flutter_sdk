@@ -829,6 +829,39 @@ void main() {
 
       expect(emitter.listenerCount('AnyType'), 0);
     });
+
+    test('testAddListenerUnsubscribe_removesOnlyItsOwnRegistration', () {
+      final emitter = OZSmartAccountEventEmitter();
+      var calls = 0;
+      void listener(OZSmartAccountEvent _) => calls++;
+
+      final unsubscribeFirst = emitter.addListener(listener);
+      emitter.addListener(listener);
+      unsubscribeFirst();
+      unsubscribeFirst();
+      emitter.emit(
+        const OZSmartAccountEventTransactionSubmitted(hash: 'h', success: true),
+      );
+
+      expect(calls, 1);
+    });
+
+    test('testAddListenerUnsubscribe_keepsTheOtherRegistrationsInOrder', () {
+      final emitter = OZSmartAccountEventEmitter();
+      final received = <String>[];
+      void a(OZSmartAccountEvent _) => received.add('A');
+      void b(OZSmartAccountEvent _) => received.add('B');
+
+      emitter.addListener(a);
+      emitter.addListener(b);
+      final unsubscribeSecondA = emitter.addListener(a);
+      unsubscribeSecondA();
+      emitter.emit(
+        const OZSmartAccountEventTransactionSubmitted(hash: 'h', success: true),
+      );
+
+      expect(received, ['A', 'B']);
+    });
   });
 
   group('rapid emission', () {
