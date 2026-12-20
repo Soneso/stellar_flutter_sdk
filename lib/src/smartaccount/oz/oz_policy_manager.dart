@@ -166,8 +166,9 @@ final class OZWeightedThresholdPolicyParams extends OZPolicyInstallParams {
 /// Spending limit policy parameters. Restricts the total amount spent
 /// within a rolling ledger window.
 final class OZSpendingLimitPolicyParams extends OZPolicyInstallParams {
-  /// Constructs spending limit params. [spendingLimit] must be > 0 and
-  /// [periodLedgers] must be > 0.
+  /// Constructs spending limit params. [spendingLimit] must be > 0 and within
+  /// the i128 range, and [periodLedgers] must be > 0; [toScVal] throws
+  /// [SmartAccountInvalidInput] otherwise.
   const OZSpendingLimitPolicyParams({
     required this.spendingLimit,
     required this.periodLedgers,
@@ -194,7 +195,16 @@ final class OZSpendingLimitPolicyParams extends OZPolicyInstallParams {
       );
     }
 
-    final limitI128 = Util.bigIntToI128ScVal(spendingLimit);
+    final XdrSCVal limitI128;
+    try {
+      limitI128 = Util.bigIntToI128ScVal(spendingLimit);
+    } on ArgumentError catch (e) {
+      throw SmartAccountValidationException.invalidInput(
+        'spendingLimit',
+        'Spending limit is outside the i128 range, got: $spendingLimit',
+        cause: e,
+      );
+    }
 
     final entries = <XdrSCMapEntry>[
       XdrSCMapEntry(
@@ -381,6 +391,9 @@ class OZPolicyManager {
   /// - [resolveContextRuleIds]: optional per-entry callback that supplies
   ///   the context rule IDs.
   ///
+  /// Throws [SmartAccountInvalidInput] when [spendingLimit] in base units is
+  /// outside the i128 range.
+  ///
   /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
@@ -565,6 +578,9 @@ class OZPolicyManager {
   ///   installParams: OZSimpleThresholdPolicyParams(threshold: 2),
   /// );
   /// ```
+  ///
+  /// Throws [SmartAccountInvalidInput] when the `spendingLimit` of an
+  /// [OZSpendingLimitPolicyParams] is outside the i128 range.
   ///
   /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in

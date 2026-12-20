@@ -434,6 +434,9 @@ class OZTransactionOperations {
   /// ADDRESS_V2 authorization entry for another address with
   /// [SmartAccountInvalidInput].
   ///
+  /// Throws [SmartAccountInvalidInput] when [targetFn] is blank or longer
+  /// than 32 UTF-8 bytes.
+  ///
   /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
@@ -486,6 +489,9 @@ class OZTransactionOperations {
   /// and when the simulation returns an ADDRESS or ADDRESS_V2 authorization
   /// entry for another address.
   ///
+  /// Throws [SmartAccountInvalidInput] when [targetFn] is blank or longer
+  /// than 32 UTF-8 bytes.
+  ///
   /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
@@ -524,7 +530,7 @@ class OZTransactionOperations {
 
     requireContractAddress(target, fieldName: 'target');
 
-    requireNonBlankFunctionName(targetFn);
+    requireValidFunctionName(targetFn);
 
     final invokeArgs = XdrInvokeContractArgs(
       Address.forContractId(target).toXdr(),
@@ -556,6 +562,9 @@ class OZTransactionOperations {
   ///
   /// The optional [cancelToken] follows the cancellation rules of
   /// [OZTransactionOperations].
+  ///
+  /// Throws [SmartAccountInvalidInput] when [targetFn] is blank or longer
+  /// than 32 UTF-8 bytes.
   ///
   /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
@@ -593,7 +602,7 @@ class OZTransactionOperations {
 
     requireContractAddress(target, fieldName: 'target');
 
-    requireNonBlankFunctionName(targetFn);
+    requireValidFunctionName(targetFn);
 
     final functionArgs = <XdrSCVal>[
       XdrSCVal.forAddress(Address.forContractId(target).toXdr()),

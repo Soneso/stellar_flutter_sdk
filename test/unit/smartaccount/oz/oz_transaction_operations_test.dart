@@ -677,6 +677,49 @@ void main() {
       );
     });
 
+    test('functionNameByteLimit_contractCallAndExecute', () async {
+      final deployer = KeyPair.random();
+      final simulationError = Exception('simulation reached');
+      final mock = MockSorobanServer()
+        ..getAccountDefault = Account(deployer.accountId, BigInt.one)
+        ..simulateDefault = simulationError;
+      final kit = FakePipelineKit(sorobanServer: mock, deployer: deployer)
+        ..setConnected(credentialId: _credentialId, contractId: _contractA);
+      final ops = OZTransactionOperations(kit);
+      final tooLong = throwsA(
+        isA<SmartAccountInvalidInput>().having(
+          (e) => e.message,
+          'message',
+          startsWith('Invalid input for targetFn: Function name cannot exceed'),
+        ),
+      );
+      final simulated = throwsA(
+        isA<SmartAccountTransactionSubmissionFailed>().having(
+          (e) => e.cause,
+          'cause',
+          same(simulationError),
+        ),
+      );
+
+      await expectLater(
+        () => ops.contractCall(target: _contractA, targetFn: 'a' * 33),
+        tooLong,
+      );
+      await expectLater(
+        () => ops.executeAndSubmit(target: _contractA, targetFn: 'a' * 33),
+        tooLong,
+      );
+      expect(mock.simulateCalls, isEmpty);
+      await expectLater(
+        () => ops.contractCall(target: _contractA, targetFn: 'a' * 32),
+        simulated,
+      );
+      await expectLater(
+        () => ops.executeAndSubmit(target: _contractA, targetFn: 'a' * 32),
+        simulated,
+      );
+    });
+
     test('whitespaceOnlyTargetFn_throwsInvalidInput', () async {
       final kit = FakePipelineKit()
         ..setConnected(credentialId: _credentialId, contractId: _contractA);

@@ -89,15 +89,27 @@ void requireStellarAddress(String address, {required String fieldName}) {
   }
 }
 
-/// Validates that [targetFn] is a non-blank contract function name.
+/// The XDR limit of a contract function name (`SCSymbol`), in bytes.
+const int _maxFunctionNameBytes = 32;
+
+/// Validates that [targetFn] is a non-blank contract function name of at most
+/// 32 UTF-8 bytes.
 ///
-/// Throws a [SmartAccountValidationException] (`invalidInput`) on `targetFn` when the
-/// trimmed value is empty.
-void requireNonBlankFunctionName(String targetFn) {
+/// Throws a [SmartAccountValidationException] (`invalidInput`) on `targetFn`
+/// when the trimmed value is empty or the name exceeds 32 UTF-8 bytes.
+void requireValidFunctionName(String targetFn) {
   if (targetFn.trim().isEmpty) {
     throw SmartAccountValidationException.invalidInput(
       'targetFn',
       'Function name cannot be empty',
+    );
+  }
+  final byteLength = utf8.encode(targetFn).length;
+  if (byteLength > _maxFunctionNameBytes) {
+    throw SmartAccountValidationException.invalidInput(
+      'targetFn',
+      'Function name cannot exceed $_maxFunctionNameBytes bytes, '
+          'got: $byteLength',
     );
   }
 }

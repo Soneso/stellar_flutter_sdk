@@ -433,12 +433,6 @@ class OZSmartAccountConfig {
         '$field: ${e.message}',
         cause: e,
       );
-    } on ArgumentError catch (e) {
-      // An amount outside the i128 range fails in the encoding.
-      throw SmartAccountConfigurationException.invalidConfig(
-        '$field: ${e.message ?? e}',
-        cause: e,
-      );
     }
   }
 

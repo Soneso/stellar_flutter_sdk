@@ -202,6 +202,9 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
   /// mutation function on it; use `adminContractCall` or
   /// `multiSignerAdminContractCall` for such a call.
   ///
+  /// Throws [SmartAccountInvalidInput] when [targetFn] is blank or longer
+  /// than 32 UTF-8 bytes.
+  ///
   /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
   /// [OZTransactionOperations].
@@ -250,6 +253,9 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
   /// of the smart account nests or repeats such a call, has such a call as its
   /// root that differs from this call, or has an `upgrade` root without an
   /// accepted 32-byte target hash or without the smart account as operator.
+  ///
+  /// Throws [SmartAccountInvalidInput] when [targetFn] is blank or longer
+  /// than 32 UTF-8 bytes.
   ///
   /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
@@ -319,6 +325,9 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
   /// - [resolveContextRuleIds]: this callback supplies the context-rule ids
   ///   for each auth entry of the smart account. Without it, automatic
   ///   resolution uses [selectedSigners] and the active rules.
+  ///
+  /// Throws [SmartAccountInvalidInput] when [targetFn] is blank or longer
+  /// than 32 UTF-8 bytes.
   ///
   /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
   /// deployer would source the transaction; see "Fee sponsoring" in
@@ -1055,7 +1064,7 @@ class OZMultiSignerManager implements OZMultiSignerManagerInterface {
     List<OZSelectedSigner> selectedSigners,
   ) {
     requireContractAddress(target, fieldName: 'target');
-    requireNonBlankFunctionName(targetFn);
+    requireValidFunctionName(targetFn);
 
     if (selectedSigners.isEmpty) {
       throw SmartAccountValidationException.invalidInput(

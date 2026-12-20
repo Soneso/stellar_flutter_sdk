@@ -223,6 +223,23 @@ void main() {
     });
   });
 
+  group('requireValidFunctionName', () {
+    test('testFunctionName_byteLimit', () {
+      final overLimit = throwsA(
+        isA<SmartAccountInvalidInput>().having(
+          (e) => e.message,
+          'message',
+          'Invalid input for targetFn: Function name cannot exceed 32 bytes, '
+              'got: 33',
+        ),
+      );
+      expect(() => requireValidFunctionName('a' * 33), overLimit);
+      // 11 characters of 3 UTF-8 bytes each.
+      expect(() => requireValidFunctionName('€' * 11), overLimit);
+      expect(() => requireValidFunctionName('a' * 32), returnsNormally);
+    });
+  });
+
   group('requireValidContextRuleName', () {
     test('testContextRuleName_empty_throws', () {
       expect(

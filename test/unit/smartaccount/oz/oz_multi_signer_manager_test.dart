@@ -1604,6 +1604,48 @@ void main() {
       );
     });
 
+    test('multiSignerContractCall_functionNameByteLimit', () async {
+      final simulationError = Exception('simulation reached');
+      final mock = MockSorobanServer()
+        ..getAccountDefault = Account(_validAccountAddress, BigInt.one)
+        ..simulateDefault = simulationError;
+      final kit = FakePipelineKit(sorobanServer: mock)
+        ..setConnected(credentialId: 'cred', contractId: _validContractId);
+      final manager = OZMultiSignerManager(kit);
+      Future<OZTransactionResult> call(String targetFn) =>
+          manager.multiSignerContractCall(
+            target: _validTargetContract,
+            targetFn: targetFn,
+            selectedSigners: <OZSelectedSigner>[
+              OZSelectedSignerPasskey(keyData: _passkeyKeyDataLocal(seed: 1)),
+            ],
+          );
+
+      await expectLater(
+        () => call('a' * 33),
+        throwsA(
+          isA<SmartAccountInvalidInput>().having(
+            (e) => e.message,
+            'message',
+            startsWith(
+              'Invalid input for targetFn: Function name cannot exceed',
+            ),
+          ),
+        ),
+      );
+      expect(mock.simulateCalls, isEmpty);
+      await expectLater(
+        () => call('a' * 32),
+        throwsA(
+          isA<SmartAccountTransactionSimulationFailed>().having(
+            (e) => e.cause,
+            'cause',
+            same(simulationError),
+          ),
+        ),
+      );
+    });
+
     test('simulationThrows_throwsTransactionSimulationFailed', () async {
       final mock = MockSorobanServer();
       // getAccount must succeed so the simulation throw can be exercised.

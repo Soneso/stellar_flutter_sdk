@@ -168,7 +168,6 @@ void main() {
         <String, OZPolicyInstallParams>{
           _policyAddress(0): const OZSimpleThresholdPolicyParams(threshold: 0),
         },
-        // Fails in the i128 encoding, not in the validation.
         <String, OZPolicyInstallParams>{
           _policyAddress(0): OZSpendingLimitPolicyParams(
             spendingLimit: BigInt.one << 127,
