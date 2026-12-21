@@ -193,7 +193,7 @@ import 'dart:typed_data';
 // From your app: ed25519PublicKey (Uint8List), kit (OZSmartAccountKit)
 await kit.signerManager.addEd25519(
   contextRuleId: 0,
-  verifierAddress: 'CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY',
+  verifierAddress: 'CAW2Z46INPO5VIJEILMYSSEOLBVJIIII5GOE3TN5EUURSRM2FJCF7AJ6',
   publicKey: ed25519PublicKey, // 32 bytes
 );
 ```
@@ -265,7 +265,7 @@ The contract rejects removing the final signer when the rule has no policies —
 import 'dart:typed_data';
 
 // From your app: ed25519PublicKey32 (Uint8List), kit (OZSmartAccountKit), secp256r1PublicKey65 (Uint8List), webAuthnCredentialId (Uint8List)
-// Delegated: a Stellar account (G) or contract (C) using native require_auth
+// Delegated: a Stellar account (G-address) using native require_auth
 final delegated = OZDelegatedSigner('GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ');
 
 // External: a verifier contract + key data, for WebAuthn (secp256r1) or Ed25519
@@ -275,7 +275,7 @@ final passkey = OZExternalSigner.webAuthn(
   credentialId: webAuthnCredentialId,                  // raw bytes
 );
 final ed = OZExternalSigner.ed25519(
-  verifierAddress: 'CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY',
+  verifierAddress: 'CAW2Z46INPO5VIJEILMYSSEOLBVJIIII5GOE3TN5EUURSRM2FJCF7AJ6',
   publicKey: ed25519PublicKey32, // 32 bytes
 );
 ```
@@ -314,7 +314,7 @@ for (final rule in rules) {
 
 ### The Default rule
 
-Every smart account is deployed with one rule at `id = 0`: context type `OZContextRuleTypeDefault`, name `"multisig"` (assigned by the account contract's constructor), signers `[initial passkey]`, policies `[]` unless constructor policies were supplied (see [Installing policies at deploy](#installing-policies-at-deploy)). A rule of type Default matches any operation, and an account may hold several rules of type Default (the [backup rule](#backup-rule-for-recovery) is one). Add signers/policies to rule 0 freely, but do not remove it unless you have added a rule of equivalent or greater coverage; otherwise the account becomes unusable.
+Every smart account is deployed with one rule at `id = 0`: context type `OZContextRuleTypeDefault`, name `"multisig"` (assigned by the account contract's constructor), signers `[initial passkey]`, policies `[]` unless constructor policies were supplied (see [Installing policies at deploy](#installing-policies-at-deploy)). A rule of type Default matches any operation, and an account may hold several rules of type Default (the [backup rule](#backup-rule-for-recovery) is one). Add signers/policies to rule 0 freely, and keep it: a connect with the passkey that created the wallet reads it.
 
 ### OZContextRuleType
 
@@ -426,8 +426,6 @@ await kit.contextRuleManager.addContextRule(
 // CORRECT: supply at least one signer or one policy
 ```
 
-The convenience methods on `kit.policyManager` (next section) cannot create a rule; they only install onto an existing one. To create a rule with a policy in a single transaction, use the `policies` map here.
-
 ### OZParsedContextRule
 
 ```dart
@@ -529,13 +527,11 @@ Future<OZTransactionResult> removeContextRule({
 await kit.contextRuleManager.removeContextRule(id: 3);
 ```
 
-Do not remove rule `0` (Default) unless you have added equivalent coverage.
-
 ### A multi-field rule edit is NOT atomic
 
 Adding a signer, installing a policy, and changing the expiry are each a separate on-chain submission; there is no batched rule-edit call. The non-obvious consequence an agent cannot infer from the signatures:
 
-**Add-signer changes the rule's auth context: HALT and reload.** The contract re-evaluates the rule's signer set on each call. A rule without policies needs every one of its signers, so a policy install or expiry update issued after an add-signer in the **same logical edit** is rejected by the new context. Ordering hint: apply policy/expiry changes first; then, if a signer was added and any policy/expiry work still remains, HALT: re-fetch the rule from chain and resubmit the leftover changes against the fresh state. The signers you read into local state before the add are now stale.
+**A signer added to a rule without policies must sign every later call that this rule authorizes.** After an add-signer on rule 0 without policies, the connected passkey alone no longer authorizes further edits through that rule: apply policy/expiry changes first and the signer-add last, or pass every signer of the rule in `selectedSigners`.
 
 ---
 
@@ -569,9 +565,9 @@ final result = await kit.walletOperations.createWallet(
 
 Constraints at deploy time: a spending-limit policy installs only on
 call-contract rules, so it can never be a constructor policy (the Default rule
-is not a call-contract rule; on-chain error 3227). A threshold must not exceed
+is not a call-contract rule; on-chain error 3227). A simple threshold must not exceed
 the rule's signer count, and the freshly created rule has exactly one signer
-(the creating passkey), so only `threshold: 1` is valid (error 3201 otherwise).
+(the creating passkey), so only a simple threshold of 1 is valid (error 3201 otherwise).
 Threshold 1 stays meaningful as signers are added later: the rule remains
 1-of-N, the backup-passkey pattern, instead of the no-policy default of
 N-of-N.
@@ -698,7 +694,7 @@ A weighted signer that is not also on the rule's signer list can never sign, so 
 
 #### addSpendingLimit — rolling rate limit
 
-Caps the total amount transferred by the rule's context within a rolling window measured in ledgers. The policy intercepts a `transfer` invocation (argument 2 read as `i128`), so it applies to any SEP-41 token.
+Caps the total amount transferred by the rule's context within a rolling window measured in ledgers. The policy accepts only a call to a function named `transfer` (argument 2 read as `i128`), so it applies to any SEP-41 token. It refuses every other function of the rule's contract, and a call that no signer of the rule signed, with 3223 `NotAllowed`, so the rule needs no threshold policy beside it.
 
 ```dart
 Future<OZTransactionResult> addSpendingLimit({
@@ -716,31 +712,14 @@ Future<OZTransactionResult> addSpendingLimit({
 Period constants from `Util`: `Util.ledgersPerHour` (720), `Util.ledgersPerDay` (17280). There is no week constant — compute `7 * Util.ledgersPerDay`.
 
 ```dart
-// From your app: kit (OZSmartAccountKit)
-// Limit the account to 1000 XLM per day when calling the native XLM SAC
-const nativeSac = 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';
-
-// 1. Create a CallContract rule scoping the policy to the native SAC.
-await kit.contextRuleManager.addContextRule(
-  contextType: OZContextRuleTypeCallContract(nativeSac),
-  name: 'XlmDailyLimit',
-  signers: <OZSmartAccountSigner>[OZDelegatedSigner('GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ')],
-);
-
-// 2. Install the policy on that rule.
-final rules = await kit.contextRuleManager.listContextRules();
-final ruleId = rules.lastWhere((r) => r.contextType == OZContextRuleTypeCallContract(nativeSac)).id;
+// From your app: kit (OZSmartAccountKit), ruleId (int, an existing CallContract rule for the native XLM SAC)
+// Limit transfers authorized through this rule to 1000 XLM per day
 await kit.policyManager.addSpendingLimit(
   contextRuleId: ruleId,
   policyAddress: 'CBQE7L3UNP5IR4I7IBKLS7NV256WHR5TTH26HTMUIK7WXJC6J64RSE2L',
   spendingLimit: '1000', // decimal string; SDK converts to base units (decimals defaults to 7)
   periodLedgers: Util.ledgersPerDay,
 );
-```
-
-```dart
-// WRONG: installing SpendingLimit on a Default rule -> contract error 3227 OnlyCallContractAllowed
-// CORRECT: install on a CallContract(target-token) rule
 ```
 
 Internally, `addSpendingLimit` and the underlying `OZSpendingLimitPolicyParams` carry the limit as a `BigInt` in base units. See [BigInt for i128 amounts](#bigint-for-i128) — never clamp these to a Dart `int`/JS `Number`.
@@ -926,26 +905,6 @@ final class OZSelectedSignerWallet extends OZSelectedSigner {
 
 Each `OZSelectedSignerPasskey` triggers one OS WebAuthn prompt. `OZSelectedSignerWallet` and `OZSelectedSignerEd25519` sign through `kit.externalSigners`.
 
-#### keyData-null rule (passkey selectors)
-
-In a multi-signer ceremony, every `OZSelectedSignerPasskey` MUST carry non-null `keyData`. Signer reconstruction is hoisted **outside** the per-entry loop; a `keyData: null` passkey selector throws `SmartAccountInvalidInput` ("keyData is required for passkey signers for rule resolution") before any prompt.
-
-```dart
-import 'dart:convert';
-
-// From your app: cred (OZStoredCredential), onChainSigner (OZExternalSigner)
-// WRONG: a passkey selector in a multi-signer list with keyData null
-final p = OZSelectedSignerPasskey(credentialId: cred.credentialId); // keyData null -> throws
-
-// CORRECT: supply keyData (and credentialIdBytes for allowCredentials routing)
-final passkeySigner = OZSelectedSignerPasskey(
-  credentialId: cred.credentialId,                  // Base64URL
-  credentialIdBytes: base64Url.decode(base64Url.normalize(cred.credentialId)),
-  keyData: onChainSigner.keyData,                   // pubkey || credId from the parsed rule
-  transports: cred.transports,                      // null is fine
-);
-```
-
 ### Inbound mapping: on-chain signer to OZSelectedSigner
 
 Build an `OZSelectedSigner` from a signer read off a parsed rule. Discriminate by `OZExternalSigner.keyData` length using the constants in `SmartAccountConstants`: `> secp256r1PublicKeySize` (65) is a WebAuthn passkey (65-byte pubkey followed by the credential id); `== ed25519PublicKeySize` (32) is an Ed25519 signer.
@@ -977,7 +936,7 @@ for (final signer in rule.signers) {
     available.add(OZSelectedSignerPasskey(
       credentialId: credIdStr,
       credentialIdBytes: credIdBytes,        // raw credential id bytes
-      keyData: signer.keyData,               // MUST be non-null (keyData-null rule)
+      keyData: signer.keyData,               // MUST be non-null
       transports: stored?.transports,        // look up via the credential manager
     ));
   } else if (signer is OZDelegatedSigner) {
@@ -1096,10 +1055,10 @@ Future<OZTransactionResult> multiSignerExecuteAndSubmit({
 ```
 
 ```dart
-// From your app: kit (OZSmartAccountKit)
+// From your app: kit (OZSmartAccountKit), governanceContractId (String, your deployed governance contract)
 // Governance vote authorized by two wallet signers
 await kit.multiSignerManager.multiSignerExecuteAndSubmit(
-  target: 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC',
+  target: governanceContractId,
   targetFn: 'vote',
   targetArgs: <XdrSCVal>[XdrSCVal.forU32(42), XdrSCVal.forBool(true)],
   selectedSigners: <OZSelectedSigner>[
@@ -1124,7 +1083,7 @@ Without the callback, the SDK resolves one rule ID for each invocation context o
 - Several rules remain: three steps compare them with the signers that sign. First, a rule whose signers are exactly those signers; second, a rule without policies whose signers are all among those signers. The first of these two steps that leaves exactly one rule decides. Third, when the second step finds no rule and at least one signer signs, the SDK looks at the rules with policies, a Default rule included. It takes the one whose signers include every signer that signs. Its policies decide on chain whether those signers suffice.
 - In the first two steps, a rule for the specific context (a contract call, a contract creation) is preferred over a Default rule. A Default rule matches any operation.
 
-Provide a callback when automatic resolution cannot choose one rule or to bypass auto-resolution. A call that names an expired rule through the callback fails in the contract with 3002 `UnvalidatedContext`.
+Provide a callback when automatic resolution cannot choose one rule or to bypass auto-resolution.
 
 ```dart
 // From your app: kit (OZSmartAccountKit), recipient (String), signers (List<OZSelectedSigner>), tokenSac (String)
@@ -1174,17 +1133,13 @@ await kit.externalSigners.addFromSecret(
 // In-memory Ed25519 signer
 kit.externalSigners.addEd25519FromRawKey(
   secretKeyBytes: ed25519Seed32, // raw 32-byte seed, NOT an S-strkey
-  verifierAddress: 'CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY',
+  verifierAddress: 'CAW2Z46INPO5VIJEILMYSSEOLBVJIIII5GOE3TN5EUURSRM2FJCF7AJ6',
 );
 ```
 
 ### Signing order and prompts
 
 For each auth entry, every `OZSelectedSignerPasskey` signs first, then every `OZSelectedSignerWallet`, then every `OZSelectedSignerEd25519`, each kind in list order. Each `OZSelectedSignerPasskey` triggers one WebAuthn prompt; the SDK passes its `credentialIdBytes` + `transports` as `allowCredentials` so the OS routes to the correct passkey. If a passkey prompt is cancelled, the call fails fast with `WebAuthnCancelled` and remaining signers are not prompted.
-
-### Add-before-remove (signer set safety)
-
-When changing the signer set, add the new signer and confirm success before removing the old one. Never drop the rule below its minimum viable signer set in between — a policy-free rule reduced to zero signers fails with 3004 `NoSignersAndPolicies`, and a failure between two transactions can leave the account unusable. The [Common Scenarios](#common-scenarios) rotation flow shows the pattern.
 
 ---
 
@@ -1242,7 +1197,7 @@ final reg = await webauthn.register(
 final newCredBytes = reg.credentialId;
 
 // 2. Connect to the known wallet without a passkey. connectWallet with the new
-//    passkey throws SmartAccountWalletProvenanceUnverified (2006,
+//    passkey and this contract throws SmartAccountWalletProvenanceUnverified (2006,
 //    notDerivedAddress): the wallet is at no address derived from it.
 await kit.walletOperations.connectToContract(knownContractId);
 
@@ -1371,7 +1326,7 @@ Signer, policy, and context-rule changes do not emit dedicated kit events; they 
 
 ## Contract Error Codes
 
-When the smart account contract rejects a call in simulation, `SmartAccountTransactionSimulationFailed` carries the code on `reportedContractError`, as in the [Debugging](#debugging-failed-__check_auth-via-contract-error-codes) section. A `SmartAccountTransactionSubmissionFailed` has no field for a reported contract error. Its message carries the transport error, the relayer's error text, or the base64 result XDR as received, and the SDK adds no code to it. The message of a failed deployment confirmation carries the kit's own reason, such as a missing transaction hash or a confirmed transaction without the wallet creation ([Failures](./smart_accounts.md#failures)). `OZContractErrorCodes.decodeFromMessage(e.message)` finds a code there only when that text contains `Error(Contract, #NNNN)`. The numeric value matches the contract's error enum.
+When the smart account contract rejects a call in simulation, `SmartAccountTransactionSimulationFailed` carries the code on `reportedContractError`, as in the [Debugging](#debugging-failed-__check_auth-via-contract-error-codes) section. A `SmartAccountTransactionSubmissionFailed` has no field for a reported contract error. Its message carries the transport error, the relayer's error text, or the base64 result XDR as received, and the SDK adds no code to it. `OZContractErrorCodes.decodeFromMessage(e.message)` finds a code there only when that text contains `Error(Contract, #NNNN)`. The numeric value matches the contract's error enum.
 
 ### Smart account errors (3000 range)
 

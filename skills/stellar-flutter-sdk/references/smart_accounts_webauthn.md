@@ -52,15 +52,16 @@ ships:
 
 ### How Flutter selects the implementation
 
-The web versus native implementation is chosen automatically via a conditional
-export: always import the package barrel and construct the same class name on
-every target — consumer code never branches at the call site.
+Import the package barrel on every target and construct the provider and the
+storage adapter of the platform the app runs on, as the table above shows:
+`kIsWeb ? BrowserWebAuthnProvider(...) : PlatformWebAuthnProvider(...)`.
 
 A `webauthnProvider` is required for every operation that creates or signs
 with a passkey (`createWallet`,
 `connectWallet(options: OZConnectWalletOptions(prompt: true))`,
 `authenticatePasskey`, and any passkey-signing flow). Without one those calls
-throw `WebAuthnNotSupported`. Pure read flows and a silent `connectWallet()`
+throw `WebAuthnNotSupported`; a passkey-signing flow throws
+`SmartAccountInvalidInput` (7003). Pure read flows and a silent `connectWallet()`
 with a live session do not need a provider.
 
 ---
@@ -393,7 +394,7 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 final storage = OZPlatformStorageAdapter();
 final webauthnProvider = PlatformWebAuthnProvider(
-  rpId: 'wallet.example.com',
+  rpId: 'app.example.com',
   rpName: 'My Stellar App',
 );
 
@@ -425,10 +426,9 @@ final kit = OZSmartAccountKit.create(config: config);
   value in `sha256_cert_fingerprints`. Inspect the APK with
   `apksigner verify --print-certs <apk>`.
 - **`EncryptedSharedPreferences` init failure** → Android Keystore unavailable
-  (rooted / custom ROM / old emulator). Surfaces as `SmartAccountStorageWriteFailed`. Fall
+  (rooted / custom ROM / old emulator). The SDK's plugin then fails to register, and
+  adapter calls throw `MissingPluginException`. Fall
   back to `OZInMemoryStorageAdapter` for testing only.
-- **`WebAuthnNotSupported`** → `Build.VERSION.SDK_INT < 28`. Guard kit
-  construction on the API level and present a fallback UI.
 
 ---
 
@@ -437,9 +437,6 @@ final kit = OZSmartAccountKit.create(config: config);
 `PlatformWebAuthnProvider` is the same class as on Android; the native plugin
 differs and uses Apple's `AuthenticationServices`. `OZPlatformStorageAdapter`
 stores credentials in the iOS Keychain.
-
-This applies to the iOS mobile target only; macOS desktop is not a supported
-Flutter smart-account target.
 
 ### Prerequisites
 
@@ -625,17 +622,6 @@ BrowserWebAuthnProvider({
 });
 ```
 
-### Cross-device passkeys (QR flow via transports)
-
-The browser provider forwards transport hints into the `allowCredentials`
-descriptors of `navigator.credentials.get(...)`; including `'hybrid'` is what
-makes the browser offer the cross-device "use a passkey on another device"
-QR-code flow. Transports captured at registration replay automatically on later
-authentications (see
-[`WebAuthnAllowCredential`](#webauthnallowcredential)). Construct the provider,
-hand it to `OZSmartAccountConfig`, and the kit drives register/authenticate
-internally — consumers do not call `provider.authenticate(...)` directly.
-
 ### Storage adapters (Web)
 
 ```dart
@@ -717,18 +703,14 @@ substituting `OZIndexedDBStorageAdapter` + `BrowserWebAuthnProvider`.
 
 - **`SecurityError: rpId does not match the current origin`** → the `rpId` is
   neither the origin host nor a registrable suffix. Surfaces as a
-  `WebAuthnException` whose message starts with `Security error:`.
+  `WebAuthnException` whose message starts with `WebAuthn registration failed:`
+  or `WebAuthn authentication failed:`.
 - **`NotAllowedError`** → maps to `WebAuthnCancelled`. User dismissed the
   prompt, the tab lost focus mid-ceremony, the timeout elapsed, or an extension
   intercepted the request. Also covers "no credential available" (see
   [Troubleshooting (Android)](#troubleshooting-android)).
 - **Insecure-origin error on HTTP** → serve over HTTPS, or use
   `http://localhost:<port>` with `rpId: 'localhost'` for dev.
-- **`WebAuthnNotSupported` outside the browser** → `BrowserWebAuthnProvider`
-  needs `navigator.credentials`; the non-web stub throws `UnsupportedError`,
-  and a browserless context (Node-driven test harness) throws
-  `WebAuthnNotSupported`. Mock the `WebAuthnProvider` interface for SSR / server
-  tests.
 - **Cross-origin iframe blocked** → the parent must send a `Permissions-Policy`
   header (`publickey-credentials-create=(self "<origin>"),
   publickey-credentials-get=(self "<origin>")`) and the `<iframe>` must carry
@@ -742,12 +724,6 @@ substituting `OZIndexedDBStorageAdapter` + `BrowserWebAuthnProvider`.
 ---
 
 ## Choosing an OZStorageAdapter
-
-| Platform | Recommended (production) | Fallback | Never in production |
-|----------|--------------------------|----------|---------------------|
-| Android | `OZPlatformStorageAdapter` (`EncryptedSharedPreferences` + Keystore) | `OZInMemoryStorageAdapter` for unit tests | `OZInMemoryStorageAdapter` in release builds |
-| iOS | `OZPlatformStorageAdapter` (Keychain) | `OZInMemoryStorageAdapter` for tests | `OZInMemoryStorageAdapter` |
-| Web | `OZIndexedDBStorageAdapter` | `OZLocalStorageAdapter` (small data, private-mode fallback) | `OZInMemoryStorageAdapter` |
 
 `OZStoredCredential` holds **public keys only** (no secret material), so the
 security bar is lower than for private-key storage — but session tokens and
@@ -917,6 +893,8 @@ class MyCustomWebAuthnProvider extends WebAuthnProvider {
         deviceType: 'singleDevice',
         backedUp: false,
       );
+    } on WebAuthnException {
+      rethrow; // keep WebAuthnCancelled and the other types your code throws
     } catch (e) {
       throw WebAuthnException.registrationFailed('custom register failed', cause: e);
     }
@@ -938,6 +916,8 @@ class MyCustomWebAuthnProvider extends WebAuthnProvider {
         clientDataJSON: Uint8List(0),
         signature: Uint8List(0),          // DER
       );
+    } on WebAuthnException {
+      rethrow;
     } catch (e) {
       throw WebAuthnException.authenticationFailed('custom authenticate failed', cause: e);
     }
