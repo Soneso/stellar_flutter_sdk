@@ -8,6 +8,7 @@ This page sets up passkeys for the Smart Account Kit in a Flutter Android app. A
 - A device or emulator with a passkey provider. Google Password Manager needs Google Play services and a signed-in Google account; Android 14 and later also accept other credential providers.
 - A domain you control, served over HTTPS. It becomes the relying party ID (`rpId`) of your passkeys.
 - The SHA-256 fingerprint of every certificate that signs your app.
+- The SDK as a dependency of your app: `flutter pub add stellar_flutter_sdk`.
 
 The SDK's Android plugin brings Credential Manager, the Play services passkey module, and encrypted storage; your app's Gradle files need no further dependencies.
 
@@ -100,7 +101,7 @@ OZSmartAccountKit createKit() {
         'c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1',
     webauthnVerifierAddress:
         'CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY',
-    relayerUrl: '<relayer URL>',
+    relayerUrl: 'https://smart-account-relayer-proxy-next.soneso.workers.dev',
     webauthnProvider: PlatformWebAuthnProvider(
       rpId: 'wallet.example.com', // the host of assetlinks.json
       rpName: 'My Wallet',
@@ -111,7 +112,7 @@ OZSmartAccountKit createKit() {
 }
 ```
 
-The SDK guide explains the contract values and the relayer in [Before you start](README.md#before-you-start); [Testnet values](README.md#testnet-values) holds the relayer URL to use for `<relayer URL>` on testnet.
+These are the testnet values; `relayerUrl` is our testnet proxy in front of OpenZeppelin's relayer. [Set up the kit](guide.md#set-up-the-kit) explains each argument, and [Network values](api-reference.md#network-values) lists the values of both networks.
 
 `PlatformWebAuthnProvider` takes these parameters:
 
@@ -126,7 +127,7 @@ Credential Manager shows its prompt over the app's activity. Without an attached
 
 ## Storage
 
-`OZPlatformStorageAdapter` keeps the credential records and the session in `EncryptedSharedPreferences`. The Android Keystore holds the encryption key; values are encrypted with AES-256-GCM, keys with AES-256-SIV. The records hold public keys and this device's approvals of wallets, no private key. Only your app can write them, which the kit relies on: see [Storage holds the approvals](trust-and-deployment.md#storage-holds-the-approvals).
+`OZPlatformStorageAdapter` keeps the credential records and the session in `EncryptedSharedPreferences`. The Android Keystore holds the encryption key; values are encrypted with AES-256-GCM, entry names with AES-256-SIV. The native side runs the adapter's read-modify-write sequences one at a time. The records hold public keys and this device's approvals of wallets, no private key. Only your app can write them, which the kit relies on: see [Storage holds the approvals](trust-and-deployment.md#storage-holds-the-approvals).
 
 `OZInMemoryStorageAdapter` keeps everything in memory until the app ends. Use it only for tests.
 
@@ -154,7 +155,7 @@ Credential Manager found no usable passkey provider. Possible causes: Google Pla
 The `rpId`, the app, and `assetlinks.json` do not match. Check that:
 
 - `rpId` equals the host that serves `assetlinks.json`.
-- The fingerprint of the certificate that signed the installed app is in `sha256_cert_fingerprints`. Print it with `apksigner verify --print-certs <apk-path>`.
+- The fingerprint of the certificate that signed the installed app is in `sha256_cert_fingerprints`. Print it with `apksigner verify --print-certs <apk-path>` or `keytool -printcert -jarfile <apk-path>`.
 
 ### `MissingPluginException`
 
@@ -163,3 +164,7 @@ The SDK's Android plugin is not registered. After you add the SDK, stop the app 
 ## The relying party ID is permanent
 
 A passkey belongs to the `rpId` it was created for. A passkey created for `wallet.example.com` never works with another `rpId`, so choose the domain before your first release. A passkey in Google Password Manager syncs to the user's other Android devices with the same Google account; another provider syncs by its own rules. The user deletes passkeys in the provider that stores them, for Google Password Manager also at `passwords.google.com`.
+
+## Create your first wallet
+
+The kit is ready. Go on with [Create a wallet and send a transfer](guide.md#create-a-wallet-and-send-a-transfer) in the guide.

@@ -1,6 +1,6 @@
 # Smart accounts: concepts
 
-This guide explains the concepts behind Stellar smart accounts so you can follow the [SDK guide](README.md) and start building.
+This guide explains the concepts behind Stellar smart accounts so you can follow the [guide](guide.md) and start building.
 
 No prior knowledge of smart accounts, WebAuthn, or Soroban is required. Familiarity with Stellar accounts and transactions is assumed.
 
@@ -24,7 +24,7 @@ This SDK uses the OpenZeppelin Soroban contract implementation for smart account
 
 Recovery works through multiple signers. If a passkey is lost, the remaining signers can still authorize transactions when a context rule accepts their signatures. Such a rule holds a backup signer (a second passkey, a Stellar account, or an Ed25519 key) alone, or several signers under a threshold policy that they meet. A backup signer added to the passkey's rule without policies does not help: that rule then needs both signatures ([Context rules](#context-rules)). Passkeys on modern devices also sync across devices through iCloud Keychain or Google Password Manager.
 
-Important: if a passkey is lost and the remaining signers satisfy no rule, the smart account becomes inaccessible, similar to losing a traditional secret key. Add a backup signer before a wallet holds funds: see [Back up and recover a wallet](README.md#back-up-and-recover-a-wallet).
+Important: if a passkey is lost and the remaining signers satisfy no rule, the smart account becomes inaccessible, similar to losing a traditional secret key.
 
 ---
 
@@ -42,7 +42,7 @@ Users never see or manage cryptographic keys. They authorize transactions with t
 
 ## 4. Key concepts
 
-The code snippets below show how each concept maps to SDK method calls. The `kit` object is an instance of `OZSmartAccountKit`, the SDK's main entry point, covered in the [SDK guide](README.md).
+The code snippets below show how each concept maps to SDK method calls. The `kit` object is an instance of `OZSmartAccountKit`, the SDK's main entry point; [Set up the kit](guide.md#set-up-the-kit) shows how to create it.
 
 Before diving in: an **authorization entry** is a signed statement that a specific signer has approved a specific contract operation. Soroban uses these to authorize contract calls for addresses other than the transaction's source account, such as a smart account. The transaction still carries the signature of its source account, and the fee comes from that account or from a relayer. This term comes up repeatedly below.
 
@@ -52,7 +52,9 @@ You do not need to construct on-chain data structures manually; the SDK handles 
 
 A signer is an entity authorized to approve transactions on a smart account. The contract stores signers per context rule (explained below), and each SDK call below adds the signer to the rule it names. There are three types:
 
-**Delegated**: A Stellar account (G-address) that authorizes using Soroban's built-in verification: the account signs the authorization entry with its secret key, and Soroban verifies the signature. No verifier contract is needed.
+#### Delegated
+
+A Stellar account (G-address) that authorizes using Soroban's built-in verification: the account signs the authorization entry with its secret key, and Soroban verifies the signature. No verifier contract is needed. The kit adds only Stellar accounts (`G...` addresses) as delegated signers; [Security references](trust-and-deployment.md#security-references) names the reason.
 
 On-chain representation: `Vec([Symbol("Delegated"), Address(address)])`
 
@@ -64,7 +66,9 @@ await kit.signerManager.addDelegated(
 );
 ```
 
-**Passkey (External)**: A WebAuthn public key verified by a verifier contract. The signer stores the verifier's contract address alongside a `keyData` blob containing the public key from the passkey registration concatenated with the credential ID.
+#### Passkey (External)
+
+A WebAuthn public key verified by a verifier contract. The signer stores the verifier's contract address alongside a `keyData` blob containing the public key from the passkey registration concatenated with the credential ID.
 
 On-chain representation: `Vec([Symbol("External"), Address(verifier), Bytes(publicKey + credentialId)])`
 
@@ -85,7 +89,9 @@ await kit.signerManager.addPasskey(
 );
 ```
 
-**Ed25519 (External)**: A 32-byte Ed25519 public key, verified by a verifier contract. Uses the same on-chain `External` format as passkeys, but `keyData` contains only the 32-byte public key (no credential ID). The Stellar protocol verifies Ed25519 signatures of traditional accounts itself, but a smart account is a contract and uses contract-based authorization, so every External signer needs a verifier contract, whatever its signature scheme. A Stellar account as Delegated signer is the way to use Ed25519 without a verifier.
+#### Ed25519 (External)
+
+A 32-byte Ed25519 public key, verified by a verifier contract. Uses the same on-chain `External` format as passkeys, but `keyData` contains only the 32-byte public key (no credential ID). The Stellar protocol verifies Ed25519 signatures of traditional accounts itself, but a smart account is a contract and uses contract-based authorization, so every External signer needs a verifier contract, whatever its signature scheme. A Stellar account as Delegated signer is the way to use Ed25519 without a verifier.
 
 On-chain representation: `Vec([Symbol("External"), Address(verifier), Bytes(publicKey)])`
 
@@ -157,7 +163,9 @@ A policy limits only the rule it belongs to. A transaction can go through any ru
 
 OpenZeppelin stellar-accounts 0.8.0 provides three policy implementations:
 
-**Simple Threshold**: Requires M valid signatures out of N signers. For example, 2-of-3: any two of three signers must approve the transaction.
+#### Simple Threshold
+
+Requires M valid signatures out of N signers. For example, 2-of-3: any two of three signers must approve the transaction.
 
 On-chain: stores `threshold: u32`
 
@@ -170,7 +178,9 @@ await kit.policyManager.addSimpleThreshold(
 );
 ```
 
-**Spending Limit**: Limits the total token amount spent within a rolling window of ledgers. For example, 1000 tokens per day (approximately 17,280 ledgers at 5 seconds per ledger). The policy installs only on a rule of type `CallContract` for one token contract; on any other rule type, the contract refuses it with error 3227 `OnlyCallContractAllowed`. On its rule, the policy accepts a call to the function `transfer` and reads the amount from the third argument. It refuses every other call through that rule with error 3223 `NotAllowed`.
+#### Spending Limit
+
+Limits the total token amount spent within a rolling window of ledgers. For example, 1000 tokens per day (approximately 17,280 ledgers at 5 seconds per ledger). The policy installs only on a rule of type `CallContract` for one token contract; on any other rule type, the contract refuses it with error 3227 `OnlyCallContractAllowed`. On its rule, the policy accepts a call to the function `transfer` and reads the amount from the third argument. It refuses every other call through that rule with error 3223 `NotAllowed`.
 
 On-chain: stores `spending_limit: i128, period_ledgers: u32`
 
@@ -184,7 +194,9 @@ await kit.policyManager.addSpendingLimit(
 );
 ```
 
-**Weighted Threshold**: Each signer has a weight (vote power). The sum of weights from valid signatures must meet or exceed a threshold. For example, signer A has weight 50, signer B has weight 30, signer C has weight 20, and the threshold is 80. A+B (80) and A+B+C (100) pass; A+C (70) and B+C (50) do not.
+#### Weighted Threshold
+
+Each signer has a weight (vote power). The sum of weights from valid signatures must meet or exceed a threshold. For example, signer A has weight 50, signer B has weight 30, signer C has weight 20, and the threshold is 80. A+B (80) and A+B+C (100) pass; A+C (70) and B+C (50) do not.
 
 On-chain: stores `signer_weights: Map<Signer, u32>, threshold: u32`
 
@@ -221,7 +233,7 @@ await kit.policyManager.addPolicy(
 
 The install parameters are policy-specific. Your custom policy contract defines what parameters it expects during installation.
 
-The kit can also install policies on the wallet's default rule at deploy time. Set `OZSmartAccountConfig.defaultPolicies`, or pass a per-call `policies` map to `createWallet` / `deployPendingCredential`, keyed by policy contract address with the policy's install parameters (an `OZPolicyInstallParams`) as the value. The kit passes them through the contract constructor, so the new wallet starts with those policies already enforced. A per-call map must equal `defaultPolicies` or an entry of `acceptedPolicySets`, because a connect checks the policies a wallet was created with ([Trust and deployment](trust-and-deployment.md#deployers-verifier-and-policy-sets)). The default rule starts with a single signer, and the spending-limit policy installs only on call-contract rules. Deploy-time policies therefore serve mainly a threshold of 1, which keeps the rule at 1-of-N as more signers are added, or custom policies.
+The kit can also install policies on the wallet's default rule at deploy time. Set `OZSmartAccountConfig.defaultPolicies`, or pass a per-call `policies` map to `createWallet` / `deployPendingCredential`, keyed by policy contract address with the policy's install parameters (an `OZPolicyInstallParams`) as the value. The kit passes them through the contract constructor, so the new wallet starts with those policies already enforced. A per-call map must equal `defaultPolicies` or an entry of `acceptedPolicySets`, because a connect checks the policies a wallet was created with ([Deployers, verifier, and policy sets](trust-and-deployment.md#deployers-verifier-and-policy-sets)). The default rule starts with a single signer, and the spending-limit policy installs only on call-contract rules. Deploy-time policies therefore serve mainly a threshold of 1, which keeps the rule at 1-of-N as more signers are added, or custom policies.
 
 A typical setup involves 3-5 deployed contracts: the smart account (one per user), a WebAuthn verifier (shared across all accounts on the network), and 1-3 policy contracts (also shared).
 
@@ -231,8 +243,8 @@ A typical setup involves 3-5 deployed contracts: the smart account (one per user
 
 The deployer is the Stellar account that creates the smart-account contract on-chain. It has two roles during deployment:
 
-1. **Address derivation**: The credential ID is hashed (SHA-256) to produce a salt, and the contract address is derived from the deployer's public key, the salt, and the network passphrase. The same passkey and deployer always produce the same contract address.
-2. **Signing**: The deployer authorizes the wallet creation. The default deployer and a deployer behind `deployerSigner` sign only that authorization entry; a `deployerKeypair` of your own with its secret is the source account of the deployment transaction and authorizes the creation by signing that transaction.
+1. Address derivation: The credential ID is hashed (SHA-256) to produce a salt, and the contract address is derived from the deployer's public key, the salt, and the network passphrase. The same passkey and deployer always produce the same contract address.
+2. Signing: The deployer authorizes the wallet creation. The default deployer and a deployer behind `deployerSigner` sign only that authorization entry; a `deployerKeypair` of your own with its secret is the source account of the deployment transaction and authorizes the creation by signing that transaction.
 
 After deployment, the deployer has no privileges over the contract. It cannot move funds, change signers, or modify policies. Only the configured signers can authorize operations.
 
@@ -255,7 +267,7 @@ With a relayer:
 - The relayer pays for deployment and all wallet transactions.
 - Users only need tokens in their smart account for actual transfers.
 
-The demo app's relayer works only on testnet; [Submit transactions on mainnet](trust-and-deployment.md#submit-transactions-on-mainnet) describes the options for mainnet.
+The testnet proxy of the examples works only on testnet; [Submit transactions on mainnet](trust-and-deployment.md#submit-transactions-on-mainnet) describes the options for mainnet, and [Relayer compatibility flags](trust-and-deployment.md#relayer-compatibility-flags) the settings for a relayer that cannot read protocol 27 authorization entries.
 
 SDK configuration:
 ```dart
@@ -289,7 +301,7 @@ final config = OZSmartAccountConfig(
 
 An indexer is a service that records which smart-account contracts hold a passkey as a signer and the transactions that created them.
 
-The first connect to a wallet on a device checks the transaction that created the wallet. The device that created the wallet stored that transaction's hash; any other device finds it through the indexer. Testnet and mainnet have a default indexer. [Device approval](trust-and-deployment.md#device-approval) describes the check and when a device can skip it.
+The first connect to a wallet on a device checks the transaction that created the wallet. The device that created the wallet stored that transaction's hash; any other device finds it through the indexer. Testnet and mainnet have a default indexer. [Device approval](guide.md#device-approval) describes the check and when a device can skip it.
 
 SDK configuration:
 ```dart
@@ -355,27 +367,8 @@ App builds tx --> SDK simulates --> Passkey signs auth entry --> SDK assembles t
 
 ### Reconnecting
 
-1. On app relaunch, the app calls `connectWallet()` with default options. The SDK checks for a saved session in the `OZStorageAdapter` (a platform-specific interface for persisting credentials and session data, covered in the [SDK guide](README.md)).
+1. On app relaunch, the app calls `connectWallet()` with default options. The SDK checks for a saved session in the `OZStorageAdapter` (a platform-specific interface for persisting credentials and session data, described on the page of your platform).
 2. A valid (non-expired) session reconnects silently when this device approved the session's wallet or added its passkey to it. The SDK checks the wallet's code and that the passkey is still on its context rule, without a biometric prompt, and returns `OZConnectWalletConnected`. Sessions last 7 days by default from the connect or restore that stored them, configurable with `sessionExpiryMs` in `OZSmartAccountConfig`. Otherwise `connectWallet()` returns `null`. The SDK keeps the session of a wallet this device has not approved and ends the others. A failed network request throws and keeps the session.
 3. The app can then show a "Connect" button and call `connectWallet(options: OZConnectWalletOptions(prompt: true))` when the user taps it, which triggers a WebAuthn biometric prompt.
-4. After authentication, the SDK finds the passkey's wallet: from the passkey's stored credential, or at the addresses derived from the passkey's credential ID for the configured deployer and `acceptedDeployers`. None on-chain throws `SmartAccountWalletNotFound`. If several hold a contract, the SDK returns `OZConnectWalletAmbiguous(candidates, credentialId)` with these unverified addresses, so the app can let the user pick (see the [SDK guide](README.md#reconnect-when-the-app-starts) for the picker pattern).
-5. The SDK checks the wallet: its code, its creation on a device that has not approved it yet, the passkey's rule, and the passkey's signature from step 3, so no second prompt appears. After the ambiguous result, the connect with the chosen wallet asks for the passkey a second time. [What a connect checks](trust-and-deployment.md#what-a-connect-checks) lists the checks and their errors. The SDK then records that this device approved the wallet and saves the session.
-
----
-
-## 6. What you need before starting
-
-**Deployed contracts**: For testnet development, pre-deployed contracts are available and you only need their addresses and hashes. The smart-account WASM binary is uploaded to the network once and referenced by its SHA-256 hash (a hex string). Individual smart-account contracts are then deployed from this WASM. The WebAuthn verifier is a single contract instance shared by all accounts, so it is referenced by its deployed contract address (a `C...` string, 56 characters). The SDK guide lists the [testnet values](README.md#testnet-values).
-
-Testnet contract hashes can change when contracts are upgraded or testnet is reset. WASM entries may also expire if their TTL is not extended, though they can be restored. To upload your own build, see [Use your own build](trust-and-deployment.md#use-your-own-build).
-
-**Optional infrastructure**: A relayer server if you want to sponsor transaction fees for users; required for submissions with the default deployer or a `deployerSigner`. An indexer, which a device's first connect to a wallet needs when this device has not stored the wallet's creation transaction. Testnet and mainnet have a default indexer.
-
-**Platform-specific WebAuthn setup**: Each platform requires configuration for passkey support. See the platform guides:
-- [Android](webauthn-android.md): Credential Manager, Digital Asset Links
-- [iOS](webauthn-ios.md): AuthenticationServices, apple-app-site-association
-- [Web](webauthn-web.md): Browser WebAuthn API
-
-For local development, you can deploy the contracts yourself using the OpenZeppelin stellar-contracts repository.
-
-Once these prerequisites are in place, proceed to the [SDK guide](README.md) for implementation.
+4. After authentication, the SDK finds the passkey's wallet: from the passkey's stored credential, or at the addresses derived from the passkey's credential ID for the configured deployer and `acceptedDeployers`. None on-chain throws `SmartAccountWalletNotFound`. If several hold a contract, the SDK returns `OZConnectWalletAmbiguous(candidates, credentialId)` with these unverified addresses, so the app can let the user pick (see [Reconnect at app start](guide.md#reconnect-at-app-start) for the picker pattern).
+5. The SDK checks the wallet: its code, its creation on a device that has not approved it yet, the passkey's rule, and the passkey's signature from step 3, so no second prompt appears. After the ambiguous result, the connect with the chosen wallet asks for the passkey a second time. [What a connect checks](guide.md#what-a-connect-checks) lists the checks and their errors. The SDK then records that this device approved the wallet and saves the session.

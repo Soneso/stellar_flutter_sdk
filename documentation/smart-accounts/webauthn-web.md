@@ -7,7 +7,7 @@ This page sets up passkeys for the Smart Account Kit in a Flutter web app. The b
 - A browser with WebAuthn: Chrome 67, Firefox 60, Safari 14, Edge 79, or later.
 - HTTPS for every page that asks for a passkey. For local development, `http://localhost` also works.
 
-The SDK needs no further package for the web.
+Add the SDK to your app with `flutter pub add stellar_flutter_sdk`; it needs no further package for the web.
 
 ## Step 1: Choose the relying party ID
 
@@ -38,7 +38,7 @@ OZSmartAccountKit createKit() {
         'c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1',
     webauthnVerifierAddress:
         'CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY',
-    relayerUrl: '<relayer URL>',
+    relayerUrl: 'https://smart-account-relayer-proxy-next.soneso.workers.dev',
     webauthnProvider: BrowserWebAuthnProvider(rpId: rpId, rpName: rpName),
     storage: OZIndexedDBStorageAdapter(),
   );
@@ -46,12 +46,12 @@ OZSmartAccountKit createKit() {
 }
 ```
 
-The SDK guide explains the contract values and the relayer in [Before you start](README.md#before-you-start); [Testnet values](README.md#testnet-values) holds the relayer URL to use for `<relayer URL>` on testnet.
+These are the testnet values; `relayerUrl` is our testnet proxy in front of OpenZeppelin's relayer. [Set up the kit](guide.md#set-up-the-kit) explains each argument, and [Network values](api-reference.md#network-values) lists the values of both networks.
 
-Run it locally:
+Run it locally. The testnet proxy of this example answers browser requests only from `http://localhost:9003` and `http://localhost:5173`, so serve the page on one of these ports:
 
 ```bash
-flutter run -d chrome --web-hostname=localhost --web-port=8080
+flutter run -d chrome --web-hostname=localhost --web-port=9003
 ```
 
 Build it for the production domain:
@@ -70,11 +70,11 @@ flutter build web \
 | `rpName` | `String` | required | The name shown when the user creates a passkey. |
 | `timeoutMs` | `int` | `60000` | Time limit of a passkey prompt in milliseconds, passed to the browser. |
 
-`BrowserWebAuthnProvider` works only in Flutter web builds. On other targets, its `register` and `authenticate` throw `UnsupportedError`; the [SDK guide](README.md#configure-the-kit) shows how one app picks the provider per platform.
+`BrowserWebAuthnProvider` works only in Flutter web builds. On other targets, its `register` and `authenticate` throw `UnsupportedError`; [Set up the kit](guide.md#set-up-the-kit) shows how one app picks the provider per platform.
 
 ## Storage
 
-`OZIndexedDBStorageAdapter` keeps the credential records and the session in the browser's IndexedDB for the page's origin. `OZLocalStorageAdapter` uses `window.localStorage` instead, which holds about 5 MB per origin. Both store the data unencrypted. The records hold public keys and this device's approvals of wallets, no private key. Any script that runs on your origin can change them, which matters because the kit relies on them: see [Storage holds the approvals](trust-and-deployment.md#storage-holds-the-approvals).
+`OZIndexedDBStorageAdapter` keeps the credential records and the session in the browser's IndexedDB for the page's origin. We recommend it for production: it has a larger quota than local storage. `OZLocalStorageAdapter` uses `window.localStorage` instead, which holds about 5 MB per origin; use it only for small data. Both store the data unencrypted. The records hold public keys and this device's approvals of wallets, no private key. Any script that runs on your origin can change them, which matters because the kit relies on them: see [Storage holds the approvals](trust-and-deployment.md#storage-holds-the-approvals).
 
 Where IndexedDB is unavailable, for example in some private browsing modes, the adapter throws `SmartAccountStorageReadFailed`. Fall back to local storage:
 
@@ -92,11 +92,13 @@ Future<OZStorageAdapter> webStorage() async {
 }
 ```
 
+Pass the result as `storage` of the configuration in `createKit`.
+
 ## Troubleshooting
 
 ### `WebAuthnCancelled`
 
-The browser reported `NotAllowedError`. The user closed the prompt, the prompt timed out, or the tab lost focus. Browsers also report a missing passkey for `rpId` this way.
+The browser reported `NotAllowedError`. The user closed the prompt, the prompt timed out, the tab lost focus, or a browser extension blocked the prompt. Browsers also report a missing passkey for `rpId` this way.
 
 ### `WebAuthnRegistrationFailed` or `WebAuthnAuthenticationFailed` with "Security error"
 
@@ -120,8 +122,12 @@ Browsers block WebAuthn in a cross-origin iframe by default. The browser then re
 
 ### Network requests blocked
 
-A Content Security Policy must allow, in `connect-src`, the RPC, the relayer, the indexer, and the Horizon server of your configuration, and on testnet Friendbot. The passkey prompt itself is not subject to `connect-src`.
+A Content Security Policy must allow, in `connect-src`, the RPC, the relayer, the indexer, and the Horizon server of your configuration, and on testnet Friendbot. The passkey prompt itself is not subject to `connect-src`. A relayer of your own must answer the browser's CORS preflight for your origin and allow the `Content-Type`, `X-Client-Name`, and `X-Client-Version` request headers.
 
 ## The relying party ID is permanent
 
 A passkey belongs to the `rpId` it was created for. A passkey created for `localhost` works only on `localhost`, and one created for `app.example.com` never works with another `rpId`. Moving the app to another domain, or from `app.example.com` to `example.com`, therefore needs new passkeys. Whether a passkey syncs depends on where the browser stores it, for example in iCloud Keychain or Google Password Manager.
+
+## Create your first wallet
+
+The kit is ready. Go on with [Create a wallet and send a transfer](guide.md#create-a-wallet-and-send-a-transfer) in the guide.

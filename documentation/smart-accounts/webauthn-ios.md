@@ -7,6 +7,7 @@ This page sets up passkeys for the Smart Account Kit in a Flutter iOS app. Apple
 - iOS 16 or later. On iOS 15, the provider throws `WebAuthnNotSupported`.
 - An Apple Developer account with the Associated Domains capability enabled for the App ID.
 - A domain you control, served over HTTPS. It becomes the relying party ID (`rpId`) of your passkeys.
+- The SDK as a dependency of your app: `flutter pub add stellar_flutter_sdk`.
 - A physical device with Face ID or Touch ID for end-to-end tests. The Simulator can also create passkeys.
 
 ## Step 1: Add the associated-domains entitlement
@@ -26,6 +27,8 @@ In Xcode, open `ios/Runner.xcworkspace`, select the Runner target, and add the *
 </dict>
 </plist>
 ```
+
+When you create the entitlements file by hand, declare `CODE_SIGN_ENTITLEMENTS = Runner/Runner.entitlements` in both `ios/Flutter/Debug.xcconfig` and `ios/Flutter/Release.xcconfig`.
 
 During development, append `?mode=developer` to the entry. A development-signed build then fetches the association file from your domain directly, without Apple's cache, on a device where **Associated Domains Development** is turned on in the developer settings:
 
@@ -69,7 +72,7 @@ OZSmartAccountKit createKit() {
         'c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1',
     webauthnVerifierAddress:
         'CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY',
-    relayerUrl: '<relayer URL>',
+    relayerUrl: 'https://smart-account-relayer-proxy-next.soneso.workers.dev',
     webauthnProvider: PlatformWebAuthnProvider(
       rpId: 'wallet.example.com', // the domain of the webcredentials entry
       rpName: 'My Wallet',
@@ -80,7 +83,7 @@ OZSmartAccountKit createKit() {
 }
 ```
 
-The SDK guide explains the contract values and the relayer in [Before you start](README.md#before-you-start); [Testnet values](README.md#testnet-values) holds the relayer URL to use for `<relayer URL>` on testnet.
+These are the testnet values; `relayerUrl` is our testnet proxy in front of OpenZeppelin's relayer. [Set up the kit](guide.md#set-up-the-kit) explains each argument, and [Network values](api-reference.md#network-values) lists the values of both networks.
 
 `PlatformWebAuthnProvider` takes these parameters:
 
@@ -97,7 +100,7 @@ Run the app on a device with `flutter run -d <device-id>`; `flutter devices` lis
 
 ## Storage
 
-`OZPlatformStorageAdapter` keeps the credential records and the session in the iOS Keychain of this device, readable after the first unlock following a restart. The records hold public keys and this device's approvals of wallets, no private key. Only your app can write them, which the kit relies on: see [Storage holds the approvals](trust-and-deployment.md#storage-holds-the-approvals).
+`OZPlatformStorageAdapter` keeps the credential records and the session in the iOS Keychain of this device, readable after the first unlock following a restart. The native side runs the adapter's read-modify-write sequences one at a time. The records hold public keys and this device's approvals of wallets, no private key. Only your app can write them, which the kit relies on: see [Storage holds the approvals](trust-and-deployment.md#storage-holds-the-approvals).
 
 `OZInMemoryStorageAdapter` keeps everything in memory until the app ends. Use it only for tests.
 
@@ -112,11 +115,11 @@ The user closed the prompt, or no passkey exists for `rpId` on this device. iOS 
 AuthenticationServices reported error 1004 (`ASAuthorizationError.failed`), a general failure; the exception's `cause` holds the plugin's `PlatformException`. The most common reason for the failure is that the app and the domain are not linked. Check that:
 
 - `rpId` matches an entry in `com.apple.developer.associated-domains`.
-- The association file is reachable over HTTPS and has the content type `application/json`.
+- The association file is reachable over HTTPS with at most one redirect and has the content type `application/json`.
 - The Team ID and bundle identifier in the file match the signed app.
 - During development, the entry carries `?mode=developer`, or Apple's CDN already holds the current file.
 
-The device console shows the reason: in Console.app, filter for the process `swcd`. An entry `Application is not associated with domain` means the device could not verify the association file, often because the URL is unreachable or the certificate chain is invalid.
+The device console shows the reason: in Console.app, filter for the process `swcd` or `pkd`. An entry `Application is not associated with domain` means the device could not verify the association file, often because the URL is unreachable or the certificate chain is invalid.
 
 ### `WebAuthnRegistrationFailed` or `WebAuthnAuthenticationFailed` with "timed out"
 
@@ -129,3 +132,7 @@ Enabling Associated Domains for the App ID invalidates the existing provisioning
 ## The relying party ID is permanent
 
 A passkey belongs to the `rpId` it was created for. A passkey created for `wallet.example.com` never works with another `rpId`, so choose the domain before your first release. With iCloud Keychain on, the passkey syncs to the user's other Apple devices with the same Apple Account; without it, the passkey stays on this device.
+
+## Create your first wallet
+
+The kit is ready. Go on with [Create a wallet and send a transfer](guide.md#create-a-wallet-and-send-a-transfer) in the guide.
