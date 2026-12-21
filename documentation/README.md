@@ -25,6 +25,7 @@ Welcome to the documentation for the Stellar SDK for Flutter. Whether you're bui
 - **[SEP Implementations](sep/README.md)** - Stellar Ecosystem Proposal support
 
 ### Migration Guides
+- **[Migrating to 3.15.0](migration/3.15.0.md)** - Observable changes from 3.14.0
 - **[Migrating to 3.13.0](migration/3.13.0.md)** - Observable changes from 3.12.0
 - **[Migrating to 3.12.0](migration/3.12.0.md)** - Observable changes from 3.11.0
 - **[Migrating to 3.9.0](migration/3.9.0.md)** - Observable changes from 3.8.0
