@@ -144,6 +144,52 @@ class RecordReturnTypeTest(DartSourceTestCase):
         self.assertEqual(gen.scan_public_member_count(body, 'Reader'), 0)
 
 
+class FunctionTypeMemberTest(DartSourceTestCase):
+    """A function type's parameter list is part of the type, not a member's signature."""
+
+    def assert_members(self, body: str, expected: list) -> None:
+        infos = self.parse(f'class Clock {{ {body} }}')
+        self.assertEqual(infos['Clock'].member_lines(), expected)
+        self.assertEqual(gen.scan_public_member_count(body, 'Clock'), len(expected))
+
+    def test_private_function_typed_field_is_left_out(self):
+        for body in (
+            'final DateTime Function() _now;',
+            'final Future<void> Function(Duration) _delay;',
+            'static int Function(int) _hook = _identity;',
+            'final List<void Function()> _listeners = [];',
+        ):
+            with self.subTest(body=body):
+                self.assert_members(body, [])
+
+    def test_public_function_typed_field_is_counted_once(self):
+        for body, line in (
+            ('final DateTime Function() now;', 'final DateTime Function() now'),
+            ('late final void Function(int value) handler;', 'late final void Function(int value) handler'),
+        ):
+            with self.subTest(body=body):
+                self.assert_members(body, [line])
+
+    def test_nullable_function_typed_field(self):
+        self.assert_members('void Function()? onDone;', ['void Function()? onDone'])
+        self.assert_members(
+            'static final int Function(int)? hook = null;', ['static final int Function(int)? hook']
+        )
+        self.assert_members('void Function()? _onDone;', [])
+
+    def test_method_returning_or_taking_a_function_keeps_its_name(self):
+        for body, lines in (
+            ('void Function() addListener(Object listener) => () {};',
+             ['void Function() addListener(Object listener)']),
+            ('void Function()? on<E>(void Function(E) listener) => null;',
+             ['void Function()? on<E>(void Function(E) listener)']),
+            ('void run(void Function() callback) {}', ['void run(void Function() callback)']),
+            ('void Function() _addListener(Object listener) => () {};', []),
+        ):
+            with self.subTest(body=body):
+                self.assert_members(body, lines)
+
+
 class InternalAnnotationTest(DartSourceTestCase):
     """`@internal` keeps members and declarations out, public members stay."""
 

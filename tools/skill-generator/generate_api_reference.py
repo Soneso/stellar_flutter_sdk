@@ -851,6 +851,7 @@ def scan_public_member_count(body: str, type_name: str) -> int:
         line = _member_without_skipped_annotations(raw)
         if not line:
             continue
+        line = _without_function_type_parameters(line)
 
         if _SANITY_OPERATOR_RE.search(line):
             count += 1
@@ -891,6 +892,37 @@ def scan_public_member_count(body: str, type_name: str) -> int:
             count += 1
 
     return count
+
+
+_FUNCTION_TYPE_RE = re.compile(r'(?<![\w$])Function\s*\(')
+
+
+def _without_function_type_parameters(line: str) -> str:
+    """
+    The declaration with the parameter list of every function type removed,
+    e.g. `final void Function(int)? _hook` becomes `final void Function? _hook`.
+    The member scan reads the identifier before the first `(` as a callable's
+    name, so a function type's own parameter list would otherwise make
+    `Function` the name of a field or of a method returning a function.
+    """
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch in ('"', "'"):
+            end = skip_string_literal(line, i)
+            out.append(line[i:end])
+            i = end
+            continue
+        m = _FUNCTION_TYPE_RE.match(line, i) if ch == 'F' else None
+        if m:
+            out.append('Function')
+            i = balance_parens(line, m.end() - 1) + 1
+            continue
+        out.append(ch)
+        i += 1
+    return ''.join(out)
 
 
 def _first_top_level_paren(line: str) -> int:
