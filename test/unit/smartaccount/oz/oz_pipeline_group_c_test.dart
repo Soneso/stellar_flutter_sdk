@@ -307,13 +307,18 @@ _harness({
   );
 }
 
-/// A mock that answers one `fundWallet` run on [_contractB], sending as [hash]
-/// (see [queueFundWalletAnswers]).
+/// A mock that answers one `fundWallet` run, sending as [hash] (see
+/// [queueFundWalletAnswers]).
 MockSorobanServer _fundWalletMock({required String hash}) {
   final mock = MockSorobanServer();
-  queueFundWalletAnswers(mock, nativeTokenContract: _contractB, hash: hash);
+  queueFundWalletAnswers(mock, hash: hash);
   return mock;
 }
+
+/// The amount a `fundWallet` run transfers from a balance of 1005 XLM with a
+/// resource fee of 100 stroops in the first transfer simulation: 5 XLM, that
+/// fee and the inclusion fee of 100 stroops stay in the temporary account.
+const String _fundedAmount = '999.99998';
 
 /// Builds a connected kit over [mock] whose config carries [useUpgradedAuth]
 /// and [network] (testnet by default), submitting through [relayer] when one
@@ -1036,7 +1041,7 @@ void main() {
           );
           expect(result.success, success);
           expect(result.transactionHash, 'fund-outcome');
-          expect(result.amount, success ? '1000' : isNull);
+          expect(result.amount, success ? _fundedAmount : isNull);
           expect(
             result.error,
             success ? isNull : isA<SmartAccountTransactionSubmissionFailed>(),
@@ -1162,7 +1167,7 @@ void main() {
           (request) async => http.Response('{}', 200),
         ),
       );
-      expect(funded, equals('1000'));
+      expect(funded, equals(_fundedAmount));
 
       // The temporary account is the first account fundWallet looks up.
       final tempAccountId = mock.getAccountCalls.first;
@@ -1229,6 +1234,165 @@ void main() {
       );
     });
 
+    test('fundWallet_feeAbove5Xlm_transfersBalanceLessReserveAndFee', () async {
+      const resourceFee = 166459000;
+      const resimulatedResourceFee = 166500000;
+      final mock = MockSorobanServer();
+      queueFundWalletAnswers(
+        mock,
+        hash: 'fund-fee',
+        balanceStroops: BigInt.from(10000) * BigInt.from(Util.stroopsPerXlm),
+        resourceFee: resourceFee,
+        resimulatedResourceFee: resimulatedResourceFee,
+      );
+
+      final funded = await _runFundWallet(
+        OZTransactionOperations(_fundWalletKit(mock: mock)),
+      );
+
+      expect(funded, '9978.35409');
+      // The temporary account is the first account fundWallet looks up.
+      final tempAccountId = mock.getAccountCalls.first;
+      String transferCall(int stroops) => XdrInvokeContractArgs(
+        Address.forContractId(_contractB).toXdr(),
+        'transfer',
+        <XdrSCVal>[
+          XdrSCVal.forAddress(Address.forAccountId(tempAccountId).toXdr()),
+          XdrSCVal.forAddress(Address.forContractId(_contractA).toXdr()),
+          Util.bigIntToI128ScVal(BigInt.from(stroops)),
+        ],
+      ).toBase64EncodedXdrString();
+      final expectedCall = transferCall(99783540900);
+      final sent = mock.sendCalls.single;
+      expect(
+        invokedContractCall(sent).toBase64EncodedXdrString(),
+        expectedCall,
+      );
+      expect(
+        sent.fee,
+        AbstractTransaction.MIN_BASE_FEE + resimulatedResourceFee,
+      );
+      final signedRoot =
+          XdrSorobanAuthorizationEntry.fromBase64EncodedXdrString(
+            txAuthBase64(sent.toEnvelopeXdr()).single,
+          ).rootInvocation;
+      expect(
+        signedRoot.function.contractFn!.toBase64EncodedXdrString(),
+        expectedCall,
+      );
+      // The balance read, the transfer simulation and the re-simulation.
+      expect(mock.simulateCalls, hasLength(3));
+      expect(
+        invokedContractCall(
+          mock.simulateCalls[1].transaction,
+        ).toBase64EncodedXdrString(),
+        transferCall(99950000000),
+      );
+    });
+
+    // 5 XLM, a resource fee of 166,459,000 stroops and the inclusion fee of
+    // 100 stroops.
+    const reserveAndFee = 216459100;
+    for (final (name, balance, simulations) in [
+      ('5 XLM', 50000000, 1),
+      ('5 XLM and the fee', reserveAndFee, 2),
+    ]) {
+      test('fundWallet refuses a balance of $name without sending', () async {
+        final mock = MockSorobanServer();
+        queueFundWalletAnswers(
+          mock,
+          hash: 'unused',
+          balanceStroops: BigInt.from(balance),
+          resourceFee: 166459000,
+        );
+
+        expect(
+          await captureError(
+            () => _runFundWallet(
+              OZTransactionOperations(_fundWalletKit(mock: mock)),
+            ),
+          ),
+          isA<SmartAccountTransactionSubmissionFailed>().having(
+            (e) => e.message,
+            'message',
+            'Transaction submission failed: '
+                'Insufficient balance after Friendbot funding',
+          ),
+        );
+        expect(mock.simulateCalls, hasLength(simulations));
+        expect(mock.sendCalls, isEmpty);
+      });
+    }
+
+    test('fundWallet transfers one stroop above 5 XLM and the fee', () async {
+      final mock = MockSorobanServer();
+      queueFundWalletAnswers(
+        mock,
+        hash: 'fund-one-stroop',
+        balanceStroops: BigInt.from(reserveAndFee + 1),
+        resourceFee: 166459000,
+      );
+
+      final funded = await _runFundWallet(
+        OZTransactionOperations(_fundWalletKit(mock: mock)),
+      );
+
+      expect(funded, '0.0000001');
+      expect(
+        invokedContractCall(
+          mock.sendCalls.single,
+        ).args[2].toBase64EncodedXdrString(),
+        Util.bigIntToI128ScVal(BigInt.one).toBase64EncodedXdrString(),
+      );
+    });
+
+    test('fundWallet puts the final call into the entry of the simulated call '
+        'and signs entries with another root invocation unchanged', () async {
+      final mock = _fundWalletMock(hash: 'fund-other-root');
+      late List<String> simulatedRoots;
+      mock.simulateResponses[1] = () {
+        XdrSorobanAuthorizationEntry simulatedCallEntry(
+          List<XdrSorobanAuthorizedInvocation> subInvocations,
+        ) => XdrSorobanAuthorizationEntry(
+          XdrSorobanCredentials.forSourceAccount(),
+          XdrSorobanAuthorizedInvocation(
+            XdrSorobanAuthorizedFunction.forInvokeContractArgs(
+              invokedContractCall(mock.simulateCalls.last.transaction),
+            ),
+            subInvocations,
+          ),
+        );
+        final entries = [
+          simulatedCallEntry([]),
+          _sourceAccountTransferEntry(),
+          simulatedCallEntry([_makeSourceAccountEntry().rootInvocation]),
+        ];
+        simulatedRoots = entries
+            .map((e) => e.rootInvocation.toBase64EncodedXdrString())
+            .toList();
+        return _simResponseWithAuthEntries(
+          entries: entries,
+          minResourceFee: 100,
+        );
+      };
+
+      await _runFundWallet(OZTransactionOperations(_fundWalletKit(mock: mock)));
+
+      final sent = mock.sendCalls.single;
+      final finalRoot = XdrSorobanAuthorizedInvocation(
+        XdrSorobanAuthorizedFunction.forInvokeContractArgs(
+          invokedContractCall(sent),
+        ),
+        [],
+      ).toBase64EncodedXdrString();
+      final signedRoots = txAuthBase64(sent.toEnvelopeXdr()).map(
+        (xdr) => XdrSorobanAuthorizationEntry.fromBase64EncodedXdrString(
+          xdr,
+        ).rootInvocation.toBase64EncodedXdrString(),
+      );
+      expect(signedRoots, [finalRoot, simulatedRoots[1], simulatedRoots[2]]);
+    });
+
     test('fundWallet_optOutConfig_convertsToSignedLegacyAddress', () async {
       // With useUpgradedAuth false the conversion writes legacy ADDRESS
       // credentials, still carrying the temporary account's own address, and
@@ -1241,7 +1405,7 @@ void main() {
       );
 
       final funded = await _runFundWallet(ops);
-      expect(funded, equals('1000'));
+      expect(funded, equals(_fundedAmount));
 
       // The temporary account is the first account fundWallet looks up.
       final tempAccountId = mock.getAccountCalls.first;
@@ -1547,13 +1711,21 @@ void main() {
           forceMethod: forceMethod,
         );
 
-        expect(funded, equals('1000'));
+        expect(funded, equals(_fundedAmount));
         if (relayed) {
           expect(mock.sendCalls, isEmpty);
           final body =
               jsonDecode(relayerHarness.adapter.capturedBodies.single!)
                   as Map<String, dynamic>;
           expect(body.keys, containsAll(['func', 'auth']));
+          expect(
+            XdrHostFunctionBase.fromBase64EncodedXdrString(
+              body['func'] as String,
+            ).invokeContract!.args[2].toBase64EncodedXdrString(),
+            Util.bigIntToI128ScVal(
+              BigInt.from(9999999800),
+            ).toBase64EncodedXdrString(),
+          );
         } else {
           expect(relayerHarness.adapter.capturedUrls, isEmpty);
           // The temporary account is the first account fundWallet looks up.
@@ -2174,7 +2346,7 @@ void main() {
           ),
         );
 
-        expect(funded, '1000');
+        expect(funded, _fundedAmount);
         // The temporary account is the first account fundWallet looks up.
         final tempAccountId = mock.getAccountCalls.first;
         final sent = mock.sendCalls.single;
@@ -3945,7 +4117,7 @@ void main() {
             forceMethod: relayed ? OZSubmissionMethod.relayer : null,
           );
 
-          expect(funded, equals('1000'));
+          expect(funded, equals(_fundedAmount));
           expectNoSubmittedAuth(mock, relayerHarness);
         },
       );
@@ -4047,7 +4219,7 @@ void main() {
             OZTransactionOperations(_fundWalletKit(mock: mock)),
           );
 
-          expect(funded, equals('1000'));
+          expect(funded, equals(_fundedAmount));
           expect(mock.sendCalls, hasLength(1));
           expect(signedAuthXdr, hasLength(1));
           expect(

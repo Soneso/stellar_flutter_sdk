@@ -1862,11 +1862,7 @@ void main() {
             () => _confirmedEnvelope(deployment),
           );
           h.mock.getContractDataDefault = _visibleInstanceEntry();
-          queueFundWalletAnswers(
-            h.mock,
-            nativeTokenContract: _contractA,
-            hash: 'fund-rpc',
-          );
+          queueFundWalletAnswers(h.mock, hash: 'fund-rpc');
           final friendbotAddresses = <String>[];
 
           final result = await http.runWithClient(

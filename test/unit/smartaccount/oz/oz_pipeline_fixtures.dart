@@ -823,37 +823,32 @@ class MockSorobanServer extends SorobanServer {
   }
 }
 
+/// The contract call the single operation of [transaction] invokes.
+XdrInvokeContractArgs invokedContractCall(Transaction transaction) =>
+    (transaction.operations.single as InvokeHostFunctionOperation).function
+        .toXdr()
+        .invokeContract!;
+
 /// Queues on [mock] the answers one `fundWallet` run consumes after
 /// Friendbot: account lookups that return the requested account, so the
-/// temporary account resolves; a balance read of 1005 XLM; the transfer
-/// simulation with a source-account entry for `transfer` on
-/// [nativeTokenContract] and a resource fee of 100; the latest ledger 4000;
-/// the re-simulation with a resource fee of 120; the RPC send as [hash]; and
-/// a successful poll at ledger 4100.
+/// temporary account resolves; a balance read of [balanceStroops] (1005 XLM
+/// by default); the transfer simulation with a source-account entry for the
+/// simulated call and a resource fee of [resourceFee]; the latest ledger 4000;
+/// the re-simulation with a resource fee of [resimulatedResourceFee]; the RPC
+/// send as [hash]; and a successful poll at ledger 4100.
 void queueFundWalletAnswers(
   MockSorobanServer mock, {
-  required String nativeTokenContract,
   required String hash,
+  BigInt? balanceStroops,
+  int resourceFee = 100,
+  int resimulatedResourceFee = 120,
 }) {
   mock.getAccountDefault = () =>
       Account(mock.getAccountCalls.last, BigInt.from(7));
   final balance = Util.bigIntToI128ScVal(
-    BigInt.from(1005) * BigInt.from(Util.stroopsPerXlm),
+    balanceStroops ?? BigInt.from(1005) * BigInt.from(Util.stroopsPerXlm),
   );
-  final transferEntry = XdrSorobanAuthorizationEntry(
-    XdrSorobanCredentials.forSourceAccount(),
-    XdrSorobanAuthorizedInvocation(
-      XdrSorobanAuthorizedFunction.forInvokeContractArgs(
-        XdrInvokeContractArgs(
-          XdrSCAddress.forContractId(nativeTokenContract),
-          'transfer',
-          const <XdrSCVal>[],
-        ),
-      ),
-      const <XdrSorobanAuthorizedInvocation>[],
-    ),
-  );
-  mock.simulateResponses.addAll(<SimulateTransactionResponse>[
+  mock.simulateResponses.addAll(<Object>[
     SimulateTransactionResponse(<String, dynamic>{})
       ..results = <SimulateTransactionResult>[
         SimulateTransactionResult(
@@ -861,16 +856,27 @@ void queueFundWalletAnswers(
           <String>[],
         ),
       ],
-    SimulateTransactionResponse(<String, dynamic>{})
-      ..results = <SimulateTransactionResult>[
-        SimulateTransactionResult('', <String>[
-          transferEntry.toBase64EncodedXdrString(),
-        ]),
-      ]
-      ..minResourceFee = 100,
+    () {
+      final transferEntry = XdrSorobanAuthorizationEntry(
+        XdrSorobanCredentials.forSourceAccount(),
+        XdrSorobanAuthorizedInvocation(
+          XdrSorobanAuthorizedFunction.forInvokeContractArgs(
+            invokedContractCall(mock.simulateCalls.last.transaction),
+          ),
+          const <XdrSorobanAuthorizedInvocation>[],
+        ),
+      );
+      return SimulateTransactionResponse(<String, dynamic>{})
+        ..results = <SimulateTransactionResult>[
+          SimulateTransactionResult('', <String>[
+            transferEntry.toBase64EncodedXdrString(),
+          ]),
+        ]
+        ..minResourceFee = resourceFee;
+    },
     SimulateTransactionResponse(<String, dynamic>{})
       ..results = <SimulateTransactionResult>[]
-      ..minResourceFee = 120,
+      ..minResourceFee = resimulatedResourceFee,
   ]);
   mock.latestLedgerResponses.add(
     GetLatestLedgerResponse(<String, dynamic>{})..sequence = 4000,

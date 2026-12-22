@@ -19,9 +19,10 @@ class OZConstants {
   /// Default HTTP timeout for relayer requests in milliseconds (6 minutes).
   static const int defaultRelayerTimeoutMs = 360000;
 
-  /// XLM amount retained in the temporary funding account as the minimum
-  /// balance reserve when transferring Friendbot funds to a smart-account
-  /// wallet.
+  /// XLM amount kept back in the temporary funding account, in addition to the
+  /// simulated fee of the transfer, when transferring Friendbot funds to a
+  /// smart-account wallet. It covers the account's minimum balance of 1 XLM and
+  /// a higher fee in the second simulation.
   static const int friendbotReserveXlm = 5;
 
   /// Interval in milliseconds between successive Soroban RPC visibility polls.

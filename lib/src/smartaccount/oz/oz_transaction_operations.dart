@@ -1184,8 +1184,10 @@ class OZTransactionOperations {
   /// Funds the connected smart-account wallet on testnet via Friendbot.
   ///
   /// Creates a temporary Stellar keypair, funds it through Friendbot, then
-  /// transfers the temporary account's balance (minus a small reserve) to
-  /// the smart account via the supplied SEP-41 native-token contract.
+  /// transfers the temporary account's balance to the smart account via the
+  /// supplied SEP-41 native-token contract, keeping back
+  /// [OZConstants.friendbotReserveXlm] (5 XLM) and the simulated fee of the
+  /// transfer.
   /// Converts source-account auth entries on the transfer to address
   /// credentials carrying the temp account's address and signed by the temp
   /// keypair; [OZSmartAccountConfig.useUpgradedAuth] selects the ADDRESS_V2
@@ -1328,24 +1330,25 @@ class OZTransactionOperations {
       );
     }
 
-    final transferStroops = balanceStroops - reserveStroops;
-
-    final functionArgs = <XdrSCVal>[
-      XdrSCVal.forAddress(Address.forAccountId(tempKeypair.accountId).toXdr()),
-      XdrSCVal.forAddress(Address.forContractId(connected.contractId).toXdr()),
-      Util.bigIntToI128ScVal(transferStroops),
-    ];
-    final invokeArgs = XdrInvokeContractArgs(
+    XdrInvokeContractArgs transferCall(BigInt stroops) => XdrInvokeContractArgs(
       Address.forContractId(nativeTokenContract).toXdr(),
       'transfer',
-      functionArgs,
-    );
-    final hostFunction = XdrHostFunction.forInvokingContractWithArgs(
-      invokeArgs,
+      <XdrSCVal>[
+        _addressScVal(tempKeypair.accountId),
+        _addressScVal(connected.contractId),
+        Util.bigIntToI128ScVal(stroops),
+      ],
     );
 
+    // The fee is known only from a simulation of the transfer, so the first
+    // simulation runs with the amount before the fee.
+    final provisionalStroops = balanceStroops - reserveStroops;
+    final provisionalCall = transferCall(provisionalStroops);
+
     final operation = InvokeHostFunctionOperation(
-      HostFunction.fromXdr(hostFunction),
+      HostFunction.fromXdr(
+        XdrHostFunction.forInvokingContractWithArgs(provisionalCall),
+      ),
       auth: const <SorobanAuthorizationEntry>[],
     );
     final transaction = TransactionBuilder(tempAccount)
@@ -1380,7 +1383,30 @@ class OZTransactionOperations {
       );
     }
 
+    // The network charges the maximum fee before the transfer runs, so the
+    // fee must stay in the temporary account.
+    final feeStroops = transaction.fee + (simulation.minResourceFee ?? 0);
+    final transferStroops = provisionalStroops - BigInt.from(feeStroops);
+    if (transferStroops <= BigInt.zero) {
+      throw SmartAccountTransactionException.submissionFailed(
+        'Insufficient balance after Friendbot funding',
+      );
+    }
+    final finalCall = transferCall(transferStroops);
+    final hostFunction = XdrHostFunction.forInvokingContractWithArgs(finalCall);
+
     final simulatedAuthEntries = _extractAuthEntries(simulation);
+    final provisionalCallXdr = provisionalCall.toBase64EncodedXdrString();
+    for (final entry in simulatedAuthEntries) {
+      final root = entry.rootInvocation;
+      if (root.subInvocations.isEmpty &&
+          root.function.contractFn?.toBase64EncodedXdrString() ==
+              provisionalCallXdr) {
+        root.function = XdrSorobanAuthorizedFunction.forInvokeContractArgs(
+          finalCall,
+        );
+      }
+    }
 
     final latestLedger = await _kit.sorobanServer.getLatestLedger();
     final ledgerSeq = latestLedger.sequence;
