@@ -946,7 +946,7 @@ Future<String> fundWallet({
 })
 ```
 
-Funds the connected wallet on testnet: funds a temporary account through Friendbot and transfers its balance, less `OZConstants.friendbotReserveXlm`, through the native token contract. Returns the amount as a decimal XLM string. The transfer goes through the RPC with the temporary account as source and fee payer, also with a relayer; `forceMethod` overrides the route.
+Funds the connected wallet on testnet: funds a temporary account through Friendbot and transfers its balance, less the estimated fee of the transfer and `OZConstants.friendbotReserveXlm`, through the native token contract. Returns the amount as a decimal XLM string. The transfer goes through the RPC with the temporary account as source and fee payer, also with a relayer; `forceMethod` overrides the route.
 
 Throws:
 
@@ -2001,7 +2001,7 @@ The constants of `OZContractErrorCodes` cover `SmartAccountError`, named in lowe
 | `OZConstants.maxRelayerConnectTimeoutMs` | 30000 | Upper bound of the relayer connect timeout |
 | `OZConstants.maxIndexerResponseBytes` | 1048576 | Longest indexer response body, in UTF-16 code units (`String.length`), that the client accepts after the download |
 | `OZConstants.maxRelayerResponseBytes` | 262144 | Longest relayer response body, in UTF-16 code units (`String.length`), that the client accepts after the download |
-| `OZConstants.friendbotReserveXlm` | 5 | XLM that `fundWallet` holds back from the transfer; on the RPC route the temporary account pays the fee from it |
+| `OZConstants.friendbotReserveXlm` | 5 | XLM that `fundWallet` holds back from the transfer in addition to its estimated fee |
 | `OZConstants.rpcVisibilityPollIntervalMs` | 1500 | Poll interval while `autoFund` waits for the new wallet |
 | `OZConstants.rpcVisibilityTimeoutSeconds` | 45 | How long `autoFund` waits for the new wallet |
 | `OZConstants.maxSigners` | 15 | Signers per context rule |

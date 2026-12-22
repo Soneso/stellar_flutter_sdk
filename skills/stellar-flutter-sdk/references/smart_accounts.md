@@ -922,7 +922,7 @@ The SDK simulates the host function, signs auth entries whose address matches th
 
 ### fundWallet
 
-Post-deploy testnet top-up. Generates a throw-away keypair, funds it via Friendbot, and transfers the balance (minus `OZConstants.friendbotReserveXlm`, 5 XLM) to the connected smart account via the native SAC contract. Testnet-only.
+Post-deploy testnet top-up. Generates a throw-away keypair, funds it via Friendbot, and transfers the balance (minus the estimated fee of the transfer and `OZConstants.friendbotReserveXlm`, 5 XLM) to the connected smart account via the native SAC contract. Testnet-only.
 
 ```dart
 import 'package:dio/dio.dart' as dio;
