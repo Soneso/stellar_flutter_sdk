@@ -1,7 +1,7 @@
 # SEP-0046 (Contract Meta) Compatibility Matrix
 
-**Generated:** 2026-12-10 19:22:22  
-**SDK Version:** 3.14.0  
+**Generated:** 2026-12-22 22:03:05  
+**SDK Version:** 3.15.0  
 **SEP Version:** 1.0.0  
 **SEP Status:** Active  
 **SEP URL:** https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0046.md

@@ -1,7 +1,7 @@
 # SEP-0001 (Stellar Info File) Compatibility Matrix
 
-**Generated:** 2026-12-10 19:22:13  
-**SDK Version:** 3.14.0  
+**Generated:** 2026-12-22 22:02:57  
+**SDK Version:** 3.15.0  
 **SEP Version:** 2.7.0  
 **SEP Status:** Active  
 **SEP URL:** https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0001.md

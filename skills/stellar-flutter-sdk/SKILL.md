@@ -2,10 +2,10 @@
 name: stellar-flutter-sdk
 description: Builds Stellar blockchain applications in Flutter/Dart using stellar_flutter_sdk. Use when generating Dart code for transaction building, signing, Horizon API queries, Soroban RPC, smart contract deployment and invocation, smart accounts (OpenZeppelin) with passkey / WebAuthn authentication, XDR encoding/decoding, XDR-JSON, and SEP protocol integration, with async/await and Stream patterns across Android, iOS, and Web. Reach for it when the developer mentions Stellar, blockchain, passkey, smart wallet, or biometric signing in a Flutter app.
 license: MIT
-compatibility: Requires Dart SDK >=3.8.0 <4.0.0 and stellar_flutter_sdk ^3.14.0
+compatibility: Requires Dart SDK >=3.8.0 <4.0.0 and stellar_flutter_sdk ^3.15.0
 metadata:
-  version: "1.13.0"
-  sdk_version: "3.14.0"
+  version: "1.14.0"
+  sdk_version: "3.15.0"
 ---
 
 # Stellar SDK for Flutter
@@ -18,7 +18,7 @@ The Stellar Flutter SDK (`stellar_flutter_sdk`) is a full-featured Dart library 
 
 ```yaml
 dependencies:
-  stellar_flutter_sdk: ^3.14.0
+  stellar_flutter_sdk: ^3.15.0
 ```
 
 > iOS: set the app's deployment target to 15.0 or higher. Passkey smart-account features need iOS 16 at runtime.
@@ -337,7 +337,7 @@ For contract authorization, multi-auth workflows, protocol 27 credentials (ADDRE
 
 ## 7. Smart Accounts (OpenZeppelin)
 
-Passkey-authenticated Soroban smart accounts: biometric auth, multiple signers (passkey / delegated / Ed25519), context rules, policies, and optional fee sponsoring via a relayer. Entry point: `OZSmartAccountKit.create(config:)`.
+Passkey-authenticated Soroban smart accounts: biometric auth, multiple signers (passkey / delegated / Ed25519), context rules, policies, and fee sponsoring through a relayer (required for submissions with the default deployer or a `deployerSigner`). Entry point: `OZSmartAccountKit.create(config:)`.
 
 - [Smart Accounts Guide](./references/smart_accounts.md): kit config, wallet create/connect, signer types, transactions, credentials, events, `submit` / `fundWallet`, the `externalSigners` manager, indexer
 - [Context Rules & Policies](./references/smart_accounts_policies.md): signer management, context rules, policies, multi-signer operations, common scenarios (recovery, rotation, `__check_auth` debugging), contract error codes

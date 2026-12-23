@@ -1,7 +1,7 @@
 # SEP-0047 (Contract Interface Discovery) Compatibility Matrix
 
-**Generated:** 2026-12-10 19:22:22  
-**SDK Version:** 3.14.0  
+**Generated:** 2026-12-22 22:03:06  
+**SDK Version:** 3.15.0  
 **SEP Version:** 0.1.0  
 **SEP Status:** Draft  
 **SEP URL:** https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0047.md
