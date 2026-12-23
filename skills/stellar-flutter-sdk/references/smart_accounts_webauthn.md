@@ -52,15 +52,16 @@ ships:
 
 ### How Flutter selects the implementation
 
-The web versus native implementation is chosen automatically via a conditional
-export: always import the package barrel and construct the same class name on
-every target — consumer code never branches at the call site.
+Import the package barrel on every target and construct the provider and the
+storage adapter of the platform the app runs on, as the table above shows:
+`kIsWeb ? BrowserWebAuthnProvider(...) : PlatformWebAuthnProvider(...)`.
 
 A `webauthnProvider` is required for every operation that creates or signs
 with a passkey (`createWallet`,
 `connectWallet(options: OZConnectWalletOptions(prompt: true))`,
 `authenticatePasskey`, and any passkey-signing flow). Without one those calls
-throw `WebAuthnNotSupported`. Pure read flows and a silent `connectWallet()`
+throw `WebAuthnNotSupported`; a passkey-signing flow throws
+`SmartAccountInvalidInput` (7003). Pure read flows and a silent `connectWallet()`
 with a live session do not need a provider.
 
 ---
@@ -164,7 +165,7 @@ abstract class OZStorageAdapter {
   Future<void> clear();
   // Sessions
   Future<void> saveSession(OZStoredSession session);
-  Future<OZStoredSession?> getSession();                         // null if absent OR expired
+  Future<OZStoredSession?> getSession();                         // null if absent; returns an expired session too
   Future<void> clearSession();
 }
 ```
@@ -181,6 +182,9 @@ class OZStoredCredential {
     this.contractId,              // String?  smart-account C-address once derived
     this.deploymentStatus = OZCredentialDeploymentStatus.pending,
     this.deploymentError,
+    this.deploymentTransactionHash, // String?  hash of the deployment, when known
+    this.contextRuleId,           // int?  rule of a passkey added to a wallet
+    this.birthWasmHash,           // String?  set once this device verified the wallet
     int? createdAt,               // ms since epoch; defaults to now
     this.lastUsedAt,
     this.nickname,
@@ -192,7 +196,9 @@ class OZStoredCredential {
   OZStoredCredential applyUpdate(OZStoredCredentialUpdate updates); // per-field null means no change
 }
 
-enum OZCredentialDeploymentStatus { pending, failed }  // success removes the record from storage
+// deployed: this device verified the wallet; occupied: the wallet's creation
+// contradicts the birth profile. See Lifecycle in smart_accounts.md.
+enum OZCredentialDeploymentStatus { pending, failed, deployed, occupied }
 ```
 
 ```dart
@@ -248,6 +254,8 @@ final config = OZSmartAccountConfig(
   storage: storage,             // an OZStorageAdapter; omit for OZInMemoryStorageAdapter
 );
 ```
+
+The hash in `accountWasmHash` needs a digest scheme, from the built-in table or from `authDigestSchemes`: see [Accepted account builds](./smart_accounts.md#accepted-account-builds).
 
 ---
 
@@ -356,7 +364,7 @@ changes during development.
 PlatformWebAuthnProvider({
   required String rpId,
   required String rpName,
-  int timeout = WebAuthnProvider.defaultTimeoutMs, // 60000 ms; forwarded to Credential Manager
+  int timeout = WebAuthnProvider.defaultTimeoutMs, // 60000 ms; passed to Credential Manager on Android; enforced by the plugin on iOS
   String? authenticatorAttachment,     // 'platform' | 'cross-platform' | null
 });
 ```
@@ -386,7 +394,7 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 final storage = OZPlatformStorageAdapter();
 final webauthnProvider = PlatformWebAuthnProvider(
-  rpId: 'wallet.example.com',
+  rpId: 'app.example.com',
   rpName: 'My Stellar App',
 );
 
@@ -418,10 +426,9 @@ final kit = OZSmartAccountKit.create(config: config);
   value in `sha256_cert_fingerprints`. Inspect the APK with
   `apksigner verify --print-certs <apk>`.
 - **`EncryptedSharedPreferences` init failure** → Android Keystore unavailable
-  (rooted / custom ROM / old emulator). Surfaces as `SmartAccountStorageWriteFailed`. Fall
+  (rooted / custom ROM / old emulator). The SDK's plugin then fails to register, and
+  adapter calls throw `MissingPluginException`. Fall
   back to `OZInMemoryStorageAdapter` for testing only.
-- **`WebAuthnNotSupported`** → `Build.VERSION.SDK_INT < 28`. Guard kit
-  construction on the API level and present a fallback UI.
 
 ---
 
@@ -430,9 +437,6 @@ final kit = OZSmartAccountKit.create(config: config);
 `PlatformWebAuthnProvider` is the same class as on Android; the native plugin
 differs and uses Apple's `AuthenticationServices`. `OZPlatformStorageAdapter`
 stores credentials in the iOS Keychain.
-
-This applies to the iOS mobile target only; macOS desktop is not a supported
-Flutter smart-account target.
 
 ### Prerequisites
 
@@ -618,17 +622,6 @@ BrowserWebAuthnProvider({
 });
 ```
 
-### Cross-device passkeys (QR flow via transports)
-
-The browser provider forwards transport hints into the `allowCredentials`
-descriptors of `navigator.credentials.get(...)`; including `'hybrid'` is what
-makes the browser offer the cross-device "use a passkey on another device"
-QR-code flow. Transports captured at registration replay automatically on later
-authentications (see
-[`WebAuthnAllowCredential`](#webauthnallowcredential)). Construct the provider,
-hand it to `OZSmartAccountConfig`, and the kit drives register/authenticate
-internally — consumers do not call `provider.authenticate(...)` directly.
-
 ### Storage adapters (Web)
 
 ```dart
@@ -710,18 +703,14 @@ substituting `OZIndexedDBStorageAdapter` + `BrowserWebAuthnProvider`.
 
 - **`SecurityError: rpId does not match the current origin`** → the `rpId` is
   neither the origin host nor a registrable suffix. Surfaces as a
-  `WebAuthnException` whose message starts with `Security error:`.
+  `WebAuthnException` whose message starts with `WebAuthn registration failed:`
+  or `WebAuthn authentication failed:`.
 - **`NotAllowedError`** → maps to `WebAuthnCancelled`. User dismissed the
   prompt, the tab lost focus mid-ceremony, the timeout elapsed, or an extension
   intercepted the request. Also covers "no credential available" (see
   [Troubleshooting (Android)](#troubleshooting-android)).
 - **Insecure-origin error on HTTP** → serve over HTTPS, or use
   `http://localhost:<port>` with `rpId: 'localhost'` for dev.
-- **`WebAuthnNotSupported` outside the browser** → `BrowserWebAuthnProvider`
-  needs `navigator.credentials`; the non-web stub throws `UnsupportedError`,
-  and a browserless context (Node-driven test harness) throws
-  `WebAuthnNotSupported`. Mock the `WebAuthnProvider` interface for SSR / server
-  tests.
 - **Cross-origin iframe blocked** → the parent must send a `Permissions-Policy`
   header (`publickey-credentials-create=(self "<origin>"),
   publickey-credentials-get=(self "<origin>")`) and the `<iframe>` must carry
@@ -735,12 +724,6 @@ substituting `OZIndexedDBStorageAdapter` + `BrowserWebAuthnProvider`.
 ---
 
 ## Choosing an OZStorageAdapter
-
-| Platform | Recommended (production) | Fallback | Never in production |
-|----------|--------------------------|----------|---------------------|
-| Android | `OZPlatformStorageAdapter` (`EncryptedSharedPreferences` + Keystore) | `OZInMemoryStorageAdapter` for unit tests | `OZInMemoryStorageAdapter` in release builds |
-| iOS | `OZPlatformStorageAdapter` (Keychain) | `OZInMemoryStorageAdapter` for tests | `OZInMemoryStorageAdapter` |
-| Web | `OZIndexedDBStorageAdapter` | `OZLocalStorageAdapter` (small data, private-mode fallback) | `OZInMemoryStorageAdapter` |
 
 `OZStoredCredential` holds **public keys only** (no secret material), so the
 security bar is lower than for private-key storage — but session tokens and
@@ -828,15 +811,8 @@ class MyDatabaseStorageAdapter implements OZStorageAdapter {
       _withLock(() => _write('saveSession', () => _db.saveSession(session)));
 
   @override
-  Future<OZStoredSession?> getSession() => _withLock(() async {
-        final s = await _read('getSession', () => _db.loadSession());
-        if (s == null) return null;
-        if (s.isExpired) {
-          await _write('getSession', () => _db.deleteSession());
-          return null;
-        }
-        return s;
-      });
+  Future<OZStoredSession?> getSession() =>
+      _withLock(() => _read('getSession', () => _db.loadSession()));
 
   @override
   Future<void> clearSession() =>
@@ -848,8 +824,17 @@ Contracts to satisfy:
 
 - **Concurrency safety** — multiple calls may arrive before earlier ones
   complete; serialise read-modify-write sequences.
-- **Expired-session read** — `getSession()` returns null and clears the row
-  when `OZStoredSession.isExpired` is true.
+- **Expired-session read**: `getSession()` returns the stored session, an
+  expired one included, and never clears it on read. A session restore clears
+  an expired session of a verified wallet, ends a connection made with it and
+  emits the events; an adapter that returns null for an expired session leaves
+  that connection in place and emits no event.
+- **Every field persisted**: store every field of `OZStoredCredential`,
+  `contextRuleId`, `birthWasmHash` and the statuses `deployed` and `occupied`
+  included. These fields record whether this device verified the wallet's
+  creation and the passkey, or added the passkey to the wallet.
+- **Undecodable entries**: a stored entry that cannot be decoded fails the
+  read with `SmartAccountStorageException.readFailed` (8001), in list reads too.
 - **`update` partial semantics** — apply non-null fields only via
   `OZStoredCredential.applyUpdate(updates)`; never overwrite with null.
 - **Exceptions** — wrap underlying errors in `SmartAccountStorageException.readFailed` /
@@ -869,7 +854,7 @@ non-obvious requirements are:
 
 | Field | Requirement |
 |-------|-------------|
-| `WebAuthnRegistrationResult.publicKey` | The 65-byte uncompressed P-256 point (`0x04` + X + Y). Convert COSE or SPKI output to this form in the provider: `createWallet` recovers the point from other formats, but `addNewPasskeySigner` passes the bytes unchanged and rejects anything else. |
+| `WebAuthnRegistrationResult.publicKey` | The 65-byte uncompressed P-256 point (`0x04` + X + Y) or a P-256 SubjectPublicKeyInfo; a non-empty value decides alone. When it is empty, `createWallet` and `addNewPasskeySigner` read the COSE key of the attestation's `authData`. Every key is checked on the curve; a failed check throws `SmartAccountInvalidInput` (7003). |
 | `WebAuthnRegistrationResult.credentialId` | The SDK Base64URL-encodes the raw bytes for storage. |
 | `WebAuthnRegistrationResult.attestationObject` | Raw CBOR as delivered by the authenticator; used by SDK fallback extraction. |
 | `WebAuthnAuthenticationResult.signature` | DER-encoded ECDSA P-256. The SDK normalises to compact 64-byte low-S `r \|\| s`. Do **not** pre-normalise. |
@@ -908,6 +893,8 @@ class MyCustomWebAuthnProvider extends WebAuthnProvider {
         deviceType: 'singleDevice',
         backedUp: false,
       );
+    } on WebAuthnException {
+      rethrow; // keep WebAuthnCancelled and the other types your code throws
     } catch (e) {
       throw WebAuthnException.registrationFailed('custom register failed', cause: e);
     }
@@ -929,6 +916,8 @@ class MyCustomWebAuthnProvider extends WebAuthnProvider {
         clientDataJSON: Uint8List(0),
         signature: Uint8List(0),          // DER
       );
+    } on WebAuthnException {
+      rethrow;
     } catch (e) {
       throw WebAuthnException.authenticationFailed('custom authenticate failed', cause: e);
     }
