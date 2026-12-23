@@ -44,24 +44,17 @@ import UIKit
 
     // State
 
-    /// Strong reference to the active authorization delegate.
-    ///
-    /// `ASAuthorizationController` holds a weak reference to its delegate,
-    /// so the delegate must be retained by this handler for the duration of
-    /// each authorization operation. Cleared in the delegate callback after
-    /// the result has been forwarded to Flutter.
-    ///
-    /// Typed as `NSObject?` rather than `AuthorizationDelegate?` so the
-    /// handler class remains instantiable below iOS 16 / macOS 13, where it
-    /// only ever returns `WEBAUTHN_NOT_SUPPORTED`. `AuthorizationDelegate`
-    /// is gated to those versions and is assigned here exclusively from
-    /// inside `#available` blocks.
-    private var activeDelegate: NSObject?
+    /// Creates the controller of each authorization request. Tests replace
+    /// it with a controller that shows no system sheet.
+    var makeController: (ASAuthorizationRequest) -> ASAuthorizationController = {
+        ASAuthorizationController(authorizationRequests: [$0])
+    }
 
-    /// Strong reference to the active controller, kept alive for the
-    /// duration of an authorization request. The system needs it to display
-    /// the system passkey sheet anchored to the foreground window.
-    private var activeController: ASAuthorizationController?
+    /// Schedules the timeout of each authorization request on the main
+    /// queue. Tests replace it to run the timeout at a chosen point.
+    var scheduleTimeout: (DispatchTime, DispatchWorkItem) -> Void = {
+        DispatchQueue.main.asyncAfter(deadline: $0, execute: $1)
+    }
 
     /// Window provider used to anchor the system passkey sheet on macOS.
     /// On iOS the system handles anchoring automatically.
@@ -308,30 +301,16 @@ import UIKit
         result: @escaping FlutterResult,
         onSuccess: @escaping (ASAuthorization) -> Void
     ) {
-        var hasCompleted = false
-        let completionLock = NSLock()
-        let cleanup: () -> Void = { [weak self] in
-            self?.activeDelegate = nil
-            self?.activeController = nil
-        }
-
+        let state = AuthorizationRequestState()
         let delegate = AuthorizationDelegate(
             onSuccess: { authorization in
-                completionLock.lock()
-                let alreadyDone = hasCompleted
-                hasCompleted = true
-                completionLock.unlock()
-                if alreadyDone { return }
-                cleanup()
+                guard state.claimCompletion() else { return }
+                state.release()
                 onSuccess(authorization)
             },
             onError: { [weak self] error in
-                completionLock.lock()
-                let alreadyDone = hasCompleted
-                hasCompleted = true
-                completionLock.unlock()
-                if alreadyDone { return }
-                cleanup()
+                guard state.claimCompletion() else { return }
+                state.release()
                 guard let self else {
                     // Plugin was deallocated before the delegate fired; still
                     // surface a Flutter error to unblock the awaiting caller.
@@ -349,35 +328,19 @@ import UIKit
                 ))
             }
         )
-        activeDelegate = delegate
+        state.delegate = delegate
 
-        let controller = ASAuthorizationController(authorizationRequests: [request])
+        let controller = makeController(request)
         controller.delegate = delegate
         controller.presentationContextProvider = presentationContextProvider
-        activeController = controller
 
-        // Dispatch to the main thread because `ASAuthorizationController`
-        // requires presentation on the main UI thread.
-        let dispatchBlock: () -> Void = {
-            controller.performRequests()
-        }
-        if Thread.isMainThread {
-            dispatchBlock()
-        } else {
-            DispatchQueue.main.async(execute: dispatchBlock)
-        }
-
-        // Schedule a timeout fallback. The system itself enforces a fairly
-        // generous internal timeout, but consumers expect the configurable
-        // value to apply, so we surface a synthetic error if the delegate
-        // has not been called by then.
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeout / 1000.0) { [weak self] in
-            completionLock.lock()
-            let alreadyDone = hasCompleted
-            hasCompleted = true
-            completionLock.unlock()
-            if alreadyDone { return }
-            cleanup()
+        // The configurable timeout ends a request whose delegate has not been
+        // called by then. `cancel()` dismisses the system sheet; the delegate
+        // callback it triggers finds the request ended.
+        let timeoutWorkItem = DispatchWorkItem { [weak self] in
+            guard state.claimCompletion() else { return }
+            state.controller?.cancel()
+            state.release()
             let message = "WebAuthn operation timed out after \(Int(timeout))ms"
             guard let self else {
                 // Plugin was deallocated before the timeout fired; surface a
@@ -397,6 +360,22 @@ import UIKit
             } else {
                 result(self.authenticationError(message: message))
             }
+        }
+        state.timeoutWorkItem = timeoutWorkItem
+        scheduleTimeout(.now() + timeout / 1000.0, timeoutWorkItem)
+
+        // `ASAuthorizationController` presents on the main thread. Off the
+        // main thread, the timeout can reach the main queue before the
+        // presentation; a request that already ended is never presented.
+        let present: () -> Void = {
+            guard !state.isCompleted else { return }
+            state.controller = controller
+            controller.performRequests()
+        }
+        if Thread.isMainThread {
+            present()
+        } else {
+            DispatchQueue.main.async(execute: present)
         }
     }
 
@@ -480,6 +459,48 @@ import UIKit
 
     private func notSupportedError(message: String) -> FlutterError {
         FlutterError(code: "WEBAUTHN_NOT_SUPPORTED", message: message, details: nil)
+    }
+}
+
+// AuthorizationRequestState
+
+/// State of one authorization request: its controller once presented, its
+/// delegate, which `ASAuthorizationController` holds only weakly, and its
+/// timeout. The main queue holds the timeout work item until its deadline,
+/// and the work item holds this state, so the state lives as long as the
+/// request.
+@available(iOS 16.0, macOS 13.0, *)
+private final class AuthorizationRequestState {
+
+    var controller: ASAuthorizationController?
+    var delegate: AuthorizationDelegate?
+    var timeoutWorkItem: DispatchWorkItem?
+
+    private let lock = NSLock()
+    private var completed = false
+
+    var isCompleted: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return completed
+    }
+
+    /// Ends the request. Returns true for the first caller only, which
+    /// delivers the result.
+    func claimCompletion() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if completed { return false }
+        completed = true
+        return true
+    }
+
+    /// Cancels the timeout and drops the controller and the delegate.
+    func release() {
+        timeoutWorkItem?.cancel()
+        timeoutWorkItem = nil
+        controller = nil
+        delegate = nil
     }
 }
 
@@ -588,13 +609,6 @@ private enum WebAuthnAttestationParser {
     /// Size of an uncompressed secp256r1 public key (`0x04 || X || Y`).
     static let uncompressedKeySize: Int = 65
 
-    /// 10-byte CBOR map prefix that begins an ES256 COSE key for secp256r1.
-    /// Encodes: `1:2, 3:-7, -1:1, -2: bstr(32)` header.
-    static let coseEs256KeyPrefix: [UInt8] = [
-        0xa5, 0x01, 0x02, 0x03, 0x26,
-        0x20, 0x01, 0x21, 0x58, 0x20,
-    ]
-
     /// CBOR-encoded `"authData"` text-string key (text string len 8 + ASCII).
     static let authDataKey: [UInt8] = [
         0x68, 0x61, 0x75, 0x74, 0x68, 0x44, 0x61, 0x74, 0x61,
@@ -661,10 +675,9 @@ private enum WebAuthnAttestationParser {
         guard coseStart < authData.count else { return nil }
         let coseSlice = Array(authData[coseStart..<authData.count])
 
-        if let key = extractByMapIteration(coseSlice) {
-            return key
-        }
-        return extractByPattern(coseSlice)
+        // The COSE key is read as a CBOR map; the Dart side checks the point
+        // on the curve.
+        return extractByMapIteration(coseSlice)
     }
 
     static func parseAuthenticatorFlags(
@@ -927,19 +940,6 @@ private enum WebAuthnAttestationParser {
         return buildUncompressedKey(x: xv, y: yv)
     }
 
-    private static func extractByPattern(_ data: [UInt8]) -> [UInt8]? {
-        guard let prefixIndex = findSubarray(data, needle: coseEs256KeyPrefix) else {
-            return nil
-        }
-        let xStart = prefixIndex + coseEs256KeyPrefix.count
-        let yStart = xStart + 32 + 3
-        let required = yStart + 32
-        guard data.count >= required else { return nil }
-        let xv = Array(data[xStart..<(xStart + 32)])
-        let yv = Array(data[yStart..<(yStart + 32)])
-        return buildUncompressedKey(x: xv, y: yv)
-    }
-
     private static func buildUncompressedKey(x: [UInt8], y: [UInt8]) -> [UInt8] {
         var out = [UInt8](repeating: 0, count: uncompressedKeySize)
         out[0] = 0x04
@@ -950,20 +950,5 @@ private enum WebAuthnAttestationParser {
             out[33 + i] = y[i]
         }
         return out
-    }
-
-    private static func findSubarray(_ haystack: [UInt8], needle: [UInt8]) -> Int? {
-        guard !needle.isEmpty, needle.count <= haystack.count else { return nil }
-        for i in 0...(haystack.count - needle.count) {
-            var match = true
-            for j in 0..<needle.count {
-                if haystack[i + j] != needle[j] {
-                    match = false
-                    break
-                }
-            }
-            if match { return i }
-        }
-        return nil
     }
 }

@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import '../../util.dart';
 import '../core/smart_account_constants.dart';
+import '../core/smart_account_errors.dart';
 import 'oz_base64url.dart';
 import 'oz_smart_account_types.dart';
 
@@ -177,18 +178,22 @@ abstract class OZSmartAccountBuilders {
   }
 
   /// Returns `true` when [signer] is a WebAuthn signer whose credential
-  /// ID, encoded as Base64URL, equals [credentialId].
+  /// ID equals the bytes [credentialId] encodes.
   ///
-  /// The comparison ignores trailing `=` padding on either side so callers
-  /// can pass a credential ID in either the padded or unpadded Base64URL
-  /// form interchangeably.
+  /// [credentialId] is accepted in Base64URL or standard Base64, padded or
+  /// unpadded. An empty or otherwise undecodable [credentialId] gives
+  /// `false`.
   static bool signerMatchesCredentialId(
     OZSmartAccountSigner signer,
     String credentialId,
   ) {
     final signerCredId = getCredentialIdStringFromSigner(signer);
     if (signerCredId == null) return false;
-    return signerCredId == ozStripBase64UrlPadding(credentialId);
+    try {
+      return signerCredId == ozCanonicalCredentialId(credentialId);
+    } on SmartAccountInvalidInput {
+      return false;
+    }
   }
 
   /// Returns `true` when [signer] is an [OZDelegatedSigner] whose address

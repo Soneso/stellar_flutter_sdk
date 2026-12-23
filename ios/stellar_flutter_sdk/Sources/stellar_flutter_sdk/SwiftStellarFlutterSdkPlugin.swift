@@ -25,9 +25,9 @@ import UIKit
 /// - `IOSStorageAdapter` on
 ///   `com.soneso.stellar_flutter_sdk/smartaccount/storage`
 ///
-/// Both handlers retain their own state (the WebAuthn handler holds a strong
-/// reference to the active `ASAuthorizationController` delegate; the storage
-/// handler holds a `JSONEncoder` / `JSONDecoder` pair).
+/// Both handlers retain their own state (the WebAuthn handler holds the
+/// presentation anchor provider; the storage handler holds a `JSONEncoder` /
+/// `JSONDecoder` pair).
 @objc public class StellarFlutterSdkPlugin: NSObject, FlutterPlugin {
 
     // ========================================================================

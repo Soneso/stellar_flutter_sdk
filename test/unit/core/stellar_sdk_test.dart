@@ -750,23 +750,8 @@ void main() {
       });
 
       test(
-        'throws SubmitAsyncTransactionProblem on problem response',
+        'throws SubmitAsyncTransactionProblem on the problem answers sent with 400, 403 and 500',
         () async {
-          final mockClient = MockClient((request) async {
-            final problemJson = {
-              'type':
-                  'https://stellar.org/horizon-errors/transaction_malformed',
-              'title': 'Transaction Malformed',
-              'status': 400,
-              'detail': 'Transaction is malformed',
-            };
-
-            return http.Response(json.encode(problemJson), 400);
-          });
-
-          final sdk = StellarSDK('https://horizon-testnet.stellar.org');
-          sdk.httpClient = mockClient;
-
           final sourceKeyPair = KeyPair.fromSecretSeed(
             'SDJHRQF4GCMIIKAAAQ6IHY42X73FQFLHUULAPSKKD4DFDM7UXWWCRHBE',
           );
@@ -787,13 +772,46 @@ void main() {
 
           transaction.sign(sourceKeyPair, Network.TESTNET);
 
-          expect(
-            () => sdk.submitAsyncTransaction(
-              transaction,
-              skipMemoRequiredCheck: true,
+          final problems = {
+            400: ('transaction_malformed', 'Transaction Malformed'),
+            403: (
+              'transaction_submission_disabled',
+              'Transaction Submission Disabled',
             ),
-            throwsA(isA<SubmitAsyncTransactionProblem>()),
-          );
+            500: (
+              'transaction_submission_failed',
+              'Transaction Submission Failed',
+            ),
+          };
+
+          for (final MapEntry(key: status, value: (name, title))
+              in problems.entries) {
+            final type = 'https://stellar.org/horizon-errors/$name';
+            final sdk = StellarSDK('https://horizon-testnet.stellar.org');
+            sdk.httpClient = MockClient(
+              (request) async => http.Response(
+                json.encode({
+                  'type': type,
+                  'title': title,
+                  'status': status,
+                  'detail': title,
+                }),
+                status,
+              ),
+            );
+
+            await expectLater(
+              sdk.submitAsyncTransaction(
+                transaction,
+                skipMemoRequiredCheck: true,
+              ),
+              throwsA(
+                isA<SubmitAsyncTransactionProblem>()
+                    .having((p) => p.status, 'status', status)
+                    .having((p) => p.type, 'type', type),
+              ),
+            );
+          }
         },
       );
     });
@@ -980,16 +998,15 @@ void main() {
         expect(response.txStatus, equals('PENDING'));
       });
 
-      test('handles different async status codes correctly', () async {
-        final statusCodes = [400, 403, 409, 500, 503];
+      test('returns tx_status answers for 409 and 503', () async {
+        final txStatuses = {409: 'DUPLICATE', 503: 'TRY_AGAIN_LATER'};
 
-        for (final statusCode in statusCodes) {
+        for (final MapEntry(key: statusCode, value: txStatus)
+            in txStatuses.entries) {
           final mockClient = MockClient((request) async {
             final asyncJson = {
-              'tx_status': 'ERROR',
+              'tx_status': txStatus,
               'hash': 'status$statusCode',
-              'error_result_xdr':
-                  'AAAAAAAAAGT/////AAAAAQAAAAAAAAAB////+wAAAAA=',
             };
 
             return http.Response(json.encode(asyncJson), statusCode);
@@ -1024,8 +1041,9 @@ void main() {
             skipMemoRequiredCheck: true,
           );
 
-          expect(response, isA<SubmitAsyncTransactionResponse>());
-          expect(response.txStatus, equals('ERROR'));
+          expect(response.txStatus, txStatus);
+          expect(response.httpStatusCode, statusCode);
+          expect(response.hash, 'status$statusCode');
         }
       });
     });

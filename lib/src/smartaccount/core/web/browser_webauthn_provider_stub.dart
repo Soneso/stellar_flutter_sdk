@@ -40,7 +40,7 @@ class BrowserWebAuthnProvider extends WebAuthnProvider {
 
   Never _unsupported() => throw UnsupportedError(
     'BrowserWebAuthnProvider is only available on Flutter web. '
-    'On non-web targets use PlatformWebAuthnProvider (iOS, macOS, and Android).',
+    'On non-web targets use PlatformWebAuthnProvider (iOS and Android).',
   );
 
   @override

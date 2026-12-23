@@ -35,14 +35,14 @@ import Security
 /// after a reboot. The persisted material is public-key data; biometric
 /// `SecAccessControl` flags are intentionally not configured.
 ///
-/// ### Asymmetric corruption handling
+/// ### Corrupt entries
 ///
-/// - `get` returns `null` if the stored payload cannot be decoded; the
-///   corruption is treated as "entry absent".
-/// - `getAll` skips corrupted entries and returns the valid subset.
-/// - `update` surfaces a `STORAGE_READ_FAILED` `FlutterError` when the
-///   entry is corrupt because the read-modify-write sequence cannot proceed
-///   without a known prior state.
+/// Every read of an entry that cannot be decoded, the credential index
+/// included, surfaces a `STORAGE_READ_FAILED` `FlutterError`: `get`,
+/// `getByContract`, `getAll`, `update`, `getSession`, and the index update of
+/// `save` and `delete`. `clear` removes the adapter's entries by account name
+/// without decoding them. `getSession` returns an expired session; the Dart
+/// kit clears it.
 @objc public final class IOSStorageAdapter: NSObject {
 
     // Constants
@@ -139,18 +139,18 @@ import Security
 
         do {
             let payload = try encodeJsonMap(map)
+            // Maintain a credential-id index so `getAll` and `getByContract`
+            // can enumerate without relying on `kSecMatchLimitAll`, which has
+            // platform-dependent quirks for `kSecAttrService`-scoped queries.
+            // It is read first, so an unreadable index fails the save before
+            // the credential is written.
+            let index = try readIndex()
             try keychainUpsert(
                 account: Self.credentialKeyPrefix + credentialId,
                 data: payload
             )
-
-            // Maintain a credential-id index so `getAll` and `getByContract`
-            // can enumerate without relying on `kSecMatchLimitAll`, which has
-            // platform-dependent quirks for `kSecAttrService`-scoped queries.
-            var index = (try? readIndex()) ?? CredentialIndex(ids: [])
             if !index.ids.contains(credentialId) {
-                index = CredentialIndex(ids: index.ids + [credentialId])
-                try writeIndex(index)
+                try writeIndex(CredentialIndex(ids: index.ids + [credentialId]))
             }
             result(nil)
         } catch let storageError as StorageError {
@@ -169,20 +169,7 @@ import Security
             return
         }
         do {
-            guard let bytes = try keychainRead(
-                account: Self.credentialKeyPrefix + credentialId
-            ) else {
-                result(nil)
-                return
-            }
-            guard let map = try? decodeJsonMap(bytes) else {
-                // Corrupt / undecodable entries surface as "absent" to the
-                // bridge; the asymmetry with `update` is documented in the
-                // Dart `OZPlatformStorageAdapter` dartdoc.
-                result(nil)
-                return
-            }
-            result(map)
+            result(try readCredential(credentialId))
         } catch let storageError as StorageError {
             result(storageError.toFlutterError())
         } catch {
@@ -202,18 +189,8 @@ import Security
             return
         }
         do {
-            let index = try readIndex()
-            var matches: [[String: Any?]] = []
-            for credentialId in index.ids {
-                if
-                    let bytes = try keychainRead(
-                        account: Self.credentialKeyPrefix + credentialId
-                    ),
-                    let map = try? decodeJsonMap(bytes),
-                    map["contractId"] as? String == contractId
-                {
-                    matches.append(map)
-                }
+            let matches = try readAllCredentials().filter {
+                $0["contractId"] as? String == contractId
             }
             result(matches)
         } catch let storageError as StorageError {
@@ -228,19 +205,7 @@ import Security
 
     private func handleGetAll(result: @escaping FlutterResult) {
         do {
-            let index = try readIndex()
-            var entries: [[String: Any?]] = []
-            for credentialId in index.ids {
-                if
-                    let bytes = try keychainRead(
-                        account: Self.credentialKeyPrefix + credentialId
-                    ),
-                    let map = try? decodeJsonMap(bytes)
-                {
-                    entries.append(map)
-                }
-            }
-            result(entries)
+            result(try readAllCredentials())
         } catch let storageError as StorageError {
             result(storageError.toFlutterError())
         } catch {
@@ -260,15 +225,11 @@ import Security
             return
         }
         do {
+            // Read first, so an unreadable index fails the delete before any change.
+            let index = try readIndex()
             try keychainDelete(account: Self.credentialKeyPrefix + credentialId)
-            // Best-effort index update; absence in the index is non-fatal.
-            if var index = try? readIndex() {
-                if let removeAt = index.ids.firstIndex(of: credentialId) {
-                    var ids = index.ids
-                    ids.remove(at: removeAt)
-                    index = CredentialIndex(ids: ids)
-                    try writeIndex(index)
-                }
+            if index.ids.contains(credentialId) {
+                try writeIndex(CredentialIndex(ids: index.ids.filter { $0 != credentialId }))
             }
             result(nil)
         } catch let storageError as StorageError {
@@ -298,19 +259,8 @@ import Security
         }
 
         do {
-            guard let existingBytes = try keychainRead(
-                account: Self.credentialKeyPrefix + credentialId
-            ) else {
+            guard var existing = try readCredential(credentialId) else {
                 result(notFoundError(credentialId: credentialId))
-                return
-            }
-            guard var existing = try? decodeJsonMap(existingBytes) else {
-                // Cannot proceed safely; surface the corruption rather than
-                // overwriting an undecodable record.
-                result(readError(
-                    key: "credential:\(credentialId)",
-                    reason: "Corrupted credential cannot be updated"
-                ))
                 return
             }
 
@@ -338,13 +288,13 @@ import Security
 
     private func handleClear(result: @escaping FlutterResult) {
         do {
-            // Iterate the index so we delete only entries this adapter
-            // manages, leaving unrelated Keychain items in the same service
-            // untouched.
-            if let index = try? readIndex() {
-                for credentialId in index.ids {
-                    try? keychainDelete(account: Self.credentialKeyPrefix + credentialId)
-                }
+            // Lists the service's accounts by their attributes, without their
+            // data, so that undecodable entries and entries missing from the
+            // index are removed too. Deletes only the accounts this adapter
+            // writes, leaving other Keychain items of the service untouched.
+            for account in try keychainAccounts()
+            where account.hasPrefix(Self.credentialKeyPrefix) {
+                try keychainDelete(account: account)
             }
             try keychainDelete(account: Self.credentialIndexKey)
             try keychainDelete(account: Self.sessionKey)
@@ -383,22 +333,7 @@ import Security
                 result(nil)
                 return
             }
-            guard let map = try? decodeJsonMap(bytes) else {
-                result(nil)
-                return
-            }
-            // Auto-clear expired sessions so callers always observe "valid
-            // session or none". Matches the contract documented on the
-            // `StorageAdapter` interface and the Dart `InMemoryStorageAdapter`.
-            if let expiresAt = numericValue(map["expiresAt"]) {
-                let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
-                if nowMs >= expiresAt {
-                    try? keychainDelete(account: Self.sessionKey)
-                    result(nil)
-                    return
-                }
-            }
-            result(map)
+            result(try decodeJsonMap(bytes, key: "session"))
         } catch let storageError as StorageError {
             result(storageError.toFlutterError())
         } catch {
@@ -417,19 +352,34 @@ import Security
         }
     }
 
-    // Index helpers
+    // Credential and index helpers
 
+    private func readCredential(_ credentialId: String) throws -> [String: Any?]? {
+        guard let bytes = try keychainRead(
+            account: Self.credentialKeyPrefix + credentialId
+        ) else {
+            return nil
+        }
+        return try decodeJsonMap(bytes, key: "credential:\(credentialId)")
+    }
+
+    private func readAllCredentials() throws -> [[String: Any?]] {
+        try readIndex().ids.compactMap { try readCredential($0) }
+    }
+
+    /// A corrupt index throws, so that a list read hides no credential and a
+    /// save keeps the index of the stored ones.
     private func readIndex() throws -> CredentialIndex {
         guard let bytes = try keychainRead(account: Self.credentialIndexKey) else {
             return CredentialIndex(ids: [])
         }
         do {
-            let index = try decoder.decode(CredentialIndex.self, from: bytes)
-            return index
+            return try decoder.decode(CredentialIndex.self, from: bytes)
         } catch {
-            // Corrupt index is treated as empty; subsequent writes will
-            // rebuild the index from the saves that follow.
-            return CredentialIndex(ids: [])
+            throw StorageError.read(
+                key: Self.credentialIndexKey,
+                reason: "Corrupt entry: \(error.localizedDescription)"
+            )
         }
     }
 
@@ -496,6 +446,29 @@ import Security
         )
     }
 
+    /// Account names of every item of this adapter's service, read from the
+    /// item attributes without the stored data.
+    private func keychainAccounts() throws -> [String] {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: serviceName,
+            kSecReturnAttributes: kCFBooleanTrue!,
+            kSecMatchLimit: kSecMatchLimitAll,
+        ]
+        var items: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &items)
+        if status == errSecItemNotFound {
+            return []
+        }
+        guard status == errSecSuccess, let attributes = items as? [[String: Any]] else {
+            throw StorageError.read(
+                key: "accounts",
+                reason: "SecItemCopyMatching OSStatus: \(status)"
+            )
+        }
+        return attributes.compactMap { $0[kSecAttrAccount as String] as? String }
+    }
+
     private func keychainDelete(account: String) throws {
         let query: [CFString: Any] = [
             kSecClass: kSecClassGenericPassword,
@@ -527,23 +500,14 @@ import Security
         }
     }
 
-    private func decodeJsonMap(_ data: Data) throws -> [String: Any?] {
-        let object = try JSONSerialization.jsonObject(with: data, options: [])
-        guard let map = object as? [String: Any?] else {
-            throw StorageError.read(
-                key: "json",
-                reason: "Decoded JSON is not an object"
-            )
+    private func decodeJsonMap(_ data: Data, key: String) throws -> [String: Any?] {
+        guard
+            let object = try? JSONSerialization.jsonObject(with: data, options: []),
+            let map = object as? [String: Any?]
+        else {
+            throw StorageError.read(key: key, reason: "Corrupt entry")
         }
         return map
-    }
-
-    private func numericValue(_ value: Any?) -> Int64? {
-        if let n = value as? NSNumber { return n.int64Value }
-        if let i = value as? Int { return Int64(i) }
-        if let i = value as? Int64 { return i }
-        if let s = value as? String { return Int64(s) }
-        return nil
     }
 
     // FlutterError factories

@@ -359,6 +359,20 @@ void main() {
       );
     });
 
+    test('wallet adapter canSignFor error throws SigningFailed', () async {
+      final adapter = RecordingWalletAdapter()..throwOnCanSignFor = true;
+      await expectLater(
+        _createManager(walletAdapter: adapter).signAuthEntry(_validG1, ''),
+        throwsA(
+          isA<SmartAccountTransactionSigningFailed>().having(
+            (e) => e.cause,
+            'cause',
+            isA<StateError>(),
+          ),
+        ),
+      );
+    });
+
     test(
       'wallet path forwards networkPassphrase and address to adapter',
       () async {
@@ -390,13 +404,86 @@ void main() {
       },
     );
 
-    test('no signer registered throws SmartAccountSignerNotFound', () async {
-      final manager = _createManager();
-      await expectLater(
-        () => manager.signAuthEntry(_validG1, base64Encode(Uint8List(32))),
-        throwsA(isA<SmartAccountSignerNotFound>()),
-      );
-    });
+    test(
+      'signing failures preserve their types and omit secret seeds',
+      () async {
+        final manager = _createManager();
+        await expectLater(
+          () => manager.signAuthEntry(_validG1, base64Encode(Uint8List(32))),
+          throwsA(isA<SmartAccountSignerNotFound>()),
+        );
+
+        for (final (name, type, invoke) in [
+          (
+            'missing wallet signer',
+            SmartAccountSignerNotFound,
+            (String input) async {
+              await _createManager().signAuthEntry(input, '');
+            },
+          ),
+          (
+            'wallet signing failure',
+            SmartAccountTransactionSigningFailed,
+            (String input) async {
+              final adapter = RecordingWalletAdapter()
+                ..connected.add(
+                  OZConnectedWallet(
+                    address: input,
+                    walletId: 'test',
+                    walletName: 'test',
+                  ),
+                )
+                ..signAuthEntryResponses.add(Exception('adapter failure'));
+              await _createManager(
+                walletAdapter: adapter,
+              ).signAuthEntry(input, '');
+            },
+          ),
+          (
+            'ed25519 signing failure',
+            SmartAccountTransactionSigningFailed,
+            (String input) async {
+              final manager = OZExternalSignerManager(
+                networkPassphrase: _testNetworkPassphrase,
+                ed25519Adapter: _FailingEd25519Adapter(),
+              );
+              await manager.signEd25519AuthDigest(
+                verifierAddress: input,
+                publicKey: Uint8List(32),
+                authDigest: Uint8List(32),
+              );
+            },
+          ),
+          (
+            'missing ed25519 signer',
+            SmartAccountInvalidInput,
+            (String input) async {
+              await _createManager().signEd25519AuthDigest(
+                verifierAddress: input,
+                publicKey: Uint8List(32),
+                authDigest: Uint8List(32),
+              );
+            },
+          ),
+        ]) {
+          final input = KeyPair.random().secretSeed;
+          Object? failure;
+          try {
+            await invoke(input);
+          } catch (e) {
+            failure = e;
+          }
+          expect(failure.runtimeType == type, isTrue, reason: name);
+          final error = failure as SmartAccountException;
+          expect(error.message.contains(input), isFalse, reason: name);
+          expect(
+            error.message.contains('a secret seed (S...)'),
+            isTrue,
+            reason: name,
+          );
+        }
+      },
+    );
 
     test('keypair takes precedence: wallet adapter is NOT consulted', () async {
       final adapter = RecordingWalletAdapter();
@@ -767,6 +854,85 @@ void main() {
         throwsA(isA<SmartAccountInvalidInput>()),
       );
     });
+
+    test(
+      'test_signEd25519AuthDigest_digestNot32Bytes_throwsBeforeAdapter',
+      () async {
+        for (final length in [0, 31, 33]) {
+          final adapter = _ScriptedEd25519Adapter();
+          await expectLater(
+            OZExternalSignerManager(
+              networkPassphrase: _testNetworkPassphrase,
+              ed25519Adapter: adapter,
+            ).signEd25519AuthDigest(
+              verifierAddress: _validContractVerifier,
+              publicKey: Uint8List(32),
+              authDigest: Uint8List(length),
+            ),
+            throwsA(
+              isA<SmartAccountInvalidInput>().having(
+                (e) => e.message,
+                'message',
+                'Invalid input for authDigest: Auth digest must be exactly 32 '
+                    'bytes, got $length',
+              ),
+            ),
+          );
+          expect(adapter.calls, 0);
+        }
+      },
+    );
+
+    test(
+      'test_signEd25519AuthDigest_adapterSignatureNot64Bytes_throwsSigningFailed',
+      () async {
+        for (final length in [0, 63, 65]) {
+          await expectLater(
+            OZExternalSignerManager(
+              networkPassphrase: _testNetworkPassphrase,
+              ed25519Adapter: _ScriptedEd25519Adapter(
+                signature: Uint8List(length),
+              ),
+            ).signEd25519AuthDigest(
+              verifierAddress: _validContractVerifier,
+              publicKey: Uint8List(32),
+              authDigest: Uint8List(32),
+            ),
+            throwsA(
+              isA<SmartAccountTransactionSigningFailed>().having(
+                (e) => e.message,
+                'message',
+                contains('returned $length bytes'),
+              ),
+            ),
+          );
+        }
+      },
+    );
+
+    test(
+      'test_signEd25519AuthDigest_adapterCanSignForThrows_throwsSigningFailed',
+      () async {
+        final error = StateError('adapter failure');
+        await expectLater(
+          OZExternalSignerManager(
+            networkPassphrase: _testNetworkPassphrase,
+            ed25519Adapter: _ScriptedEd25519Adapter(canSignError: error),
+          ).signEd25519AuthDigest(
+            verifierAddress: _validContractVerifier,
+            publicKey: Uint8List(32),
+            authDigest: Uint8List(32),
+          ),
+          throwsA(
+            isA<SmartAccountTransactionSigningFailed>().having(
+              (e) => e.cause,
+              'cause',
+              same(error),
+            ),
+          ),
+        );
+      },
+    );
   });
   group('removeEd25519', () {
     test('test_removeEd25519_clearsRegistration', () {
@@ -1035,4 +1201,45 @@ void main() {
       expect(info!.type, OZExternalSignerType.keypair);
     });
   });
+}
+
+/// Ed25519 adapter that counts its calls, throws [canSignError] from
+/// [canSignFor] when set, and returns [signature] from [signAuthDigest].
+class _ScriptedEd25519Adapter extends OZExternalEd25519SignerAdapter {
+  _ScriptedEd25519Adapter({this.canSignError, Uint8List? signature})
+    : signature = signature ?? Uint8List(64);
+
+  final Object? canSignError;
+  final Uint8List signature;
+  int calls = 0;
+
+  @override
+  bool canSignFor(String verifierAddress, Uint8List publicKey) {
+    calls++;
+    final error = canSignError;
+    if (error != null) throw error;
+    return true;
+  }
+
+  @override
+  Future<Uint8List> signAuthDigest(
+    Uint8List authDigest,
+    Uint8List publicKey,
+  ) async {
+    calls++;
+    return signature;
+  }
+}
+
+class _FailingEd25519Adapter extends OZExternalEd25519SignerAdapter {
+  @override
+  bool canSignFor(String verifierAddress, Uint8List publicKey) => true;
+
+  @override
+  Future<Uint8List> signAuthDigest(
+    Uint8List authDigest,
+    Uint8List publicKey,
+  ) async {
+    throw Exception('adapter failure');
+  }
 }

@@ -7,6 +7,9 @@ import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
 
+import '../../soroban/contract_address_guard.dart';
+import '../core/smart_account_errors.dart';
+
 /// Internal Base64URL helpers shared by the OZ smart-account managers.
 ///
 /// The SDK encodes credential IDs as unpadded Base64URL throughout (storage
@@ -39,3 +42,37 @@ String ozStripBase64UrlPadding(String encoded) {
   }
   return s;
 }
+
+/// Returns [credentialId] in the spelling the SDK stores: the decoded bytes
+/// re-encoded as unpadded Base64URL. Padded input, the standard Base64
+/// alphabet and the unpadded form give the same result.
+///
+/// Throws [SmartAccountInvalidInput] when [credentialId] is empty or not
+/// Base64 or Base64URL.
+@internal
+String ozCanonicalCredentialId(String credentialId) {
+  if (credentialId.isEmpty) {
+    throw SmartAccountValidationException.invalidInput(
+      'credentialId',
+      'Credential ID cannot be empty',
+    );
+  }
+  final Uint8List bytes;
+  try {
+    bytes = parseHidingSecretSeed(credentialId, ozBase64UrlDecode);
+  } on FormatException catch (e) {
+    throw SmartAccountValidationException.invalidInput(
+      'credentialId',
+      'Credential ID is not Base64URL: ${keyForMessage(credentialId)}',
+      cause: e,
+    );
+  }
+  return ozBase64UrlEncode(bytes);
+}
+
+/// Returns [canonicalId] with its `=` padding, the spelling under which an
+/// app may have stored the credential. Padding fills the last group of four
+/// Base64 characters.
+@internal
+String ozPaddedCredentialId(String canonicalId) =>
+    canonicalId.padRight((canonicalId.length + 3) ~/ 4 * 4, '=');

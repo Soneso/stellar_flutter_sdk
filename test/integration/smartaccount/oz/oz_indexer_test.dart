@@ -2,10 +2,10 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
-// Live tests against the default testnet indexer (Mercury). They verify the
-// endpoint is up and speaks the wire format the SDK expects: the health
-// probe, the stats route, and the lookup routes with their response DTO
-// shapes.
+// Live tests against the default testnet indexer (Mercury). When its host
+// answers, they verify its health and the wire format the SDK expects from
+// the stats and lookup routes. A host that gives no answer is skipped because
+// its availability is outside the SDK's control.
 //
 // Lookups use freshly generated identifiers (a random credential ID, a
 // random keypair's G-address, a random C-address), which are valid by
@@ -19,6 +19,8 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+
+import 'oz_indexer_probe.dart';
 
 void main() {
   final random = Random.secure();
@@ -41,6 +43,11 @@ void main() {
     () async {
       final indexer = client();
       try {
+        final skipReason = await probeTestnetIndexer();
+        if (skipReason != null) {
+          markTestSkipped(skipReason);
+          return;
+        }
         expect(
           await indexer.isHealthy(),
           isTrue,
@@ -58,6 +65,11 @@ void main() {
     () async {
       final indexer = client();
       try {
+        final skipReason = await probeTestnetIndexer();
+        if (skipReason != null) {
+          markTestSkipped(skipReason);
+          return;
+        }
         final stats = (await indexer.getStats()).stats;
         expect(
           stats.totalEvents,
@@ -85,6 +97,11 @@ void main() {
     () async {
       final indexer = client();
       try {
+        final skipReason = await probeTestnetIndexer();
+        if (skipReason != null) {
+          markTestSkipped(skipReason);
+          return;
+        }
         // The client takes a base64url credential ID and queries the API by
         // its hex form, which the response echoes.
         final credentialBytes = randomBytes(16);
@@ -101,6 +118,9 @@ void main() {
         );
         expect(response.count, 0);
         expect(response.contracts, isEmpty);
+        // The answer passed the schema-2 validation of the client.
+        expect(response.schema, 2);
+        expect(response.indexedThroughLedger, greaterThan(0));
       } finally {
         await indexer.close();
       }
@@ -113,6 +133,11 @@ void main() {
     () async {
       final indexer = client();
       try {
+        final skipReason = await probeTestnetIndexer();
+        if (skipReason != null) {
+          markTestSkipped(skipReason);
+          return;
+        }
         final address = KeyPair.random().accountId;
         final response = await indexer.lookupByAddress(address);
         expect(
@@ -134,6 +159,11 @@ void main() {
     () async {
       final indexer = client();
       try {
+        final skipReason = await probeTestnetIndexer();
+        if (skipReason != null) {
+          markTestSkipped(skipReason);
+          return;
+        }
         final contractId = StrKey.encodeContractId(randomBytes(32));
         Object? thrown;
         try {

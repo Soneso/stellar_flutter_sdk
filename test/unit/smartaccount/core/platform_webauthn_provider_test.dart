@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
+import 'mock_webauthn_provider.dart' show p256GeneratorPublicKey;
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -46,7 +48,7 @@ void main() {
   Map<Object?, Object?> registrationResult({List<String>? transports}) {
     return <Object?, Object?>{
       'credentialId': bytes(<int>[0xa1, 0xa2, 0xa3]),
-      'publicKey': bytes(List<int>.generate(65, (i) => i & 0xff)),
+      'publicKey': p256GeneratorPublicKey(),
       'attestationObject': bytes(<int>[0xb0, 0xb1, 0xb2, 0xb3]),
       if (transports != null) 'transports': transports,
       'deviceType': 'multiDevice',
@@ -96,11 +98,29 @@ void main() {
       );
 
       expect(result.credentialId, bytes(<int>[0xa1, 0xa2, 0xa3]));
-      expect(result.publicKey.length, 65);
+      expect(result.publicKey, p256GeneratorPublicKey());
       expect(result.attestationObject, bytes(<int>[0xb0, 0xb1, 0xb2, 0xb3]));
       expect(result.transports, <String>['internal']);
       expect(result.deviceType, 'multiDevice');
       expect(result.backedUp, true);
+    });
+
+    test('refuses a native public key off the P-256 curve', () async {
+      final offCurve = p256GeneratorPublicKey()..[64] ^= 0x01;
+      handler = (call) => registrationResult()..['publicKey'] = offCurve;
+
+      await expectLater(
+        provider().register(
+          challenge: bytes(<int>[0x01]),
+          userId: bytes(<int>[0x02]),
+          userName: 'alice',
+        ),
+        throwsA(
+          isA<WebAuthnRegistrationFailed>()
+              .having((e) => e.message, 'message', contains('P-256 curve'))
+              .having((e) => e.cause, 'cause', isA<SmartAccountException>()),
+        ),
+      );
     });
 
     test('platform exception WEBAUTHN_CANCELLED rethrows typed', () async {
@@ -371,7 +391,7 @@ void main() {
       // The _requireBytes helper falls through to the List<int> branch.
       handler = (call) => <Object?, Object?>{
         'credentialId': <int>[0x01, 0x02, 0x03],
-        'publicKey': bytes(List<int>.generate(65, (i) => i & 0xff)),
+        'publicKey': p256GeneratorPublicKey(),
         'attestationObject': bytes(<int>[0xb0, 0xb1]),
       };
 
@@ -389,7 +409,7 @@ void main() {
         // Return a map without credentialId so _requireBytes throws
         // _missingBytesException with registration context.
         handler = (call) => <Object?, Object?>{
-          'publicKey': bytes(List<int>.generate(65, (i) => i & 0xff)),
+          'publicKey': p256GeneratorPublicKey(),
           'attestationObject': bytes(<int>[0xb0, 0xb1]),
         };
 

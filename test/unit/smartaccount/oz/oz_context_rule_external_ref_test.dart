@@ -62,6 +62,12 @@ XdrContractExecutable _externalRef(String owner, String tag) =>
       tag,
     );
 
+XdrContractExecutable _externalRefBytes(String owner, List<int> tag) =>
+    XdrContractExecutable.forExternalRefBytes(
+      XdrSCVal.forAddressStrKey(owner).address!,
+      Uint8List.fromList(tag),
+    );
+
 XdrContractIDPreimage _idPreimage() =>
     XdrContractIDPreimage(
         XdrContractIDPreimageType.CONTRACT_ID_PREIMAGE_FROM_ADDRESS,
@@ -108,6 +114,7 @@ List<int> _resolve(
   entry,
   const <OZSmartAccountSigner>[],
   rules,
+  latestLedger: null,
 );
 
 Matcher _invalidInput(String message) => throwsA(
@@ -392,12 +399,60 @@ void main() {
           ),
         ),
       );
+      expect(
+        () => _resolve(
+          _entry(_createV1(_externalRefBytes(_owner, <int>[0x61, 0xFF]))),
+          <OZParsedContextRule>[
+            _rule(
+              4,
+              const OZContextRuleTypeCreateContractExternalRef(
+                _owner,
+                'a\u{FFFD}',
+              ),
+            ),
+          ],
+        ),
+        _invalidInput(
+          'Invalid input for contextRuleIds: No context rule matches '
+          'CreateContractExternalRef:$_owner:invalid UTF-8 tag 61ff. Add a '
+          'rule for this context type or a Default rule.',
+        ),
+      );
+      // EF BB BF 61: a byte order mark, then "a".
+      expect(
+        _resolve(
+          _entry(
+            _createV1(_externalRefBytes(_owner, <int>[0xEF, 0xBB, 0xBF, 0x61])),
+          ),
+          <OZParsedContextRule>[
+            _rule(
+              5,
+              const OZContextRuleTypeCreateContractExternalRef(_owner, 'a'),
+            ),
+            _rule(
+              6,
+              const OZContextRuleTypeCreateContractExternalRef(
+                _owner,
+                '\u{FEFF}a',
+              ),
+            ),
+          ],
+        ),
+        <int>[6],
+      );
     });
 
     test('with only a Default rule the Default rule is used', () {
       expect(
         _resolve(
           _entry(_createV1(_externalRef(_owner, 'account-v1'))),
+          <OZParsedContextRule>[_rule(9, const OZContextRuleTypeDefault())],
+        ),
+        <int>[9],
+      );
+      expect(
+        _resolve(
+          _entry(_createV1(_externalRefBytes(_owner, <int>[0x61, 0xFF]))),
           <OZParsedContextRule>[_rule(9, const OZContextRuleTypeDefault())],
         ),
         <int>[9],

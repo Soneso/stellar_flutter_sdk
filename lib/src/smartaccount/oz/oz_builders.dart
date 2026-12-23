@@ -4,6 +4,7 @@
 
 import 'dart:typed_data';
 
+import '../../soroban/contract_address_guard.dart';
 import '../../soroban/soroban_auth.dart';
 import '../../util.dart';
 import '../../xdr/xdr_sc_val.dart';
@@ -18,8 +19,10 @@ import 'oz_validation.dart';
 /// catch-all behaviour, contract-specific calls, and contract-creation
 /// patterns. Four matching types are supported:
 ///
-/// - [OZContextRuleTypeDefault]: matches any operation that no other rule
-///   matches.
+/// - [OZContextRuleTypeDefault]: matches any operation. Within tier 1 or
+///   tier 2 of automatic resolution, a Default rule is dropped when the
+///   same tier also has a specific rule. An earlier tier takes precedence,
+///   and tier 3 has no such preference.
 /// - [OZContextRuleTypeCallContract]: matches invocations of a specific
 ///   contract address.
 /// - [OZContextRuleTypeCreateContract]: matches contract deployments using a
@@ -27,6 +30,11 @@ import 'oz_validation.dart';
 /// - [OZContextRuleTypeCreateContractExternalRef]: matches contract
 ///   deployments from the executable reference that an owner contract
 ///   stores under a tag (CAP-0085).
+///
+/// `toString` returns a short key that error messages use to name a context:
+/// `Default`, `CallContract:<contract address>`,
+/// `CreateContract:<WASM hash in lowercase hex>` and
+/// `CreateContractExternalRef:<owner>:<tag>`.
 sealed class OZContextRuleType {
   const OZContextRuleType();
 
@@ -59,7 +67,7 @@ sealed class OZContextRuleType {
         ]);
       } catch (e) {
         throw SmartAccountValidationException.invalidAddress(
-          self.contractAddress,
+          keyForMessage(self.contractAddress),
           cause: e,
         );
       }
@@ -76,7 +84,7 @@ sealed class OZContextRuleType {
         owner = XdrSCVal.forAddressStrKey(self.owner);
       } catch (e) {
         throw SmartAccountValidationException.invalidAddress(
-          self.owner,
+          keyForMessage(self.owner),
           cause: e,
         );
       }
@@ -90,7 +98,9 @@ sealed class OZContextRuleType {
   }
 }
 
-/// Matches any operation that does not match a more specific rule.
+/// Matches any operation. Within tier 1 or tier 2 of automatic resolution, a
+/// Default rule is dropped when the same tier also has a specific rule. An
+/// earlier tier takes precedence, and tier 3 has no such preference.
 final class OZContextRuleTypeDefault extends OZContextRuleType {
   /// Constructs the default rule type.
   const OZContextRuleTypeDefault();
@@ -101,6 +111,9 @@ final class OZContextRuleTypeDefault extends OZContextRuleType {
 
   @override
   int get hashCode => (OZContextRuleTypeDefault).hashCode;
+
+  @override
+  String toString() => 'Default';
 }
 
 /// Matches invocations targeting a specific contract address.
@@ -120,6 +133,9 @@ final class OZContextRuleTypeCallContract extends OZContextRuleType {
 
   @override
   int get hashCode => contractAddress.hashCode;
+
+  @override
+  String toString() => 'CallContract:$contractAddress';
 }
 
 /// Matches contract deployments using a specific WASM hash.
@@ -152,6 +168,9 @@ final class OZContextRuleTypeCreateContract extends OZContextRuleType {
     }
     return result;
   }
+
+  @override
+  String toString() => 'CreateContract:${Util.bytesToHex(wasmHash)}';
 }
 
 /// Matches contract deployments from a CAP-0085 executable reference: the
@@ -186,12 +205,15 @@ final class OZContextRuleTypeCreateContractExternalRef
 
   @override
   int get hashCode => Object.hash(owner, tag);
+
+  @override
+  String toString() => 'CreateContractExternalRef:$owner:$tag';
 }
 
 /// Parsed representation of a context rule loaded from on-chain storage.
 ///
 /// Carries the rule's identifier, matching type, human-readable name, signer
-/// and policy attachments, and an optional expiration ledger.
+/// and policy attachments, and an optional last ledger at which it applies.
 class OZParsedContextRule {
   /// Constructs a parsed context rule with all fields supplied.
   const OZParsedContextRule({
@@ -227,7 +249,7 @@ class OZParsedContextRule {
   /// Policy IDs positionally aligned with [policies].
   final List<int> policyIds;
 
-  /// Optional ledger number at which this rule expires; `null` means no
+  /// The last ledger at which this rule applies; `null` means no
   /// expiration.
   final int? validUntil;
 
@@ -278,8 +300,10 @@ class OZBuilders {
 
   /// Creates a [OZContextRuleTypeDefault] rule.
   ///
-  /// Default rules apply to any operation that does not match a more
-  /// specific call-contract, create-contract or external-reference rule.
+  /// Default rules match any operation. Within tier 1 or tier 2 of automatic
+  /// resolution, a Default rule is dropped when the same tier also has a
+  /// specific rule. An earlier tier takes precedence, and tier 3 has no such
+  /// preference.
   static OZContextRuleType createDefaultContextType() {
     return const OZContextRuleTypeDefault();
   }
@@ -304,7 +328,7 @@ class OZBuilders {
   /// prefix the string must be exactly 64 hex characters (32 bytes).
   ///
   /// Throws an [SmartAccountInvalidInput] validation exception when [wasmHashHex] is
-  /// not the required length.
+  /// not the required length or holds a character outside 0-9, a-f and A-F.
   static OZContextRuleType createCreateContractContextTypeFromHex(
     String wasmHashHex,
   ) {
@@ -318,7 +342,16 @@ class OZBuilders {
             '${cleanHash.length} characters',
       );
     }
-    final hashBytes = Util.hexToBytes(cleanHash);
+    final Uint8List hashBytes;
+    try {
+      hashBytes = Util.hexToBytes(cleanHash);
+    } on FormatException catch (e) {
+      throw SmartAccountValidationException.invalidInput(
+        'wasmHash',
+        'WASM hash is not hex: ${e.message}',
+        cause: e,
+      );
+    }
     return OZContextRuleTypeCreateContract(hashBytes);
   }
 

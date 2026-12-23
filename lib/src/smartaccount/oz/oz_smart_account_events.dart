@@ -2,6 +2,8 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
+import 'package:meta/meta.dart';
+
 import 'oz_storage_adapter.dart';
 
 /// Events emitted by the Smart Account Kit during wallet lifecycle operations.
@@ -90,10 +92,17 @@ final class OZSmartAccountEventHeadlessConnected extends OZSmartAccountEvent {
   int get hashCode => contractId.hashCode;
 }
 
-/// Emitted when a wallet is disconnected.
-///
-/// This event is fired when `disconnect()` is called. The session is cleared,
-/// but stored credentials remain for future reconnection.
+/// Emitted when the kit's connection to a wallet ends: by `disconnect()`,
+/// which clears the session and keeps the stored credentials, and by
+/// `OZCredentialManager.clearAll()`, which clears both. A connect that
+/// refuses the wallet emits it too. A session restore ends a connection made
+/// with the stored session's credential and contract, then emits this event,
+/// when it ends the stored session or keeps a session that lacks this
+/// device's approval or addition marker. When that connection changed after
+/// the restore began, the restore ends nothing and emits no event. A restore
+/// ends the stored session when the session has expired and its credential
+/// has this device's approval or addition marker for its wallet, when the kit
+/// refuses that wallet or when it finds none.
 final class OZSmartAccountEventWalletDisconnected extends OZSmartAccountEvent {
   const OZSmartAccountEventWalletDisconnected({required this.contractId});
 
@@ -163,7 +172,9 @@ final class OZSmartAccountEventCredentialDeleted extends OZSmartAccountEvent {
 
 /// Emitted when a session expires during a connection attempt.
 ///
-/// This event is fired when attempting to restore a session that has expired.
+/// This event is fired when a restore ends an expired session whose credential
+/// has this device's approval or addition marker. A restore that keeps an
+/// expired session emits no [OZSmartAccountEventSessionExpired].
 /// The application should prompt the user to reconnect.
 final class OZSmartAccountEventSessionExpired extends OZSmartAccountEvent {
   const OZSmartAccountEventSessionExpired({
@@ -189,21 +200,13 @@ final class OZSmartAccountEventSessionExpired extends OZSmartAccountEvent {
   int get hashCode => Object.hash(contractId, credentialId);
 }
 
-/// Emitted when a credential sync against on-chain state swallows a
-/// non-fatal exception.
-///
-/// `OZCredentialManager.sync` is a best-effort discovery probe: a transient
-/// RPC failure, a deletion failure on the storage adapter, or any other
-/// `Exception` raised while reading on-chain state is reported as
-/// "credential not deployed" rather than thrown back to the caller. This
-/// event surfaces those swallowed exceptions to consumer code that wants
-/// to log them, retry the sync, or warn the user that the deployment
-/// state may be stale.
+/// Emitted when `OZCredentialManager.sync` cannot finish the check of a
+/// credential, for example on a failed request, an indexer that is behind or
+/// a wallet creation that cannot be verified. The sync then throws [error];
+/// the stored credential stays unchanged.
 ///
 /// Programmer errors (subclasses of `Error` such as `StateError`,
-/// `ArgumentError`, `RangeError`) are NOT routed through this event; they
-/// continue to propagate so caller bugs surface as test failures rather
-/// than silent debug events.
+/// `ArgumentError`, `RangeError`) are not routed through this event.
 final class OZSmartAccountEventCredentialSyncFailed
     extends OZSmartAccountEvent {
   const OZSmartAccountEventCredentialSyncFailed({
@@ -212,11 +215,10 @@ final class OZSmartAccountEventCredentialSyncFailed
     this.stackTrace,
   });
 
-  /// The Base64URL-encoded credential ID whose sync probe failed.
+  /// The Base64URL-encoded credential ID whose sync failed.
   final String credentialId;
 
-  /// The swallowed exception. Always an `Exception` subclass; programmer
-  /// errors are not routed here.
+  /// The exception the sync throws. Always an `Exception` subclass.
   final Object error;
 
   /// Optional stack trace captured at the throw site; `null` when not
@@ -367,7 +369,8 @@ class OZSmartAccountEventEmitter {
   /// The handler receives the event being dispatched together with the error
   /// and stack trace produced by the failing listener. Pass `null` to
   /// disable error reporting; thrown errors are then silently caught so a
-  /// single failing listener cannot affect other listeners.
+  /// single failing listener cannot affect other listeners. An error the
+  /// handler throws is dropped.
   void setErrorHandler(OZSmartAccountEventErrorHandler? handler) {
     _errorHandler = handler;
   }
@@ -378,9 +381,12 @@ class OZSmartAccountEventEmitter {
   /// safe and removes only the registration created by this `addListener`
   /// call.
   void Function() addListener(OZSmartAccountEventListener listener) {
-    _globalListeners.add(listener);
+    // A wrapper per call, so that removal finds this registration and no
+    // other registration of the same function.
+    void registration(OZSmartAccountEvent event) => listener(event);
+    _globalListeners.add(registration);
     return () {
-      _globalListeners.remove(listener);
+      _globalListeners.remove(registration);
     };
   }
 
@@ -468,10 +474,12 @@ class OZSmartAccountEventEmitter {
   ///
   /// Listener errors are routed to the error handler when one is set;
   /// otherwise they are silently caught so a single failing listener cannot
-  /// affect other listeners.
+  /// affect other listeners. An error the handler throws is dropped, so the
+  /// later listeners still run and this method returns normally.
   ///
   /// This method is intended for use by the Smart Account Kit's operation
   /// modules.
+  @internal
   void emit(OZSmartAccountEvent event) {
     final eventType = event.eventTypeName;
     // why: snapshot listeners before dispatch so a listener that calls
@@ -491,9 +499,11 @@ class OZSmartAccountEventEmitter {
       try {
         listener(event);
       } catch (err, stackTrace) {
-        final handler = _errorHandler;
-        if (handler != null) {
-          handler(event, err, stackTrace);
+        try {
+          _errorHandler?.call(event, err, stackTrace);
+        } catch (_) {
+          // The handler's own error has no receiver: emit runs inside the
+          // kit operation that emitted, and that operation must not fail.
         }
       }
     }

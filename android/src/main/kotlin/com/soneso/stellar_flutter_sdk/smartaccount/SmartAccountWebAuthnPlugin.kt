@@ -561,32 +561,15 @@ class SmartAccountWebAuthnPlugin(
         responseObj: JsonObject,
         attestationObject: ByteArray
     ): ByteArray {
-        // Two-strategy extraction (intentional; no third fallback):
-        //
-        //   Strategy 1: PublicKeyCredential.AuthenticatorAttestationResponse
-        //               .getPublicKey() (SPKI/DER), available on every
-        //               authenticator that satisfies the OZ smart-account
-        //               contract's ES256 floor.
-        //
-        //   Strategy 2: parse the COSE_Key structure out of the attestation
-        //               object's authenticator data. Required for the small
-        //               number of authenticators that omit getPublicKey().
-        //
-        // Both strategies cover the full set of conforming authenticators
-        // permitted by the contract; deeper fallbacks would only mask a
-        // genuine non-conforming authenticator rather than recover usable
-        // key material.
+        // The Credential Manager response carries the key as a
+        // SubjectPublicKeyInfo in `publicKey`; only an authenticator without
+        // it leaves the COSE key of the attestation object as the source.
         val publicKeyB64 = responseObj["publicKey"]?.jsonPrimitive?.contentOrNull
-        if (publicKeyB64 != null) {
-            try {
-                val spkiKey = base64UrlDecode(publicKeyB64)
-                val extracted = WebAuthnCborParser.extractPublicKeyFromSpki(spkiKey)
-                if (extracted != null) return extracted
-            } catch (_: Exception) {
-                // Fall through to attestation-object parsing.
-            }
-        }
-        return extractPublicKeyFromAttestationCbor(attestationObject)
+            ?: return extractPublicKeyFromAttestationCbor(attestationObject)
+        return WebAuthnCborParser.extractPublicKeyFromSpki(base64UrlDecode(publicKeyB64))
+            ?: throw IllegalStateException(
+                "The registration public key is not a P-256 SubjectPublicKeyInfo"
+            )
     }
 
     private fun extractPublicKeyFromAttestationCbor(

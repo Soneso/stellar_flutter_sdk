@@ -26,7 +26,7 @@ const String _validRpcUrl = 'http://127.0.0.1:1';
 const String _validPassphrase = 'Stellar Flutter SDK OZ kit unit-test ; 2026';
 
 const String _validWasmHash =
-    'a000000000000000000000000000000000000000000000000000000000000000';
+    '1b5f4534a76322da2ad7c745f6900857a6802b0ca79850c35a03561df997785a';
 
 // why: distinct C-addresses so accidental conflation between the verifier
 // contract and the smart-account contract IDs surfaces during assertions.
@@ -81,16 +81,37 @@ OZSmartAccountKit _kitWithMockClients({
   );
 }
 
-/// Wraps [OZInMemoryStorageAdapter] and counts [clearSession] calls.
+/// Wraps [OZInMemoryStorageAdapter], counts [clearSession] calls and runs
+/// [onClear] after each.
 class _RecordingStorage extends OZInMemoryStorageAdapter {
   int clearSessionCalls = 0;
+  Future<void> Function()? onClear;
+  Object? getError;
+
+  @override
+  Future<OZStoredCredential?> get(String credentialId) async {
+    if (getError != null) throw getError!;
+    return super.get(credentialId);
+  }
 
   @override
   Future<void> clearSession() async {
     clearSessionCalls++;
     await super.clearSession();
+    await onClear?.call();
   }
 }
+
+/// Stores this device's approval of [_validContractId] for [_credentialIdB64].
+Future<void> _saveApproval(OZStorageAdapter storage) => storage.save(
+  OZStoredCredential(
+    credentialId: _credentialIdB64,
+    publicKey: Uint8List(65),
+    contractId: _validContractId,
+    deploymentStatus: OZCredentialDeploymentStatus.deployed,
+    birthWasmHash: _validWasmHash,
+  ),
+);
 
 /// Stub [OZExternalWalletAdapter] for accessor tests. Every operational method raises so accidental invocation surfaces as a test failure.
 class _StubExternalWallet extends OZExternalWalletAdapter {
@@ -424,6 +445,180 @@ void main() {
       // into kit.isConnected sees a consistent snapshot.
       expect(wasConnectedAtEventTime, isFalse);
       expect(storage.clearSessionCalls, equals(1));
+    });
+
+    test('clearAll ends the connection and emits WalletDisconnected once '
+        'the state reads disconnected', () async {
+      final storage = _RecordingStorage();
+      final kit = OZSmartAccountKit.create(
+        config: _validConfig(storage: storage),
+      );
+      await kit.setConnectedState(
+        credentialId: _credentialIdB64,
+        contractId: _validContractId,
+      );
+      final connectedAtEvent = <bool>[];
+      kit.events.on<OZSmartAccountEventWalletDisconnected>(
+        (_) => connectedAtEvent.add(kit.isConnected),
+      );
+
+      await kit.credentialManager.clearAll();
+      await kit.credentialManager.clearAll();
+
+      expect(kit.contractId, isNull);
+      expect(kit.credentialId, isNull);
+      expect(connectedAtEvent, [false]);
+      expect(storage.clearSessionCalls, 2);
+    });
+
+    test('endConnectionIf ends only the connection of its generation, '
+        'credential and contract', () async {
+      final kit = OZSmartAccountKit.create(config: _validConfig());
+      await kit.setConnectedState(
+        credentialId: _credentialIdB64,
+        contractId: _validContractId,
+      );
+      final generation = kit.connectionGeneration;
+      final events = <OZSmartAccountEvent>[];
+      kit.events.addListener(events.add);
+
+      Future<bool> endIf(int at, String credentialId, String contract) =>
+          kit.endConnectionIf(
+            generation: at,
+            credentialId: credentialId,
+            contractId: contract,
+          );
+      expect(await endIf(generation, 'other', _validContractId), isFalse);
+      expect(
+        await endIf(generation, _credentialIdB64, _validVerifier),
+        isFalse,
+      );
+      await kit.setConnectedState(
+        credentialId: _credentialIdB64,
+        contractId: _validContractId,
+      );
+      expect(
+        await endIf(generation, _credentialIdB64, _validContractId),
+        isFalse,
+      );
+      expect(kit.credentialId, _credentialIdB64);
+
+      expect(
+        await endIf(
+          kit.connectionGeneration,
+          _credentialIdB64,
+          _validContractId,
+        ),
+        isTrue,
+      );
+      expect(kit.isConnected, isFalse);
+      expect(events, isEmpty);
+    });
+
+    test('a restore of an expired session ends its connection, then emits '
+        'SessionExpired and WalletDisconnected', () async {
+      final storage = _RecordingStorage();
+      final kit = OZSmartAccountKit.create(
+        config: _validConfig(storage: storage),
+      );
+      await _saveApproval(storage);
+      await kit.setConnectedState(
+        credentialId: _credentialIdB64,
+        contractId: _validContractId,
+      );
+      await storage.saveSession(
+        OZStoredSession(
+          credentialId: _credentialIdB64,
+          contractId: _validContractId,
+          connectedAt: 0,
+          expiresAt: 1,
+        ),
+      );
+      final events = <OZSmartAccountEvent>[];
+      kit.events.addListener(events.add);
+
+      expect(await kit.walletOperations.connectWallet(), isNull);
+
+      expect(kit.isConnected, isFalse);
+      expect(await storage.getSession(), isNull);
+      expect(events.map((e) => e.runtimeType), [
+        OZSmartAccountEventSessionExpired,
+        OZSmartAccountEventWalletDisconnected,
+      ]);
+    });
+
+    test(
+      'a restore keeps a connection made while it clears the session',
+      () async {
+        final storage = _RecordingStorage();
+        final kit = OZSmartAccountKit.create(
+          config: _validConfig(storage: storage),
+        );
+        await _saveApproval(storage);
+        await kit.setConnectedState(
+          credentialId: _credentialIdB64,
+          contractId: _validContractId,
+        );
+        await storage.saveSession(
+          OZStoredSession(
+            credentialId: _credentialIdB64,
+            contractId: _validContractId,
+            connectedAt: 0,
+            expiresAt: 1,
+          ),
+        );
+        // A connect of the same passkey to the same wallet beside the restore.
+        storage.onClear = () => kit.setConnectedState(
+          credentialId: _credentialIdB64,
+          contractId: _validContractId,
+        );
+        final disconnected = <OZSmartAccountEventWalletDisconnected>[];
+        kit.events.on<OZSmartAccountEventWalletDisconnected>(disconnected.add);
+
+        expect(await kit.walletOperations.connectWallet(), isNull);
+
+        expect(kit.credentialId, _credentialIdB64);
+        expect(kit.contractId, _validContractId);
+        expect(disconnected, isEmpty);
+      },
+    );
+
+    test('a restore of an expired session whose record cannot be read, or '
+        'whose credential ID is malformed, throws and keeps session and '
+        'connection', () async {
+      for (final malformed in [false, true]) {
+        final storage = _RecordingStorage()
+          ..getError = Exception('storage backend unavailable');
+        final kit = OZSmartAccountKit.create(
+          config: _validConfig(storage: storage),
+        );
+        final credentialId = malformed ? 'not base64!' : _credentialIdB64;
+        await kit.setConnectedState(
+          credentialId: credentialId,
+          contractId: _validContractId,
+        );
+        final session = OZStoredSession(
+          credentialId: credentialId,
+          contractId: _validContractId,
+          connectedAt: 0,
+          expiresAt: 1,
+        );
+        await storage.saveSession(session);
+        final events = <OZSmartAccountEvent>[];
+        kit.events.addListener(events.add);
+
+        await expectLater(
+          kit.walletOperations.connectWallet(),
+          throwsA(
+            malformed
+                ? isA<SmartAccountInvalidInput>()
+                : isA<SmartAccountStorageReadFailed>(),
+          ),
+        );
+        expect(kit.contractId, _validContractId);
+        expect(await storage.getSession(), session);
+        expect(events, isEmpty);
+      }
     });
 
     test('disconnect_whenNotConnected_doesNotEmitEvent', () async {

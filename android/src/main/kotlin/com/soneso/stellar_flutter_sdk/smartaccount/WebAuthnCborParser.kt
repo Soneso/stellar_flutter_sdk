@@ -19,8 +19,8 @@ package com.soneso.stellar_flutter_sdk.smartaccount
  * integration smoke tests.
  *
  * All methods are designed to be resilient to malformed or truncated input:
- * they return `null` instead of throwing when data cannot be parsed, so
- * callers can implement graceful fallback strategies.
+ * they return `null` instead of throwing when data cannot be parsed; the
+ * caller reports the error.
  *
  * Authenticator data structure (WebAuthn specification):
  * ```
@@ -68,16 +68,14 @@ internal object WebAuthnCborParser {
     const val DEVICE_TYPE_MULTI: String = "multiDevice"
 
     /**
-     * 10-byte CBOR map prefix that begins an ES256 COSE key for secp256r1.
-     * Encodes:
-     * - 1 (kty): 2 (EC2)
-     * - 3 (alg): -7 (ES256)
-     * - -1 (crv): 1 (P-256)
-     * - -2 (x): bstr of length 32 (header only)
+     * DER header of a P-256 SubjectPublicKeyInfo (RFC 5480) with an
+     * uncompressed point: `SEQUENCE { SEQUENCE { id-ecPublicKey, secp256r1 },
+     * BIT STRING (66 bytes, no unused bits) }`. The 65-byte point follows it.
      */
-    private val COSE_ES256_KEY_PREFIX: ByteArray = byteArrayOf(
-        0xa5.toByte(), 0x01, 0x02, 0x03, 0x26.toByte(),
-        0x20.toByte(), 0x01, 0x21, 0x58, 0x20.toByte()
+    private val P256_SPKI_HEADER: ByteArray = byteArrayOf(
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86.toByte(), 0x48, 0xce.toByte(),
+        0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86.toByte(), 0x48, 0xce.toByte(), 0x3d,
+        0x03, 0x01, 0x07, 0x03, 0x42, 0x00
     )
 
     data class AuthenticatorFlags(
@@ -127,18 +125,15 @@ internal object WebAuthnCborParser {
     // 2. COSE key extraction
     // ========================================================================
 
+    /**
+     * Reads the COSE key as a CBOR map and returns `0x04 || X || Y` from its
+     * 32-byte `-2` and `-3` entries, or `null` when the data is no CBOR map or
+     * holds no such coordinates. The Dart side checks the point on the curve.
+     */
     fun extractPublicKeyFromCoseKey(coseKeyData: ByteArray): ByteArray? {
         if (coseKeyData.isEmpty()) return null
         val firstByte = coseKeyData[0].toInt() and 0xFF
-        if ((firstByte shr 5) == 5) {
-            val result = extractCoseKeyByMapIteration(coseKeyData)
-            if (result != null) return result
-        }
-        return extractPublicKeyByPattern(coseKeyData)
-    }
-
-    private fun extractCoseKeyByMapIteration(coseKeyData: ByteArray): ByteArray? {
-        val firstByte = coseKeyData[0].toInt() and 0xFF
+        if (firstByte shr 5 != 5) return null
         val info = firstByte and 0x1F
         val mapSize: Int
         var offset: Int
@@ -193,27 +188,21 @@ internal object WebAuthnCborParser {
         return buildUncompressedKey(x, y)
     }
 
-    private fun extractPublicKeyByPattern(data: ByteArray): ByteArray? {
-        val prefixIndex = findSubarray(data, COSE_ES256_KEY_PREFIX)
-        if (prefixIndex < 0) return null
-        val xStart = prefixIndex + COSE_ES256_KEY_PREFIX.size
-        val yStart = xStart + 32 + 3
-        val required = yStart + 32
-        if (data.size < required) return null
-        val x = data.copyOfRange(xStart, xStart + 32)
-        val y = data.copyOfRange(yStart, yStart + 32)
-        return buildUncompressedKey(x, y)
-    }
-
     // ========================================================================
     // 3. SPKI key extraction
     // ========================================================================
 
+    /**
+     * Returns the 65-byte point of a P-256 SubjectPublicKeyInfo, or `null`
+     * when [spkiBytes] is not exactly that 91-byte encoding, for example a key
+     * of another curve.
+     */
     fun extractPublicKeyFromSpki(spkiBytes: ByteArray): ByteArray? {
-        if (spkiBytes.size < UNCOMPRESSED_KEY_SIZE) return null
-        val candidateStart = spkiBytes.size - UNCOMPRESSED_KEY_SIZE
-        if (spkiBytes[candidateStart] != UNCOMPRESSED_KEY_PREFIX) return null
-        return spkiBytes.copyOfRange(candidateStart, spkiBytes.size)
+        val headerSize = P256_SPKI_HEADER.size
+        if (spkiBytes.size != headerSize + UNCOMPRESSED_KEY_SIZE) return null
+        if (!spkiBytes.copyOfRange(0, headerSize).contentEquals(P256_SPKI_HEADER)) return null
+        if (spkiBytes[headerSize] != UNCOMPRESSED_KEY_PREFIX) return null
+        return spkiBytes.copyOfRange(headerSize, spkiBytes.size)
     }
 
     // ========================================================================
@@ -400,16 +389,5 @@ internal object WebAuthnCborParser {
         x.copyInto(out, 1)
         y.copyInto(out, 33)
         return out
-    }
-
-    private fun findSubarray(haystack: ByteArray, needle: ByteArray): Int {
-        if (needle.isEmpty() || needle.size > haystack.size) return -1
-        outer@ for (i in 0..haystack.size - needle.size) {
-            for (j in needle.indices) {
-                if (haystack[i + j] != needle[j]) continue@outer
-            }
-            return i
-        }
-        return -1
     }
 }

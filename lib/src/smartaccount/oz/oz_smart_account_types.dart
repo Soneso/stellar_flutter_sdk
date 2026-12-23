@@ -4,6 +4,7 @@
 
 import 'dart:typed_data';
 
+import '../../soroban/contract_address_guard.dart';
 import '../../key_pair.dart';
 import '../../soroban/soroban_auth.dart';
 import '../../util.dart';
@@ -90,7 +91,7 @@ final class OZDelegatedSigner extends OZSmartAccountSigner {
         !StrKey.isValidContractId(address)) {
       throw SmartAccountValidationException.invalidAddress(
         'Address must be a valid Stellar address (G... or C...), got: '
-        '$address',
+        '${keyForMessage(address)}',
       );
     }
   }
@@ -180,7 +181,7 @@ final class OZExternalSigner extends OZSmartAccountSigner {
     if (!StrKey.isValidContractId(verifierAddress)) {
       throw SmartAccountValidationException.invalidAddress(
         'Verifier address must be a valid contract address (C...), got: '
-        '$verifierAddress',
+        '${keyForMessage(verifierAddress)}',
       );
     }
     if (keyData.isEmpty) {
@@ -323,8 +324,10 @@ final class OZExternalSigner extends OZSmartAccountSigner {
 /// Determines how a transaction is submitted to the network.
 ///
 /// By default the SDK uses the relayer when one is configured, otherwise it
-/// submits directly via Soroban RPC. Pass a [OZSubmissionMethod] value as the
-/// `forceMethod` parameter on transaction methods to override this default.
+/// submits directly via Soroban RPC. Wallet funding (`fundWallet` and
+/// `autoFund`) goes through the RPC by default. Pass a [OZSubmissionMethod]
+/// value as the `forceMethod` parameter on transaction methods to override
+/// these defaults.
 ///
 /// Example:
 ///

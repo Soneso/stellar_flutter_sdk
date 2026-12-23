@@ -173,6 +173,10 @@ void main() {
     test('testRead_unknownKeysAreIgnored', () {
       final scVal = XdrSCVal.forMap([
         XdrSCMapEntry(XdrSCVal.forSymbol('unknown_key'), XdrSCVal.forU32(123)),
+        XdrSCMapEntry(
+          XdrSCVal.forSymbolBytes(Uint8List.fromList([0x61, 0xFF])),
+          XdrSCVal.forU32(123),
+        ),
       ]);
       final out = OZSmartAccountAuthPayloadCodec.read(scVal);
       expect(out.signers, isEmpty);
@@ -687,6 +691,15 @@ void main() {
         () => OZSmartAccountAuthPayloadCodec.signerFromScVal(
           XdrSCVal.forVec([
             XdrSCVal.forSymbol('UnknownTag'),
+            XdrSCVal.forAddressStrKey(kValidContractId),
+          ]),
+        ),
+        throwsA(isA<SmartAccountTransactionSigningFailed>()),
+      );
+      expect(
+        () => OZSmartAccountAuthPayloadCodec.signerFromScVal(
+          XdrSCVal.forVec([
+            XdrSCVal.forSymbolBytes(Uint8List.fromList([0x61, 0xFF])),
             XdrSCVal.forAddressStrKey(kValidContractId),
           ]),
         ),

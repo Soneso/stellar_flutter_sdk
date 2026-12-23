@@ -2,10 +2,14 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
+import 'dart:async';
+
 import 'package:dio/dio.dart' as dio;
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_internal_pipeline_interfaces.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_smart_account_types.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_submission_routing.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_transaction_operations.dart';
+import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_validation.dart';
 import 'package:stellar_flutter_sdk/src/xdr/xdr.dart';
 
 /// Recording mock of [OZTransactionOperations] used by manager tests
@@ -45,12 +49,18 @@ class MockOZTransactionOperations extends OZTransactionOperations {
   );
 
   String fundWalletDefault = '100.0000000';
+  OZFundWalletResult? fundResultDefault;
+  void Function()? onFund;
 
   /// Defaults to `XdrSCVal.forVoid()` so call sites that only need to assert
   /// the call happened do not need to wire a richer fixture.
   XdrSCVal simulateAndExtractResultDefault = XdrSCVal.forVoid();
 
   OZTransactionResult? Function(SubmitInvocation invocation)? submitOverride;
+
+  /// Awaited before a submission answers: it may report what the submission
+  /// learned through the invocation's callbacks, or throw.
+  Future<void> Function(SubmitInvocation invocation)? onSubmit;
 
   XdrSCVal? Function(XdrHostFunction hostFunction)?
   simulateAndExtractResultOverride;
@@ -72,6 +82,25 @@ class MockOZTransactionOperations extends OZTransactionOperations {
     OZSubmissionMethod? forceMethod,
     OZResolveContextRuleIds? resolveContextRuleIds,
     dio.CancelToken? cancelToken,
+  }) => submitWithIntent(
+    hostFunction: hostFunction,
+    auth: auth,
+    forceMethod: forceMethod,
+    resolveContextRuleIds: resolveContextRuleIds,
+    cancelToken: cancelToken,
+    mutationIntent: OZMutationIntent.generic,
+  );
+
+  @override
+  Future<OZTransactionResult> submitWithIntent({
+    required XdrHostFunction hostFunction,
+    required List<XdrSorobanAuthorizationEntry> auth,
+    OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
+    dio.CancelToken? cancelToken,
+    required OZMutationIntent mutationIntent,
+    FutureOr<void> Function(String hash)? onSubmitted,
+    void Function(OZSubmissionOutcome outcome)? onOutcome,
   }) async {
     final invocation = SubmitInvocation(
       hostFunction: hostFunction,
@@ -79,8 +108,12 @@ class MockOZTransactionOperations extends OZTransactionOperations {
       forceMethod: forceMethod,
       resolveContextRuleIds: resolveContextRuleIds,
       cancelToken: cancelToken,
+      mutationIntent: mutationIntent,
+      onSubmitted: onSubmitted,
+      onOutcome: onOutcome,
     );
     submitCalls.add(invocation);
+    await onSubmit?.call(invocation);
     final override = submitOverride?.call(invocation);
     return override ?? submitDefault;
   }
@@ -92,6 +125,7 @@ class MockOZTransactionOperations extends OZTransactionOperations {
     required String amount,
     int? decimals,
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
     dio.CancelToken? cancelToken,
   }) async {
     transferCalls.add(
@@ -101,6 +135,7 @@ class MockOZTransactionOperations extends OZTransactionOperations {
         amount: amount,
         decimals: decimals,
         forceMethod: forceMethod,
+        resolveContextRuleIds: resolveContextRuleIds,
         cancelToken: cancelToken,
       ),
     );
@@ -152,6 +187,26 @@ class MockOZTransactionOperations extends OZTransactionOperations {
   }
 
   @override
+  Future<OZFundWalletResult> fundWalletWithResult({
+    required String nativeTokenContract,
+    OZSubmissionMethod? forceMethod,
+    dio.CancelToken? cancelToken,
+  }) async {
+    onFund?.call();
+    final amount = await fundWallet(
+      nativeTokenContract: nativeTokenContract,
+      forceMethod: forceMethod,
+      cancelToken: cancelToken,
+    );
+    return fundResultDefault ??
+        OZFundWalletResult(
+          success: true,
+          amount: amount,
+          transactionHash: 'funding-hash',
+        );
+  }
+
+  @override
   Future<String> fundWallet({
     required String nativeTokenContract,
     OZSubmissionMethod? forceMethod,
@@ -177,7 +232,7 @@ class MockOZTransactionOperations extends OZTransactionOperations {
   }
 }
 
-/// Captured invocation record for [submit].
+/// Captured invocation record for [submit] and [submitWithIntent].
 class SubmitInvocation {
   const SubmitInvocation({
     required this.hostFunction,
@@ -185,6 +240,9 @@ class SubmitInvocation {
     required this.forceMethod,
     required this.resolveContextRuleIds,
     required this.cancelToken,
+    required this.mutationIntent,
+    this.onSubmitted,
+    this.onOutcome,
   });
 
   final XdrHostFunction hostFunction;
@@ -192,6 +250,9 @@ class SubmitInvocation {
   final OZSubmissionMethod? forceMethod;
   final OZResolveContextRuleIds? resolveContextRuleIds;
   final dio.CancelToken? cancelToken;
+  final OZMutationIntent mutationIntent;
+  final FutureOr<void> Function(String hash)? onSubmitted;
+  final void Function(OZSubmissionOutcome outcome)? onOutcome;
 }
 
 /// Captured invocation record for [transfer].
@@ -202,6 +263,7 @@ class TransferInvocation {
     required this.amount,
     required this.decimals,
     required this.forceMethod,
+    required this.resolveContextRuleIds,
     required this.cancelToken,
   });
 
@@ -210,6 +272,7 @@ class TransferInvocation {
   final String amount;
   final int? decimals;
   final OZSubmissionMethod? forceMethod;
+  final OZResolveContextRuleIds? resolveContextRuleIds;
   final dio.CancelToken? cancelToken;
 }
 

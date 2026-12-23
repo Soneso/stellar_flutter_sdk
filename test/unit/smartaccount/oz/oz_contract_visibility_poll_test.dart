@@ -49,6 +49,8 @@ class _ProbeSorobanServer extends SorobanServer {
   /// the contract invisible indefinitely.
   Object? getContractDataFallback;
 
+  LedgerEntry? Function()? onRead;
+
   /// Records every `getContractData` invocation in order.
   final List<_ContractDataCall> getContractDataCalls = <_ContractDataCall>[];
 
@@ -59,6 +61,7 @@ class _ProbeSorobanServer extends SorobanServer {
     XdrContractDataDurability durability,
   ) async {
     getContractDataCalls.add(_ContractDataCall(contractId, key, durability));
+    if (onRead != null) return onRead!();
     final Object? outcome = getContractDataOutcomes.isNotEmpty
         ? getContractDataOutcomes.removeAt(0)
         : getContractDataFallback;
@@ -77,6 +80,61 @@ void main() {
     // A short poll interval keeps the visibility-poll tests fast while still
     // exercising multiple iterations of the loop.
     const fastInterval = Duration(milliseconds: 1);
+
+    for (final deadline in [false, true]) {
+      test(
+        deadline
+            ? 'cancelAtVisibilityDeadline_isNotTimeout'
+            : 'readDioCancellation_isNotRetried',
+        () async {
+          final token = dio.CancelToken();
+          final error = dio.DioException.requestCancelled(
+            requestOptions: dio.RequestOptions(path: '/contract'),
+            reason: 'cancelled',
+          );
+          final probe = _ProbeSorobanServer();
+          if (deadline) {
+            probe.onRead = () {
+              token.cancel();
+              return null;
+            };
+          } else {
+            probe.getContractDataOutcomes.add(error);
+            probe.getContractDataFallback = _visibleInstanceEntry();
+          }
+          await expectLater(
+            OZWalletOperations(
+              FakePipelineKit(sorobanServer: probe),
+            ).waitForContractVisibleToRpc(
+              _contractA,
+              token,
+              pollInterval: fastInterval,
+              timeout: deadline ? Duration.zero : const Duration(seconds: 1),
+            ),
+            throwsA(
+              isA<SmartAccountTransactionSubmissionFailed>()
+                  .having((e) => e.code.code, 'code', 5003)
+                  .having(
+                    (e) => e.message,
+                    'message',
+                    'Transaction submission failed: Operation cancelled',
+                  )
+                  .having(
+                    (e) => e.cause,
+                    'cause',
+                    predicate(
+                      (cause) => identical(
+                        cause,
+                        deadline ? token.cancelError : error,
+                      ),
+                    ),
+                  ),
+            ),
+          );
+          expect(probe.getContractDataCalls, hasLength(1));
+        },
+      );
+    }
 
     test(
       'pollsUntilContractVisible_thenReturns_pollingExactlyNPlusOneTimes',
@@ -194,6 +252,29 @@ void main() {
       expect(probe.getContractDataCalls.length, equals(4));
     });
 
+    test('readDioConnectionError_thenVisible_returnsAfterTwoReads', () async {
+      final entry = _visibleInstanceEntry();
+      final probe = _ProbeSorobanServer()
+        ..getContractDataOutcomes.addAll(<Object?>[
+          dio.DioException(
+            requestOptions: dio.RequestOptions(path: '/contract'),
+            type: dio.DioExceptionType.connectionError,
+          ),
+          entry,
+        ]);
+      final ops = OZWalletOperations(FakePipelineKit(sorobanServer: probe));
+
+      final result = await ops.waitForContractVisibleToRpc(
+        _contractA,
+        null,
+        pollInterval: fastInterval,
+        timeout: const Duration(seconds: 1),
+      );
+
+      expect(result, same(entry));
+      expect(probe.getContractDataCalls, hasLength(2));
+    });
+
     test('persistentRpcErrors_surfaceLastErrorAsTimeoutCause', () async {
       final boom = Exception('rpc permanently unhappy');
       final probe = _ProbeSorobanServer()..getContractDataFallback = boom;
@@ -212,6 +293,38 @@ void main() {
             (e) => e.cause,
             'cause',
             same(boom),
+          ),
+        ),
+      );
+    });
+
+    test('jsonRpcError_surfacesAsTimeoutCause', () async {
+      final server = SorobanServer(
+        'https://rpc.test',
+        httpClient: dio.Dio()
+          ..httpClientAdapter = MockDioAdapter.json(
+            '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"lookup unavailable"}}',
+          ),
+      );
+      await expectLater(
+        OZWalletOperations(
+          FakePipelineKit(sorobanServer: server),
+        ).waitForContractVisibleToRpc(
+          _contractA,
+          null,
+          pollInterval: fastInterval,
+          timeout: const Duration(milliseconds: 40),
+        ),
+        throwsA(
+          isA<SmartAccountTransactionTimeout>().having(
+            (e) => e.cause,
+            'cause',
+            isA<Exception>().having(
+              (e) => e.toString(),
+              'message',
+              'Exception: getContractData failed for $_contractA: '
+                  'RPC error -32603: lookup unavailable',
+            ),
           ),
         ),
       );
@@ -241,6 +354,22 @@ void main() {
         ),
       );
       expect(adapter.capturedUrl, isNull);
+
+      final input = KeyPair.random().secretSeed;
+      Object? failure;
+      try {
+        await ops.waitForContractVisibleToRpc(
+          input,
+          null,
+          timeout: Duration.zero,
+        );
+      } catch (e) {
+        failure = e;
+      }
+      expect(failure.runtimeType == SmartAccountTransactionTimeout, isTrue);
+      final error = failure as SmartAccountTransactionTimeout;
+      expect(error.message.contains(input), isFalse);
+      expect(error.message.contains('a secret seed (S...)'), isTrue);
     });
 
     test('alreadyCancelledToken_throwsBeforeAnyPoll', () async {

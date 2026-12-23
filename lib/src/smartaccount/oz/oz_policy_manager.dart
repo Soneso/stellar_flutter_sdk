@@ -35,8 +35,8 @@ import 'oz_validation.dart';
 /// convenience helpers [OZPolicyManager.addSimpleThreshold],
 /// [OZPolicyManager.addWeightedThreshold], and
 /// [OZPolicyManager.addSpendingLimit] handle parameter encoding
-/// internally — these `*Params` classes are used directly only when
-/// calling [OZPolicyManager.addPolicy] with custom parameters.
+/// internally. These `*Params` classes are used directly when calling
+/// [OZPolicyManager.addPolicy] or [OZContextRuleManager.addContextRule].
 sealed class OZPolicyInstallParams {
   const OZPolicyInstallParams();
 
@@ -166,8 +166,9 @@ final class OZWeightedThresholdPolicyParams extends OZPolicyInstallParams {
 /// Spending limit policy parameters. Restricts the total amount spent
 /// within a rolling ledger window.
 final class OZSpendingLimitPolicyParams extends OZPolicyInstallParams {
-  /// Constructs spending limit params. [spendingLimit] must be > 0 and
-  /// [periodLedgers] must be > 0.
+  /// Constructs spending limit params. [spendingLimit] must be > 0 and within
+  /// the i128 range, and [periodLedgers] must be > 0; [toScVal] throws
+  /// [SmartAccountInvalidInput] otherwise.
   const OZSpendingLimitPolicyParams({
     required this.spendingLimit,
     required this.periodLedgers,
@@ -194,7 +195,16 @@ final class OZSpendingLimitPolicyParams extends OZPolicyInstallParams {
       );
     }
 
-    final limitI128 = Util.bigIntToI128ScVal(spendingLimit);
+    final XdrSCVal limitI128;
+    try {
+      limitI128 = Util.bigIntToI128ScVal(spendingLimit);
+    } on ArgumentError catch (e) {
+      throw SmartAccountValidationException.invalidInput(
+        'spendingLimit',
+        'Spending limit is outside the i128 range, got: $spendingLimit',
+        cause: e,
+      );
+    }
 
     final entries = <XdrSCMapEntry>[
       XdrSCMapEntry(
@@ -283,12 +293,19 @@ class OZPolicyManager {
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> addSimpleThreshold({
     required int contextRuleId,
     required String policyAddress,
     required int threshold,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     final params = OZSimpleThresholdPolicyParams(threshold: threshold);
     return addPolicy(
@@ -297,6 +314,7 @@ class OZPolicyManager {
       installParams: params,
       selectedSigners: selectedSigners,
       forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
     );
   }
 
@@ -315,6 +333,8 @@ class OZPolicyManager {
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
   ///
   /// ```dart
   /// await kit.policyManager.addWeightedThreshold(
@@ -324,6 +344,10 @@ class OZPolicyManager {
   ///   threshold: 2,
   /// );
   /// ```
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> addWeightedThreshold({
     required int contextRuleId,
     required String policyAddress,
@@ -331,6 +355,7 @@ class OZPolicyManager {
     required int threshold,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     final params = OZWeightedThresholdPolicyParams(
       signerWeights: signerWeights,
@@ -342,6 +367,7 @@ class OZPolicyManager {
       installParams: params,
       selectedSigners: selectedSigners,
       forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
     );
   }
 
@@ -362,6 +388,15 @@ class OZPolicyManager {
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
+  ///
+  /// Throws [SmartAccountInvalidInput] when [spendingLimit] in base units is
+  /// outside the i128 range.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> addSpendingLimit({
     required int contextRuleId,
     required String policyAddress,
@@ -370,6 +405,7 @@ class OZPolicyManager {
     int decimals = 7,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     final BigInt baseUnits;
     try {
@@ -396,6 +432,7 @@ class OZPolicyManager {
       installParams: params,
       selectedSigners: selectedSigners,
       forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
     );
   }
 
@@ -415,11 +452,18 @@ class OZPolicyManager {
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> removePolicy({
     required int contextRuleId,
     required int policyId,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     final connected = await _kit.requireConnected();
 
@@ -434,6 +478,8 @@ class OZPolicyManager {
       hostFunction,
       selectedSigners,
       forceMethod,
+      resolveContextRuleIds,
+      mutationIntent: OZMutationIntent.admin,
     );
   }
 
@@ -452,13 +498,23 @@ class OZPolicyManager {
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> removePolicyByAddress({
     required int contextRuleId,
     required String policyAddress,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     requireContractAddress(policyAddress, fieldName: 'policyAddress');
+    await ozValidateSigningInput(_kit, selectedSigners);
+
+    await ozRefuseDeployerEnvelopeSource(_kit, forceMethod);
 
     final ruleScVal = await _kit.contextRuleManager.getContextRule(
       contextRuleId,
@@ -486,6 +542,7 @@ class OZPolicyManager {
       policyId: rule.policyIds[policyIndex],
       selectedSigners: selectedSigners,
       forceMethod: forceMethod,
+      resolveContextRuleIds: resolveContextRuleIds,
     );
   }
 
@@ -511,6 +568,8 @@ class OZPolicyManager {
   /// - [selectedSigners]: empty routes the single-signer passkey path;
   ///   non-empty routes the multi-signer pipeline.
   /// - [forceMethod]: overrides direct-vs-relayer submission.
+  /// - [resolveContextRuleIds]: optional per-entry callback that supplies
+  ///   the context rule IDs.
   ///
   /// ```dart
   /// await kit.policyManager.addPolicy(
@@ -519,12 +578,20 @@ class OZPolicyManager {
   ///   installParams: OZSimpleThresholdPolicyParams(threshold: 2),
   /// );
   /// ```
+  ///
+  /// Throws [SmartAccountInvalidInput] when the `spendingLimit` of an
+  /// [OZSpendingLimitPolicyParams] is outside the i128 range.
+  ///
+  /// Throws [SmartAccountTransactionSubmissionFailed] when a sign-only
+  /// deployer would source the transaction; see "Fee sponsoring" in
+  /// [OZTransactionOperations].
   Future<OZTransactionResult> addPolicy({
     required int contextRuleId,
     required String policyAddress,
     required OZPolicyInstallParams installParams,
     List<OZSelectedSigner> selectedSigners = const <OZSelectedSigner>[],
     OZSubmissionMethod? forceMethod,
+    OZResolveContextRuleIds? resolveContextRuleIds,
   }) async {
     final connected = await _kit.requireConnected();
     requireContractAddress(policyAddress, fieldName: 'policyAddress');
@@ -541,6 +608,8 @@ class OZPolicyManager {
       hostFunction,
       selectedSigners,
       forceMethod,
+      resolveContextRuleIds,
+      mutationIntent: OZMutationIntent.admin,
     );
   }
 

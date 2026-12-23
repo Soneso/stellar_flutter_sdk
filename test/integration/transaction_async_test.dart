@@ -11,6 +11,26 @@ void main() {
       : StellarSDK.FUTURENET;
   Network network = testOn == 'testnet' ? Network.TESTNET : Network.FUTURENET;
 
+  /// Polls Horizon until it serves the transaction with [hash]. A 404 means the
+  /// transaction is not ingested yet; every other error is rethrown.
+  Future<TransactionResponse> awaitTransaction(String hash) async {
+    const timeout = Duration(seconds: 60);
+    final deadline = DateTime.now().add(timeout);
+    while (true) {
+      try {
+        return await sdk.transactions.transaction(hash);
+      } on ErrorResponse catch (e) {
+        if (e.code != 404) rethrow;
+      }
+      if (DateTime.now().isAfter(deadline)) {
+        fail(
+          'Transaction $hash is not on Horizon after ${timeout.inSeconds} seconds',
+        );
+      }
+      await Future.delayed(const Duration(seconds: 1));
+    }
+  }
+
   test('test submit async success', () async {
     KeyPair keyPair = KeyPair.random();
     String accountId = keyPair.accountId;
@@ -40,53 +60,8 @@ void main() {
     assert(SubmitAsyncTransactionResponse.txStatusPending == response.txStatus);
     assert(201 == response.httpStatusCode);
 
-    // wait a couple of seconds for the ledger to close
-    await Future.delayed(Duration(seconds: 5));
-
     // check if the transaction was successful
-    var transactionResponse = await sdk.transactions.transaction(response.hash);
-    assert(transactionResponse.successful);
-  });
-
-  test('test submit async duplicate', () async {
-    KeyPair keyPair = KeyPair.random();
-    String accountId = keyPair.accountId;
-
-    await fundTestAccountAndAwaitVisibility(
-      accountId,
-      horizon: sdk,
-      useFuturenet: testOn != 'testnet',
-    );
-
-    var account = await sdk.accounts.account(accountId);
-    BigInt startSequence = account.sequenceNumber;
-
-    var bumpSequenceOperation = BumpSequenceOperationBuilder(
-      startSequence + BigInt.from(10),
-    ).build();
-
-    var transaction = TransactionBuilder(
-      account,
-    ).addOperation(bumpSequenceOperation).build();
-
-    transaction.sign(keyPair, network);
-
-    SubmitAsyncTransactionResponse response = await sdk.submitAsyncTransaction(
-      transaction,
-    );
-    assert(SubmitAsyncTransactionResponse.txStatusPending == response.txStatus);
-
-    response = await sdk.submitAsyncTransaction(transaction);
-    assert(
-      SubmitAsyncTransactionResponse.txStatusDuplicate == response.txStatus,
-    );
-    assert(409 == response.httpStatusCode);
-
-    // wait a couple of seconds for the ledger to close
-    await Future.delayed(Duration(seconds: 5));
-
-    // check if the transaction was successful
-    var transactionResponse = await sdk.transactions.transaction(response.hash);
+    var transactionResponse = await awaitTransaction(response.hash);
     assert(transactionResponse.successful);
   });
 

@@ -8,9 +8,37 @@
 //  `RunnerTests` target; `swift test` cannot resolve the `Flutter` framework.
 //
 
+import AuthenticationServices
 import Flutter
 import XCTest
 @testable import stellar_flutter_sdk
+
+/// Counts the controller calls the plugin makes.
+private final class ControllerCalls {
+    var performRequests = 0
+    var cancel = 0
+}
+
+/// Controller that shows no system sheet. `cancel()` reports
+/// `ASAuthorizationError.canceled` to the delegate synchronously, as the
+/// system may.
+private final class RecordingController: ASAuthorizationController {
+    var calls: ControllerCalls?
+
+    override func performRequests() {
+        calls?.performRequests += 1
+    }
+
+    override func cancel() {
+        calls?.cancel += 1
+        autoreleasepool {
+            delegate?.authorizationController?(
+                controller: self,
+                didCompleteWithError: ASAuthorizationError(.canceled)
+            )
+        }
+    }
+}
 
 final class SmartAccountWebAuthnPluginTests: XCTestCase {
 
@@ -36,6 +64,143 @@ final class SmartAccountWebAuthnPluginTests: XCTestCase {
         }
         wait(for: [expectation], timeout: timeout)
         return captured
+    }
+
+    /// An `authenticate` request on a plugin whose controller records its
+    /// calls. Holds the controller and its delegate weakly, keeps the
+    /// timeout work item, and collects the results the request delivers.
+    private final class RecordedRequest {
+        let plugin = SmartAccountWebAuthnPlugin()
+        let calls = ControllerCalls()
+        weak var controller: RecordingController?
+        weak var delegate: AnyObject?
+        var timeoutWorkItem: DispatchWorkItem?
+        var results: [Any?] = []
+
+        /// With `heldTimeout`, the request starts off the main thread, so its
+        /// presentation waits in the main queue, and its timeout runs only
+        /// when the test performs `timeoutWorkItem`.
+        init(timeoutMs: Int, expectation: XCTestExpectation, heldTimeout: Bool = false) {
+            plugin.makeController = { [calls, weak self] request in
+                let created = RecordingController(authorizationRequests: [request])
+                created.calls = calls
+                self?.controller = created
+                return created
+            }
+            plugin.scheduleTimeout = { [weak self] deadline, workItem in
+                self?.timeoutWorkItem = workItem
+                if !heldTimeout {
+                    DispatchQueue.main.asyncAfter(deadline: deadline, execute: workItem)
+                }
+            }
+            let args: [String: Any] = [
+                "rpId": "example.com",
+                "challenge": FlutterStandardTypedData(bytes: Data([0x01, 0x02, 0x03])),
+                "timeout": timeoutMs,
+            ]
+            let start = {
+                autoreleasepool {
+                    self.plugin.handle(
+                        call: FlutterMethodCall(methodName: "authenticate", arguments: args)
+                    ) { [weak self] value in
+                        self?.results.append(value)
+                        expectation.fulfill()
+                    }
+                    self.delegate = self.controller?.delegate
+                }
+            }
+            if heldTimeout {
+                let started = DispatchSemaphore(value: 0)
+                DispatchQueue.global().async {
+                    start()
+                    started.signal()
+                }
+                started.wait()
+            } else {
+                start()
+            }
+        }
+    }
+
+    // ========================================================================
+    // authorization request: timeout and dismissal
+    // ========================================================================
+
+    func test_timeout_after_presentation_dismisses_sheet_and_reports_timeout_once() {
+        let expectation = self.expectation(description: "FlutterResult")
+        let request = RecordedRequest(timeoutMs: 50, expectation: expectation)
+        XCTAssertEqual(request.calls.performRequests, 1)
+        XCTAssertNotNil(request.delegate)
+
+        wait(for: [expectation], timeout: 2.0)
+
+        XCTAssertEqual(request.calls.cancel, 1)
+        XCTAssertEqual(request.results.count, 1)
+        let error = request.results.first as? FlutterError
+        XCTAssertEqual(error?.code, "WEBAUTHN_AUTHENTICATION_FAILED")
+        XCTAssertEqual(error?.message, "WebAuthn operation timed out after 50ms")
+        XCTAssertNil(request.controller)
+        XCTAssertNil(request.delegate)
+    }
+
+    func test_timeout_before_presentation_ends_request_without_presenting() {
+        let expectation = self.expectation(description: "FlutterResult")
+        let request = RecordedRequest(
+            timeoutMs: 60_000,
+            expectation: expectation,
+            heldTimeout: true
+        )
+        // The presentation waits in the main queue; the timeout runs first.
+        XCTAssertEqual(request.calls.performRequests, 0)
+        request.timeoutWorkItem?.perform()
+        wait(for: [expectation], timeout: 1.0)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+
+        XCTAssertEqual(request.calls.performRequests, 0)
+        XCTAssertEqual(request.calls.cancel, 0)
+        XCTAssertEqual(request.results.count, 1)
+        let error = request.results.first as? FlutterError
+        XCTAssertEqual(error?.code, "WEBAUTHN_AUTHENTICATION_FAILED")
+        XCTAssertEqual(error?.message, "WebAuthn operation timed out after 60000ms")
+        XCTAssertNil(request.controller)
+        XCTAssertNil(request.delegate)
+    }
+
+    func test_error_before_timeout_reports_mapped_error_and_keeps_sheet_alone() {
+        let expectation = self.expectation(description: "FlutterResult")
+        let request = RecordedRequest(timeoutMs: 50, expectation: expectation)
+        autoreleasepool {
+            guard let controller = request.controller,
+                  let delegate = controller.delegate else {
+                return XCTFail("Expected a presented controller with a delegate")
+            }
+            delegate.authorizationController?(
+                controller: controller,
+                didCompleteWithError: ASAuthorizationError(.failed)
+            )
+            delegate.authorizationController?(
+                controller: controller,
+                didCompleteWithError: ASAuthorizationError(.canceled)
+            )
+        }
+
+        wait(for: [expectation], timeout: 1.0)
+        XCTAssertEqual(request.timeoutWorkItem?.isCancelled, true)
+        XCTAssertNil(request.controller)
+        XCTAssertNil(request.delegate)
+        // Past the 50 ms timeout: the ended request is neither cancelled nor
+        // answered again.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+
+        XCTAssertEqual(request.calls.performRequests, 1)
+        XCTAssertEqual(request.calls.cancel, 0)
+        XCTAssertEqual(request.results.count, 1)
+        let error = request.results.first as? FlutterError
+        XCTAssertEqual(error?.code, "WEBAUTHN_AUTHENTICATION_FAILED")
+        XCTAssertTrue(
+            error?.message?.hasPrefix("Authenticator operation failed:") == true,
+            "Expected the mapped failure, got: \(String(describing: error?.message))"
+        )
     }
 
     // ========================================================================

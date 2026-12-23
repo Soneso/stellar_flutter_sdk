@@ -359,7 +359,7 @@ void main() {
     );
 
     test(
-      'a JSON-RPC error on the detection read gives the missing-contract message',
+      'a JSON-RPC error on the detection read names the contract, code and message',
       () async {
         final rpc = _instanceDouble(_wasmContractId, [
           ledgerEntry(null),
@@ -374,8 +374,8 @@ void main() {
             isA<Exception>().having(
               (e) => e.toString(),
               'toString',
-              'Exception: Could not load contract info for the contract: '
-                  'CA3D5KRYM6CB7OWQ6TWYRR3Z4T7GNZLKERYNZGGA5SOAOPIFY6YQGAXE',
+              'Exception: getContractData failed for $_wasmContractId: '
+                  'RPC error -32600: server unavailable',
             ),
           ),
         );

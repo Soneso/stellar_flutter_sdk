@@ -53,6 +53,56 @@ OZMultiSignerManager _manager(FakePipelineKit kit) => OZMultiSignerManager(kit);
 OZSelectedSignerPasskey _passkeyStub() => const OZSelectedSignerPasskey();
 
 void main() {
+  for (final error in [
+    WebAuthnException.authenticationFailed('provider message'),
+    WebAuthnException.cancelled(),
+    Exception('provider failed'),
+  ]) {
+    test(
+      'multiSigner_provider_${error.runtimeType}${error is WebAuthnException ? '' : '_guard'}',
+      () async {
+        final deployer = KeyPair.random();
+        final mock = MockSorobanServer();
+        mock.getAccountDefault = Account(deployer.accountId, BigInt.one);
+        final entry = _makeAddressCredsEntry(contractAddress: _validContractId);
+        final simulation = SimulateTransactionResponse(<String, dynamic>{});
+        simulation.results = [
+          SimulateTransactionResult('', [entry.toBase64EncodedXdrString()]),
+        ];
+        mock.simulateDefault = simulation;
+        mock.ledgerEntriesDefault = walletInstanceLedgerEntries(
+          _validContractId,
+        );
+        final provider = RecordingWebAuthnProvider()
+          ..authenticateResponses.add(error);
+        final kit = FakePipelineKit(sorobanServer: mock, deployer: deployer)
+          ..setConnected(credentialId: 'cred', contractId: _validContractId);
+        kit.replaceConfig(kit.config.copyWith(webauthnProvider: provider));
+        await expectLater(
+          OZMultiSignerManager(kit).submitWithMultipleSigners(
+            hostFunction: _stubHostFunction(),
+            selectedSigners: [
+              OZSelectedSignerPasskey(keyData: _passkeyKeyDataLocal(seed: 1)),
+            ],
+            resolveContextRuleIds: (_, __) async => [0],
+          ),
+          throwsA(
+            error is WebAuthnException
+                ? same(error)
+                : isA<WebAuthnAuthenticationFailed>()
+                      .having((e) => e.cause, 'cause', same(error))
+                      .having(
+                        (e) => e.message,
+                        'message',
+                        contains('passkey signer 1/1'),
+                      ),
+          ),
+        );
+        expect(provider.authenticateCalls, hasLength(1));
+      },
+    );
+  }
+
   group('multiSignerExecuteAndSubmit not-connected', () {
     test('notConnected_throwsWalletNotConnected', () async {
       final manager = _manager(_buildKit());
@@ -258,11 +308,11 @@ void main() {
   // ==========================================================================
   // multiSignerTransfer — selectedSigners validation
   //
-  // Empty signers must throw SmartAccountInvalidInput. The guard is reached after
-  // requireConnected + requireStellarAddress(recipient) + self-transfer guard
-  // + amount conversion + multiSignerContractCall's requireContractAddress
-  // for the token contract; supplying valid distinct addresses ensures the
-  // failure surfaces on the empty-signers leg.
+  // Empty signers must throw SmartAccountInvalidInput. The guard runs after
+  // requireConnected, requireStellarAddress(recipient) and the self-transfer
+  // guard, and before the decimals lookup and the amount conversion.
+  // Supplying valid distinct addresses ensures the failure surfaces on the
+  // empty-signers leg.
   // ==========================================================================
 
   group('multiSignerTransfer signers validation', () {
@@ -285,6 +335,35 @@ void main() {
         );
       }
     });
+
+    test(
+      'emptySigners_omittedDecimals_throwsInvalidInputWithoutRpcCalls',
+      () async {
+        final mock = MockSorobanServer();
+        final kit = FakePipelineKit(sorobanServer: mock)
+          ..setConnected(credentialId: 'cred', contractId: _validContractId);
+        final manager = OZMultiSignerManager(kit);
+
+        await expectLater(
+          () => manager.multiSignerTransfer(
+            tokenContract: _validTargetContract,
+            recipient: _validAccountAddress,
+            amount: '10',
+            selectedSigners: const <OZSelectedSigner>[],
+          ),
+          throwsA(
+            isA<SmartAccountInvalidInput>().having(
+              (e) => e.message,
+              'message',
+              contains('At least one signer must be provided'),
+            ),
+          ),
+        );
+        expect(mock.getAccountCalls, isEmpty);
+        expect(mock.simulateCalls, isEmpty);
+        expect(mock.sendCalls, isEmpty);
+      },
+    );
   });
 
   // ==========================================================================
@@ -1161,7 +1240,32 @@ void main() {
       );
     });
 
-    test('walletSigner_noKeypairOrAdapter_throwsValidation', () async {
+    test('walletSigner_adapterCanSignForThrows_throwsSigningFailed', () async {
+      final kit = FakePipelineKit(
+        externalSigners: OZExternalSignerManager(
+          networkPassphrase: _testNetworkPassphrase,
+          walletAdapter: _ThrowingCanSignWallet(),
+        ),
+      )..setConnected(credentialId: 'test-cred', contractId: _validContractId);
+
+      await expectLater(
+        OZMultiSignerManager(kit).submitWithMultipleSigners(
+          hostFunction: _stubHostFunction(),
+          selectedSigners: <OZSelectedSigner>[
+            OZSelectedSignerWallet(_validAccountAddress),
+          ],
+        ),
+        throwsA(
+          isA<SmartAccountTransactionSigningFailed>().having(
+            (e) => e.cause,
+            'cause',
+            isA<StateError>(),
+          ),
+        ),
+      );
+    });
+
+    test('selected signer validation omits secret seeds', () async {
       // No adapter and no in-memory keypair — per-address check fails.
       final kit = _buildConnectedKit();
       final manager = OZMultiSignerManager(kit);
@@ -1175,6 +1279,50 @@ void main() {
         ),
         throwsA(isA<SmartAccountInvalidInput>()),
       );
+
+      for (final (name, type, invoke) in [
+        (
+          'missing selected wallet signer',
+          SmartAccountInvalidInput,
+          (String input) async {
+            await _manager(_buildConnectedKit()).submitWithMultipleSigners(
+              hostFunction: _stubHostFunction(),
+              selectedSigners: [OZSelectedSignerWallet(input)],
+            );
+          },
+        ),
+        (
+          'invalid selected verifier',
+          SmartAccountInvalidInput,
+          (String input) async {
+            await _manager(_buildConnectedKit()).submitWithMultipleSigners(
+              hostFunction: _stubHostFunction(),
+              selectedSigners: [
+                OZSelectedSignerEd25519(
+                  verifierAddress: input,
+                  publicKey: Uint8List(32),
+                ),
+              ],
+            );
+          },
+        ),
+      ]) {
+        final input = KeyPair.random().secretSeed;
+        Object? failure;
+        try {
+          await invoke(input);
+        } catch (e) {
+          failure = e;
+        }
+        expect(failure.runtimeType == type, isTrue, reason: name);
+        final error = failure as SmartAccountException;
+        expect(error.message.contains(input), isFalse, reason: name);
+        expect(
+          error.message.contains('a secret seed (S...)'),
+          isTrue,
+          reason: name,
+        );
+      }
     });
 
     test(
@@ -1350,6 +1498,34 @@ void main() {
       );
     });
 
+    test('ed25519Signer_adapterCanSignForThrows_throwsSigningFailed', () async {
+      final kit = FakePipelineKit(
+        externalSigners: OZExternalSignerManager(
+          networkPassphrase: _testNetworkPassphrase,
+          ed25519Adapter: _ThrowingCanSignAdapter(),
+        ),
+      )..setConnected(credentialId: 'test-cred', contractId: _validContractId);
+
+      await expectLater(
+        OZMultiSignerManager(kit).submitWithMultipleSigners(
+          hostFunction: _stubHostFunction(),
+          selectedSigners: <OZSelectedSigner>[
+            OZSelectedSignerEd25519(
+              verifierAddress: _verifierA,
+              publicKey: Uint8List(32),
+            ),
+          ],
+        ),
+        throwsA(
+          isA<SmartAccountTransactionSigningFailed>().having(
+            (e) => e.cause,
+            'cause',
+            isA<StateError>(),
+          ),
+        ),
+      );
+    });
+
     test('ed25519Signer_inMemoryKey_passesValidation', () async {
       // An Ed25519 signer registered via addEd25519FromRawKey (in-memory path)
       // must pass per-address validation through externalSigners.
@@ -1420,9 +1596,53 @@ void main() {
       await expectLater(
         () => manager.submitWithMultipleSigners(
           hostFunction: _stubHostFunction(),
-          selectedSigners: <OZSelectedSigner>[const OZSelectedSignerPasskey()],
+          selectedSigners: <OZSelectedSigner>[
+            OZSelectedSignerPasskey(keyData: _passkeyKeyDataLocal(seed: 1)),
+          ],
         ),
         throwsA(isA<SmartAccountTransactionSubmissionFailed>()),
+      );
+    });
+
+    test('multiSignerContractCall_functionNameByteLimit', () async {
+      final simulationError = Exception('simulation reached');
+      final mock = MockSorobanServer()
+        ..getAccountDefault = Account(_validAccountAddress, BigInt.one)
+        ..simulateDefault = simulationError;
+      final kit = FakePipelineKit(sorobanServer: mock)
+        ..setConnected(credentialId: 'cred', contractId: _validContractId);
+      final manager = OZMultiSignerManager(kit);
+      Future<OZTransactionResult> call(String targetFn) =>
+          manager.multiSignerContractCall(
+            target: _validTargetContract,
+            targetFn: targetFn,
+            selectedSigners: <OZSelectedSigner>[
+              OZSelectedSignerPasskey(keyData: _passkeyKeyDataLocal(seed: 1)),
+            ],
+          );
+
+      await expectLater(
+        () => call('a' * 33),
+        throwsA(
+          isA<SmartAccountInvalidInput>().having(
+            (e) => e.message,
+            'message',
+            startsWith(
+              'Invalid input for targetFn: Function name cannot exceed',
+            ),
+          ),
+        ),
+      );
+      expect(mock.simulateCalls, isEmpty);
+      await expectLater(
+        () => call('a' * 32),
+        throwsA(
+          isA<SmartAccountTransactionSimulationFailed>().having(
+            (e) => e.cause,
+            'cause',
+            same(simulationError),
+          ),
+        ),
       );
     });
 
@@ -1438,7 +1658,9 @@ void main() {
       await expectLater(
         () => manager.submitWithMultipleSigners(
           hostFunction: _stubHostFunction(),
-          selectedSigners: <OZSelectedSigner>[const OZSelectedSignerPasskey()],
+          selectedSigners: <OZSelectedSigner>[
+            OZSelectedSignerPasskey(keyData: _passkeyKeyDataLocal(seed: 1)),
+          ],
         ),
         throwsA(isA<SmartAccountTransactionSimulationFailed>()),
       );
@@ -1460,7 +1682,7 @@ void main() {
           () => manager.submitWithMultipleSigners(
             hostFunction: _stubHostFunction(),
             selectedSigners: <OZSelectedSigner>[
-              const OZSelectedSignerPasskey(),
+              OZSelectedSignerPasskey(keyData: _passkeyKeyDataLocal(seed: 1)),
             ],
           ),
           throwsA(isA<SmartAccountTransactionSimulationFailed>()),
@@ -1485,7 +1707,7 @@ void main() {
           () => manager.submitWithMultipleSigners(
             hostFunction: _stubHostFunction(),
             selectedSigners: <OZSelectedSigner>[
-              const OZSelectedSignerPasskey(),
+              OZSelectedSignerPasskey(keyData: _passkeyKeyDataLocal(seed: 1)),
             ],
           ),
           throwsA(isA<SmartAccountTransactionSimulationFailed>()),
@@ -1517,7 +1739,7 @@ void main() {
         ..setConnected(credentialId: 'cred', contractId: _validContractId);
       final manager = OZMultiSignerManager(kit);
 
-      // OZSelectedSignerPasskey with no keyData triggers the hoist guard.
+      // OZSelectedSignerPasskey with no keyData fails the signer validation.
       await expectLater(
         () => manager.submitWithMultipleSigners(
           hostFunction: _stubHostFunction(),
@@ -1665,6 +1887,23 @@ class _AlwaysSignAdapter extends OZExternalEd25519SignerAdapter {
   ) async {
     return Uint8List.fromList(keypair.sign(authDigest));
   }
+}
+
+/// Wallet adapter whose [canSignFor] throws a [StateError].
+class _ThrowingCanSignWallet extends _NeverSignWallet {
+  @override
+  bool canSignFor(String address) => throw StateError('canSignFor failure');
+}
+
+/// Adapter whose [canSignFor] throws a [StateError].
+class _ThrowingCanSignAdapter extends OZExternalEd25519SignerAdapter {
+  @override
+  bool canSignFor(String verifierAddress, Uint8List publicKey) =>
+      throw StateError('canSignFor failure');
+
+  @override
+  Future<Uint8List> signAuthDigest(Uint8List authDigest, Uint8List pk) =>
+      throw UnsupportedError('signAuthDigest must not be called');
 }
 
 /// Adapter that claims it can sign for a specific public key but returns

@@ -266,6 +266,34 @@ void main() {
       expect(spendingLimitVal.discriminant, XdrSCValType.SCV_I128);
     });
 
+    test('amount at the i128 range end', () {
+      final max = (BigInt.one << 127) - BigInt.one;
+      final encoded = OZSpendingLimitPolicyParams(
+        spendingLimit: max,
+        periodLedgers: 1,
+      ).toScVal().map![1].val;
+      expect(
+        Util.bytesToHex(
+          Uint8List.fromList(OZPolicyManager.scValToXdrBytes(encoded)),
+        ),
+        '0000000a7fffffffffffffffffffffffffffffff',
+      );
+      expect(
+        () => OZSpendingLimitPolicyParams(
+          spendingLimit: max + BigInt.one,
+          periodLedgers: 1,
+        ).toScVal(),
+        throwsA(
+          isA<SmartAccountInvalidInput>().having(
+            (e) => e.message,
+            'message',
+            'Invalid input for spendingLimit: Spending limit is outside the '
+                'i128 range, got: ${max + BigInt.one}',
+          ),
+        ),
+      );
+    });
+
     test('periodLedgers encoded as U32', () {
       final params = OZSpendingLimitPolicyParams(
         spendingLimit: BigInt.from(100),

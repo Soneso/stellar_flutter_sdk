@@ -127,17 +127,18 @@ Uint8List _buildAuthData({
   ]);
 }
 
-// Builds a synthetic attestation object blob that contains the COSE ES256 key
-// after a short garbage prefix.
+// Builds the CBOR attestation object {"fmt": "none", "attStmt": {},
+// "authData": <authenticatorData with the COSE ES256 key>}.
 Uint8List _buildAttestationObject({
   required Uint8List x,
   required Uint8List y,
 }) {
-  final coseKey = _buildCoseKey(x, y);
+  final authData = _buildAuthData(x: x, y: y);
   return Uint8List.fromList([
-    0x99, 0x88, // garbage prefix
-    ...coseKey,
-    0x00, 0x00, 0x00, 0x00, 0x00, // suffix
+    0xA3, // map(3)
+    0x63, ...utf8.encode('fmt'), 0x64, ...utf8.encode('none'),
+    0x67, ...utf8.encode('attStmt'), 0xA0,
+    0x68, ...utf8.encode('authData'), 0x58, authData.length, ...authData,
   ]);
 }
 
@@ -229,6 +230,43 @@ void main() {
       expect(extractedKey, isNotNull);
       expect(extractedKey!.length, equals(65));
       expect(extractedKey[0], equals(0x04));
+    });
+
+    test('extract public key from a P-256 SubjectPublicKeyInfo', () {
+      // The publicKey field of the WebAuthn JSON holds the SPKI DER.
+      final spki = Uint8List.fromList([
+        ...Util.hexToBytes(
+          '3059301306072a8648ce3d020106082a8648ce3d030107034200',
+        ),
+        ..._generatorPubkey(),
+      ]);
+      final response = AuthenticatorAttestationResponse(
+        publicKey: base64Url.encode(spki),
+      );
+
+      expect(PasskeyUtils.getPublicKey(response), _generatorPubkey());
+    });
+
+    test('returns null for a key with an extra leading byte', () {
+      final longKey = Uint8List.fromList([0x00, ..._generatorPubkey()]);
+      final response = AuthenticatorAttestationResponse(
+        publicKey: base64Url.encode(longKey),
+      );
+
+      expect(PasskeyUtils.getPublicKey(response), isNull);
+    });
+
+    test('returns null for a COSE key pattern outside a CBOR attestation', () {
+      final blob = Uint8List.fromList([
+        0x99,
+        0x88,
+        ..._buildCoseKey(_gxBytes, _gyBytes),
+      ]);
+      final response = AuthenticatorAttestationResponse(
+        attestationObject: base64Url.encode(blob),
+      );
+
+      expect(PasskeyUtils.getPublicKey(response), isNull);
     });
 
     test('returns null when public key cannot be extracted', () {

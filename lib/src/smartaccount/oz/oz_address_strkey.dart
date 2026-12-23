@@ -4,45 +4,25 @@
 
 import 'package:meta/meta.dart';
 
-import '../../key_pair.dart';
-import '../../soroban/soroban_auth.dart';
-import '../../util.dart';
 import '../../xdr/xdr.dart';
 
-/// Internal helpers for translating Soroban [XdrSCAddress] values into
-/// canonical Stellar StrKey strings.
-///
-/// The OZ smart-account managers need to compare auth-entry addresses
-/// against user-supplied wallet G-addresses (`G…`) and contract
-/// C-addresses (`C…`). The Flutter SDK's [Address.fromXdr] returns a
-/// hex string for contracts (which sometimes already comes back as a
-/// StrKey when the source was a StrKey-encoded value) and an account
-/// id (`G…`) for accounts. This helper unifies both shapes into the
-/// canonical StrKey form so downstream comparisons can use plain string
-/// equality.
+/// Internal helpers for translating Soroban [XdrSCAddress] values into the
+/// StrKey strings the OZ smart-account managers compare with plain string
+/// equality: `G…` for an account, `M…` for a muxed account and `C…` for a
+/// contract.
 @internal
 abstract final class OZAddressStrKey {
-  /// Returns the canonical StrKey representation of [addressXdr], or
-  /// `null` when the XDR carries no account ID, muxed account ID, or
-  /// contract ID (defensive against malformed payloads). Contract IDs
-  /// already in StrKey form pass through unchanged; raw hex contract IDs
-  /// are re-encoded through [StrKey.encodeContractId]. Account variants
-  /// return their `G…` (or `M…` muxed) StrKey form.
+  /// Returns the StrKey of [addressXdr] for an account, muxed account or
+  /// contract address, or `null` for every other address type and for an
+  /// address whose payload is missing.
   static String? fromXdr(XdrSCAddress addressXdr) {
     try {
-      final addr = Address.fromXdr(addressXdr);
-      final contractHex = addr.contractId;
-      if (contractHex != null) {
-        if (contractHex.startsWith('C')) return contractHex;
-        return StrKey.encodeContractId(
-          Util.hexToBytes(contractHex.toUpperCase()),
-        );
-      }
-      final accountId = addr.accountId;
-      if (accountId != null) return accountId;
-      final muxedAccountId = addr.muxedAccountId;
-      if (muxedAccountId != null) return muxedAccountId;
-      return null;
+      return switch (addressXdr.discriminant) {
+        XdrSCAddressType.SC_ADDRESS_TYPE_ACCOUNT ||
+        XdrSCAddressType.SC_ADDRESS_TYPE_CONTRACT ||
+        XdrSCAddressType.SC_ADDRESS_TYPE_MUXED_ACCOUNT => addressXdr.toStrKey(),
+        _ => null,
+      };
     } catch (_) {
       return null;
     }

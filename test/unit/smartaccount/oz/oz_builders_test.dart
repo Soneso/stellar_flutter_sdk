@@ -53,12 +53,51 @@ void main() {
       );
     });
 
-    test('testCreateCallContractContext_invalidAddress_throws', () {
-      expect(
-        () => OZBuilders.createCallContractContextType('GABC...'),
-        throwsA(isA<SmartAccountValidationException>()),
-      );
-    });
+    test(
+      'context serialization rejects invalid addresses and omits secret seeds',
+      () async {
+        expect(
+          () => OZBuilders.createCallContractContextType('GABC...'),
+          throwsA(isA<SmartAccountValidationException>()),
+        );
+
+        for (final (name, type, invoke) in [
+          (
+            'call contract context',
+            SmartAccountInvalidAddress,
+            (String input) async {
+              OZContextRuleTypeCallContract(input).toScVal();
+            },
+          ),
+          (
+            'external ref context',
+            SmartAccountInvalidAddress,
+            (String input) async {
+              OZContextRuleTypeCreateContractExternalRef(
+                input,
+                'tag',
+              ).toScVal();
+            },
+          ),
+        ]) {
+          final input = KeyPair.random().secretSeed;
+          Object? failure;
+          try {
+            await invoke(input);
+          } catch (e) {
+            failure = e;
+          }
+          expect(failure.runtimeType == type, isTrue, reason: name);
+          final error = failure as SmartAccountException;
+          expect(error.message.contains(input), isFalse, reason: name);
+          expect(
+            error.message.contains('a secret seed (S...)'),
+            isTrue,
+            reason: name,
+          );
+        }
+      },
+    );
 
     test('testCreateCallContractContext_emptyAddress_throws', () {
       expect(
@@ -94,6 +133,19 @@ void main() {
       expect(
         () => OZBuilders.createCreateContractContextTypeFromHex('a' * 66),
         throwsA(isA<SmartAccountValidationException>()),
+      );
+    });
+
+    test('a 64-character hash with a character that is not hex throws', () {
+      expect(
+        () => OZBuilders.createCreateContractContextTypeFromHex('g' * 64),
+        throwsA(
+          isA<SmartAccountInvalidInput>().having(
+            (e) => e.cause,
+            'cause',
+            isA<FormatException>(),
+          ),
+        ),
       );
     });
   });
@@ -213,6 +265,37 @@ void main() {
       expect(a, equals(b));
       expect(a.hashCode, equals(b.hashCode));
       expect(a == c, isFalse);
+    });
+  });
+
+  group('OZContextRuleType toString', () {
+    test('a Default context prints as Default', () {
+      expect(const OZContextRuleTypeDefault().toString(), 'Default');
+    });
+
+    test('a call context prints its contract address', () {
+      expect(
+        const OZContextRuleTypeCallContract(_kValidContractId).toString(),
+        'CallContract:$_kValidContractId',
+      );
+    });
+
+    test('a deployment context prints its WASM hash in lowercase hex', () {
+      final wasmHash = Uint8List.fromList(List<int>.generate(32, (i) => i));
+      expect(
+        OZContextRuleTypeCreateContract(wasmHash).toString(),
+        'CreateContract:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f',
+      );
+    });
+
+    test('an executable reference context prints its owner and tag', () {
+      expect(
+        const OZContextRuleTypeCreateContractExternalRef(
+          _kValidContractId,
+          'account-v1',
+        ).toString(),
+        'CreateContractExternalRef:$_kValidContractId:account-v1',
+      );
     });
   });
 

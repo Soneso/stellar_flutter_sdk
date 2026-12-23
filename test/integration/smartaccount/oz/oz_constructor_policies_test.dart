@@ -46,7 +46,9 @@ void main() {
     List<int>.generate(length, (_) => random.nextInt(256)),
   );
 
-  Future<OZSmartAccountKit> createKit() async {
+  Future<OZSmartAccountKit> createKit({
+    List<Map<String, OZPolicyInstallParams>> acceptedPolicySets = const [],
+  }) async {
     final deployer = KeyPair.random();
     final sorobanServer = SorobanServer(rpcUrl);
     await fundTestAccountAndAwaitVisibility(
@@ -73,23 +75,67 @@ void main() {
         webauthnProvider: provider,
         deployerKeypair: deployer,
         sorobanServer: sorobanServer,
+        authDigestSchemes: const <String, OZAuthDigestScheme>{
+          accountWasmHash: OZAuthDigestScheme.legacyConcat,
+        },
+        acceptedPolicySets: acceptedPolicySets,
       ),
     );
   }
+
+  /// Expects the stored credential of [credentialId] approved for
+  /// [contractId].
+  Future<void> expectApproved(
+    OZSmartAccountKit kit,
+    String credentialId,
+    String contractId,
+  ) async {
+    final record = await kit.credentialManager.getCredential(credentialId);
+    expect(record!.deploymentStatus, OZCredentialDeploymentStatus.deployed);
+    expect(record.birthWasmHash, accountWasmHash);
+    expect(record.contractId, contractId);
+  }
+
+  const thresholdOne = <String, OZPolicyInstallParams>{
+    thresholdPolicy: OZSimpleThresholdPolicyParams(threshold: 1),
+  };
+
+  test(
+    'deploy pending credential connects after the confirmed deployment',
+    timeout: const Timeout(Duration(minutes: 5)),
+    () async {
+      final kit = await createKit();
+      try {
+        final created = await kit.walletOperations.createWallet(
+          autoSubmit: false,
+        );
+        expect(kit.isConnected, isFalse);
+
+        final result = await kit.walletOperations.deployPendingCredential(
+          credentialId: created.credentialId,
+        );
+        expect(kit.isConnected, isTrue);
+        expect(kit.contractId, result.contractId);
+        expect(result.contractId, created.contractId);
+        await expectApproved(kit, created.credentialId, result.contractId);
+      } finally {
+        await kit.close();
+      }
+    },
+  );
 
   test(
     'deploy with threshold-one policy installs it on the default rule',
     timeout: const Timeout(Duration(minutes: 5)),
     () async {
-      final kit = await createKit();
+      final kit = await createKit(acceptedPolicySets: [thresholdOne]);
       try {
         final result = await kit.walletOperations.createWallet(
           userName: 'Constructor Policy Test',
           autoSubmit: true,
-          policies: <String, OZPolicyInstallParams>{
-            thresholdPolicy: const OZSimpleThresholdPolicyParams(threshold: 1),
-          },
+          policies: thresholdOne,
         );
+        await expectApproved(kit, result.credentialId, result.contractId);
         expect(
           result.contractId,
           isNotEmpty,
@@ -118,7 +164,10 @@ void main() {
     'InvalidThreshold',
     timeout: const Timeout(Duration(minutes: 5)),
     () async {
-      final kit = await createKit();
+      const thresholdTwo = <String, OZPolicyInstallParams>{
+        thresholdPolicy: OZSimpleThresholdPolicyParams(threshold: 2),
+      };
+      final kit = await createKit(acceptedPolicySets: [thresholdTwo]);
       try {
         // A threshold of 2 exceeds the Default rule's single initial signer;
         // the policy contract rejects the install during deploy simulation.
@@ -127,11 +176,7 @@ void main() {
           await kit.walletOperations.createWallet(
             userName: 'Constructor Policy Negative Test',
             autoSubmit: false,
-            policies: <String, OZPolicyInstallParams>{
-              thresholdPolicy: const OZSimpleThresholdPolicyParams(
-                threshold: 2,
-              ),
-            },
+            policies: thresholdTwo,
           );
         } catch (e) {
           thrown = e;
@@ -157,6 +202,24 @@ void main() {
         expect(decoded!.code, 3201);
         expect(decoded.name, 'InvalidThreshold');
         expect(decoded.contract, 'SimpleThresholdError');
+      } finally {
+        await kit.close();
+      }
+    },
+  );
+
+  test(
+    'per-call policies outside the profile are refused before the ceremony',
+    timeout: const Timeout(Duration(minutes: 5)),
+    () async {
+      final kit = await createKit();
+      final provider = kit.config.webauthnProvider! as MockWebAuthnProvider;
+      try {
+        await expectLater(
+          kit.walletOperations.createWallet(policies: thresholdOne),
+          throwsA(isA<SmartAccountInvalidInput>()),
+        );
+        expect(provider.registerCallCount, 0);
       } finally {
         await kit.close();
       }

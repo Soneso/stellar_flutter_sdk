@@ -4,8 +4,46 @@
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_storage_serialization.dart';
+import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 void main() {
+  test('deployment hash survives serialization and partial updates', () async {
+    final old = SerializableCredential.fromJson({
+      'credentialId': 'hash-record',
+      'publicKeyHex': '04aa',
+      'createdAt': 1,
+    }).toStoredCredential();
+    expect(old.deploymentTransactionHash, isNull);
+    final stored = old.applyUpdate(
+      const OZStoredCredentialUpdate(deploymentTransactionHash: 'first'),
+    );
+    final json = stored.toSerializable().toJson();
+    expect(json['deploymentTransactionHash'], 'first');
+    final restored = SerializableCredential.fromJson(json).toStoredCredential();
+    expect(restored.deploymentTransactionHash, 'first');
+    expect(restored, stored);
+    expect(restored.hashCode, stored.hashCode);
+    expect(restored, isNot(old));
+    expect(restored.hashCode, isNot(old.hashCode));
+    final adapter = OZInMemoryStorageAdapter();
+    await adapter.save(restored);
+    await adapter.update(
+      old.credentialId,
+      const OZStoredCredentialUpdate(nickname: 'renamed'),
+    );
+    expect(
+      (await adapter.get(old.credentialId))!.deploymentTransactionHash,
+      'first',
+    );
+    await adapter.update(
+      old.credentialId,
+      const OZStoredCredentialUpdate(deploymentTransactionHash: 'second'),
+    );
+    expect(
+      (await adapter.get(old.credentialId))!.deploymentTransactionHash,
+      'second',
+    );
+  });
   group('_statusFromName via SerializableCredential.toStoredCredential', () {
     test('knownStatus_pending_roundTrips', () {
       final cred = SerializableCredential(
@@ -27,6 +65,62 @@ void main() {
       );
       final stored = cred.toStoredCredential();
       expect(stored.deploymentStatus.name, 'failed');
+    });
+
+    test('newStatusesAndRecordFields_roundTrip', () {
+      for (final status in [
+        OZCredentialDeploymentStatus.deployed,
+        OZCredentialDeploymentStatus.occupied,
+      ]) {
+        final stored = SerializableCredential(
+          credentialId: 'cred-001',
+          publicKeyHex: '04' + ('aa' * 64),
+          deploymentStatus: status.name,
+          contextRuleId: 2,
+          birthWasmHash: 'bb' * 32,
+          createdAt: 1700000000000,
+        ).toStoredCredential();
+        final json = stored.toSerializable().toJson();
+        expect(json['deploymentStatus'], status.name);
+        expect(json['contextRuleId'], 2);
+        expect(json['birthWasmHash'], 'bb' * 32);
+        expect(
+          SerializableCredential.fromJson(json).toStoredCredential(),
+          stored,
+        );
+      }
+    });
+
+    test('recordOfEarlierRelease_decodesUnapproved', () {
+      // JSON written by 3.13.0: no contextRuleId, no birthWasmHash.
+      final stored = SerializableCredential.fromJson({
+        'credentialId': 'cred-001',
+        'publicKeyHex': '04' + ('aa' * 64),
+        'contractId':
+            'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM',
+        'deploymentStatus': 'pending',
+        'createdAt': 1700000000000,
+        'isPrimary': true,
+      }).toStoredCredential();
+      expect(stored.deploymentStatus, OZCredentialDeploymentStatus.pending);
+      expect(stored.contextRuleId, isNull);
+      expect(stored.birthWasmHash, isNull);
+      expect(
+        stored.toSerializable().toJson().containsKey('contextRuleId'),
+        isFalse,
+      );
+    });
+
+    test('contextRuleId_wrongType_throwsFormatException', () {
+      expect(
+        () => SerializableCredential.fromJson({
+          'credentialId': 'cred-001',
+          'publicKeyHex': '04' + ('aa' * 64),
+          'createdAt': 1700000000000,
+          'contextRuleId': '2',
+        }),
+        throwsA(isA<FormatException>()),
+      );
     });
 
     test('unknownStatus_throwsArgumentError', () {

@@ -151,6 +151,22 @@ void main() {
       expect(capturedError.toString(), contains(errorMessage));
     });
 
+    test('testErrorHandler_throwingHandlerDoesNotStopDispatch', () {
+      final emitter = OZSmartAccountEventEmitter();
+      var secondCalled = false;
+      emitter.addListener((_) => throw StateError('listener failure'));
+      emitter.addListener((_) => secondCalled = true);
+      emitter.setErrorHandler((_, __, ___) {
+        throw StateError('handler failure');
+      });
+
+      emitter.emit(
+        const OZSmartAccountEventWalletDisconnected(contractId: 'CONTRACT'),
+      );
+
+      expect(secondCalled, isTrue);
+    });
+
     test('testSetErrorHandler_nullDisablesHandler', () {
       final emitter = OZSmartAccountEventEmitter();
       var handlerCalled = false;
@@ -812,6 +828,39 @@ void main() {
       unsubscribe();
 
       expect(emitter.listenerCount('AnyType'), 0);
+    });
+
+    test('testAddListenerUnsubscribe_removesOnlyItsOwnRegistration', () {
+      final emitter = OZSmartAccountEventEmitter();
+      var calls = 0;
+      void listener(OZSmartAccountEvent _) => calls++;
+
+      final unsubscribeFirst = emitter.addListener(listener);
+      emitter.addListener(listener);
+      unsubscribeFirst();
+      unsubscribeFirst();
+      emitter.emit(
+        const OZSmartAccountEventTransactionSubmitted(hash: 'h', success: true),
+      );
+
+      expect(calls, 1);
+    });
+
+    test('testAddListenerUnsubscribe_keepsTheOtherRegistrationsInOrder', () {
+      final emitter = OZSmartAccountEventEmitter();
+      final received = <String>[];
+      void a(OZSmartAccountEvent _) => received.add('A');
+      void b(OZSmartAccountEvent _) => received.add('B');
+
+      emitter.addListener(a);
+      emitter.addListener(b);
+      final unsubscribeSecondA = emitter.addListener(a);
+      unsubscribeSecondA();
+      emitter.emit(
+        const OZSmartAccountEventTransactionSubmitted(hash: 'h', success: true),
+      );
+
+      expect(received, ['A', 'B']);
     });
   });
 

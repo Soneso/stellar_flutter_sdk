@@ -47,6 +47,33 @@ void main() {
       final loaded = await adapter.get(cred.credentialId);
       expect(loaded?.credentialId, cred.credentialId);
       expect(loaded?.publicKey, cred.publicKey);
+
+      for (final status in [
+        OZCredentialDeploymentStatus.deployed,
+        OZCredentialDeploymentStatus.occupied,
+      ]) {
+        final verified = cred.copyWith(
+          deploymentStatus: status,
+          contextRuleId: 1,
+          birthWasmHash: 'ab' * 32,
+        );
+        await adapter.save(verified);
+        expect(await adapter.get(cred.credentialId), verified);
+        expect(await adapter.getAll(), [verified]);
+      }
+    });
+
+    test('test_real_indexeddb_returns_expired_session', () async {
+      const expired = OZStoredSession(
+        credentialId: 'integration-real-session',
+        contractId: 'CABC',
+        connectedAt: 1000,
+        expiresAt: 2000,
+      );
+      await adapter.saveSession(expired);
+      expect(await adapter.getSession(), expired);
+      await adapter.clear();
+      expect(await adapter.getSession(), isNull);
     });
   });
 }
