@@ -2,8 +2,8 @@
 
 **Horizon Version:** v30.0.1 (released 2026-11-12)  
 **Horizon Source:** [v30.0.1](https://github.com/stellar/stellar-horizon/releases/tag/v30.0.1)  
-**SDK Version:** 3.14.0  
-**Generated:** 2026-12-10 19:22:33
+**SDK Version:** 3.15.0  
+**Generated:** 2026-12-22 22:03:08
 
 **Horizon Endpoints Discovered:** 52  
 **Public API Endpoints (in matrix):** 50
