@@ -7,12 +7,16 @@ import '../tests_util.dart';
 Future<(KeyPair, KeyPair)> twoFundedKeyPairs(StellarSDK sdk) async {
   final first = KeyPair.random();
   final second = KeyPair.random();
-  await Future.wait([
-    fundTestAccountAndAwaitVisibility(first.accountId, horizon: sdk),
-    fundTestAccountAndAwaitVisibility(second.accountId, horizon: sdk),
-  ]);
+  await fundAll(sdk, [first, second]);
   return (first, second);
 }
+
+/// Funds the accounts of [keyPairs] at the same time and waits until Horizon
+/// serves them.
+Future<void> fundAll(StellarSDK sdk, List<KeyPair> keyPairs) => Future.wait([
+  for (final keyPair in keyPairs)
+    fundTestAccountAndAwaitVisibility(keyPair.accountId, horizon: sdk),
+]);
 
 /// Submits a testnet transaction signed by every one of [signers] and returns
 /// Horizon's answer. A refused transaction fails the test with the reason.
@@ -159,6 +163,29 @@ Future<T> readIngested<T>(
         'Horizon did not serve the written state within ${limit.inSeconds} '
         'seconds, last answer: $lastAnswer',
       );
+    }
+    await Future.delayed(pause);
+  }
+}
+
+/// Repeats a path search until it finds a path, for at most 15 seconds, and
+/// returns what it found.
+///
+/// Horizon searches an order book that it keeps in memory and updates on its
+/// own, so a search can miss offers that the offers endpoint already serves.
+Future<List<PathResponse>> awaitPaths(
+  Future<Page<PathResponse>> Function() search,
+) async {
+  const limit = Duration(seconds: 15);
+  const pause = Duration(seconds: 1);
+  final watch = Stopwatch()..start();
+  while (true) {
+    final paths = (await search()).records;
+    if (paths.isNotEmpty) {
+      return paths;
+    }
+    if (watch.elapsed + pause > limit) {
+      fail('Horizon found no payment path within ${limit.inSeconds} seconds');
     }
     await Future.delayed(pause);
   }

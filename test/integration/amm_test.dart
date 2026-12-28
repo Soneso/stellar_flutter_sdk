@@ -1,749 +1,318 @@
-import 'dart:convert';
-
+@Timeout(Duration(minutes: 5))
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
-import '../tests_util.dart';
+import 'horizon_test_support.dart';
+
+final _sdk = StellarSDK.TESTNET;
+
+/// A new pool without reserves. Its owner holds 1000 of each issued asset and
+/// the only trustline for the pool shares.
+typedef _Pool = ({
+  KeyPair owner,
+  AccountResponse ownerAccount,
+
+  /// The ID in the hexadecimal form Horizon uses.
+  String id,
+
+  /// The ID in the "L..." form.
+  String strKey,
+
+  /// The transaction that created the pool with the trustline for its shares.
+  TransactionResponse creation,
+});
+
+/// Creates the pool of two assets, of which [assetA] comes first in the order
+/// of the network. [issuers] are the new issuers of those that are not XLM.
+Future<_Pool> _createPool(
+  Asset assetA,
+  Asset assetB, {
+  required List<KeyPair> issuers,
+}) async {
+  final owner = KeyPair.random();
+  await fundAll(_sdk, [owner, ...issuers]);
+  final ownerAccount = await _sdk.accounts.account(owner.accountId);
+  await submit(
+    _sdk,
+    [
+      for (final asset in [
+        assetA,
+        assetB,
+      ].whereType<AssetTypeCreditAlphaNum>()) ...[
+        ChangeTrustOperationBuilder(asset, '1000').build(),
+        PaymentOperationBuilder(
+          owner.accountId,
+          asset,
+          '1000',
+        ).setSourceAccount(asset.issuerId).build(),
+      ],
+    ],
+    source: ownerAccount,
+    signers: [owner, ...issuers],
+  );
+
+  final creation = await submit(
+    _sdk,
+    [
+      ChangeTrustOperationBuilder(
+        AssetTypePoolShare(assetA: assetA, assetB: assetB),
+        '5000',
+      ).build(),
+    ],
+    source: ownerAccount,
+    signers: [owner],
+  );
+  await readIngested(() => _sdk.transactions.transaction(creation.hash));
+  final pools = await _sdk.liquidityPools
+      .forReserveAssets(assetA, assetB)
+      .execute();
+  final id = pools.records.single.poolId;
+  return (
+    owner: owner,
+    ownerAccount: ownerAccount,
+    id: id,
+    strKey: StrKey.encodeLiquidityPoolIdHex(id),
+    creation: creation,
+  );
+}
+
+Iterable<(String, Asset?)> _amounts(List<AssetAmount> amounts) =>
+    amounts.map((amount) => (amount.amount, amount.asset));
 
 void main() {
-  String testOn = 'testnet'; //'futurenet';
-  StellarSDK sdk = testOn == 'testnet'
-      ? StellarSDK.TESTNET
-      : StellarSDK.FUTURENET;
-  Network network = testOn == 'testnet' ? Network.TESTNET : Network.FUTURENET;
+  test('a pool pays shares for a deposit and reserves for shares', () async {
+    final coolIssuer = KeyPair.random();
+    final sonesoIssuer = KeyPair.random();
+    final cool = AssetTypeCreditAlphaNum4('COOL', coolIssuer.accountId);
+    final soneso = AssetTypeCreditAlphaNum12('SONESO', sonesoIssuer.accountId);
+    final pool = await _createPool(
+      cool,
+      soneso,
+      issuers: [coolIssuer, sonesoIssuer],
+    );
+    final ownerId = pool.owner.accountId;
 
-  KeyPair testAccountKeyPair = KeyPair.random();
-  String seed = testAccountKeyPair.secretSeed;
-  KeyPair assetAIssueAccountKeyPair = KeyPair.random();
-  KeyPair assetBIssueAccountKeyPair = KeyPair.random();
-  Asset assetA = AssetTypeCreditAlphaNum4(
-    "SDK",
-    assetAIssueAccountKeyPair.accountId,
-  );
-  Asset assetB = AssetTypeCreditAlphaNum12(
-    "FLUTTER",
-    assetBIssueAccountKeyPair.accountId,
-  );
-  Asset assetNative = AssetTypeNative();
-  String nonNativeLiquidityPoolId = "";
-  String nativeLiquidityPoolId = "";
-
-  setUp(() async {
-    await fundTestAccountAndAwaitVisibility(
-      testAccountKeyPair.accountId,
-      horizon: sdk,
-      useFuturenet: testOn != 'testnet',
+    final deposit = await submit(
+      _sdk,
+      [
+        LiquidityPoolDepositOperationBuilder(
+          liquidityPoolId: pool.strKey,
+          maxAmountA: '100',
+          maxAmountB: '400',
+          minPrice: '0.2',
+          maxPrice: '0.5',
+        ).build(),
+      ],
+      source: pool.ownerAccount,
+      signers: [pool.owner],
     );
-    await fundTestAccountAndAwaitVisibility(
-      assetAIssueAccountKeyPair.accountId,
-      horizon: sdk,
-      useFuturenet: testOn != 'testnet',
-    );
-    await fundTestAccountAndAwaitVisibility(
-      assetBIssueAccountKeyPair.accountId,
-      horizon: sdk,
-      useFuturenet: testOn != 'testnet',
+    final withdrawal = await submit(
+      _sdk,
+      [
+        LiquidityPoolWithdrawOperationBuilder(
+          liquidityPoolId: pool.strKey,
+          amount: '50',
+          minAmountA: '20',
+          minAmountB: '80',
+        ).build(),
+      ],
+      source: pool.ownerAccount,
+      signers: [pool.owner],
     );
 
-    String sourceAccountId = testAccountKeyPair.accountId;
-    AccountResponse sourceAccount = await sdk.accounts.account(sourceAccountId);
-    ChangeTrustOperationBuilder ctOpB1 = ChangeTrustOperationBuilder(
-      assetA,
-      ChangeTrustOperationBuilder.MAX_LIMIT,
+    final byId = await readIngested(
+      () => _sdk.liquidityPools.forPoolId(pool.id),
+      ledgerOf: (pool) => pool.lastModifiedLedger,
+      atLeast: withdrawal.ledger,
     );
-    ChangeTrustOperationBuilder ctOpB2 = ChangeTrustOperationBuilder(
-      assetB,
-      ChangeTrustOperationBuilder.MAX_LIMIT,
-    );
-    Transaction transaction = TransactionBuilder(
-      sourceAccount,
-    ).addOperation(ctOpB1.build()).addOperation(ctOpB2.build()).build();
-    transaction.sign(testAccountKeyPair, network);
-    SubmitTransactionResponse response = await sdk.submitTransaction(
-      transaction,
-    );
-    assert(response.success);
+    final byStrKey = await _sdk.liquidityPools.forPoolId(pool.strKey);
+    for (final details in [byId, byStrKey]) {
+      expect(details.poolId, pool.id);
+      expect(details.type, 'constant_product');
+      expect(details.fee, 30);
+      expect(details.totalTrustlines, '1');
+      // The first deposit gives the root of the product, 200 shares for 100 and
+      // 400. The withdrawal of 50 shares takes a quarter of both reserves.
+      expect(details.totalShares, '150.0000000');
+      expect(
+        details.reserves.map((reserve) => (reserve.amount, reserve.asset)),
+        [('75.0000000', cool), ('300.0000000', soneso)],
+      );
+      expect(details.lastModifiedLedger, withdrawal.ledger);
+      expect(details.lastModifiedTime, withdrawal.createdAt);
+    }
 
-    PaymentOperationBuilder pop1 = PaymentOperationBuilder(
-      sourceAccountId,
-      assetA,
-      "19999191",
+    for (final query in [
+      _sdk.liquidityPools.forReserveAssets(cool, soneso),
+      _sdk.liquidityPools.forAccount(ownerId),
+    ]) {
+      final pools = await query.execute();
+      expect(pools.records.map((pool) => pool.poolId), [pool.id]);
+    }
+    final owners = await _sdk.accounts.forLiquidityPool(pool.strKey).execute();
+    final owner = owners.records.single;
+    expect(owner.accountId, ownerId);
+    final shares = owner.balances.singleWhere(
+      (balance) => balance.assetType == Asset.TYPE_POOL_SHARE,
     );
-    pop1.setSourceAccount(assetAIssueAccountKeyPair.accountId);
-    PaymentOperationBuilder pop2 = PaymentOperationBuilder(
-      sourceAccountId,
-      assetB,
-      "19999191",
-    );
-    pop2.setSourceAccount(assetBIssueAccountKeyPair.accountId);
+    expect(shares.balance, '150.0000000');
+    expect(shares.liquidityPoolId, pool.id);
+    expect(shares.assetCode, isNull);
+    expect(shares.assetIssuer, isNull);
 
-    sourceAccount = await sdk.accounts.account(
-      assetAIssueAccountKeyPair.accountId,
-    );
-    transaction = TransactionBuilder(
-      sourceAccount,
-    ).addOperation(pop1.build()).addOperation(pop2.build()).build();
-    transaction.sign(assetAIssueAccountKeyPair, network);
-    transaction.sign(assetBIssueAccountKeyPair, network);
-    await sdk.submitTransaction(transaction);
-    assert(response.success);
-    TestUtils.resultDeAndEncodingTest(transaction, response);
-
-    // test operation & effects responses can be parsed
-    var operationsPage = await sdk.operations
-        .forAccount(assetAIssueAccountKeyPair.accountId)
+    final transactions = await _sdk.transactions
+        .forLiquidityPool(pool.strKey)
+        .order(RequestBuilderOrder.ASC)
         .execute();
-    assert(operationsPage.records.isNotEmpty);
-    var effectsPage = await sdk.effects
-        .forAccount(assetAIssueAccountKeyPair.accountId)
+    expect(transactions.records.map((transaction) => transaction.hash), [
+      pool.creation.hash,
+      deposit.hash,
+      withdrawal.hash,
+    ]);
+
+    final operations = await _sdk.operations
+        .forLiquidityPool(pool.strKey)
+        .order(RequestBuilderOrder.ASC)
         .execute();
-    assert(effectsPage.records.isNotEmpty);
+    final [
+      trust as ChangeTrustOperationResponse,
+      deposited as LiquidityPoolDepositOperationResponse,
+      withdrawn as LiquidityPoolWithdrawOperationResponse,
+    ] = operations.records;
+    expect(trust.trustor, ownerId);
+    expect(trust.assetType, Asset.TYPE_POOL_SHARE);
+    expect(trust.liquidityPoolId, pool.id);
+    expect(trust.limit, '5000.0000000');
+    final paidIn = [('100.0000000', cool), ('400.0000000', soneso)];
+    expect(deposited.liquidityPoolId, pool.id);
+    expect(_amounts(deposited.reservesMax), paidIn);
+    expect(_amounts(deposited.reservesDeposited), paidIn);
+    expect(deposited.minPrice, '0.2000000');
+    expect((deposited.minPriceR.n, deposited.minPriceR.d), (1, 5));
+    expect(deposited.maxPrice, '0.5000000');
+    expect((deposited.maxPriceR.n, deposited.maxPriceR.d), (1, 2));
+    expect(deposited.sharesReceived, '200.0000000');
+    final paidOut = [('25.0000000', cool), ('100.0000000', soneso)];
+    expect(withdrawn.liquidityPoolId, pool.id);
+    expect(_amounts(withdrawn.reservesMin), [
+      ('20.0000000', cool),
+      ('80.0000000', soneso),
+    ]);
+    expect(_amounts(withdrawn.reservesReceived), paidOut);
+    expect(withdrawn.shares, '50.0000000');
+
+    final effects = await _sdk.effects
+        .forLiquidityPool(pool.strKey)
+        .order(RequestBuilderOrder.ASC)
+        .execute();
+    expect(effects.records.map((effect) => effect.type), [
+      'trustline_created',
+      'liquidity_pool_created',
+      'liquidity_pool_deposited',
+      'liquidity_pool_withdrew',
+    ]);
+    final [
+      trustlineCreated as TrustlineCreatedEffectResponse,
+      poolCreated as LiquidityPoolCreatedEffectResponse,
+      poolDeposited as LiquidityPoolDepositedEffectResponse,
+      poolWithdrew as LiquidityPoolWithdrewEffectResponse,
+    ] = effects.records;
+    expect(trustlineCreated.liquidityPoolId, pool.id);
+    expect(poolCreated.liquidityPool.poolId, pool.id);
+    expect(poolDeposited.liquidityPool.poolId, pool.id);
+    expect(_amounts(poolDeposited.reservesDeposited), paidIn);
+    expect(poolDeposited.sharesReceived, '200.0000000');
+    expect(poolWithdrew.liquidityPool.poolId, pool.id);
+    expect(_amounts(poolWithdrew.reservesReceived), paidOut);
+    expect(poolWithdrew.sharesRedeemed, '50.0000000');
   });
 
-  group('all tests', () {
-    test('create pool share trustline non native', () async {
-      String sourceAccountId = testAccountKeyPair.accountId;
-      AccountResponse sourceAccount = await sdk.accounts.account(
-        sourceAccountId,
+  test('a path payment trades with a pool', () async {
+    final issuer = KeyPair.random();
+    final cool = AssetTypeCreditAlphaNum4('COOL', issuer.accountId);
+    final pool = await _createPool(Asset.NATIVE, cool, issuers: [issuer]);
+    final ownerId = pool.owner.accountId;
+    await submit(
+      _sdk,
+      [
+        LiquidityPoolDepositOperationBuilder(
+          liquidityPoolId: pool.strKey,
+          maxAmountA: '1000',
+          maxAmountB: '1000',
+          minPrice: '1',
+          maxPrice: '1',
+        ).build(),
+      ],
+      source: pool.ownerAccount,
+      signers: [pool.owner],
+    );
+    final payment = await submit(
+      _sdk,
+      [
+        PathPaymentStrictSendOperationBuilder(
+          Asset.NATIVE,
+          '10',
+          ownerId,
+          cool,
+          '9',
+        ).build(),
+      ],
+      source: pool.ownerAccount,
+      signers: [pool.owner],
+    );
+    await readIngested(() => _sdk.transactions.transaction(payment.hash));
+
+    // CAP-38 with a fee of 30 basis points, in stroops:
+    // floor(9970 * 10^10 * 10^8 / (10^4 * 10^10 + 9970 * 10^8)) = 98715803
+    const paidByPool = '9.8715803';
+    const paidByOwner = '10.0000000';
+    final byPool = await _sdk.liquidityPoolTrades
+        .forPoolId(pool.strKey)
+        .execute();
+    final byFilter = await _sdk.trades.liquidityPoolId(pool.id).execute();
+    expect(byFilter.records.single.id, byPool.records.single.id);
+    for (final trade in [byPool.records.single, byFilter.records.single]) {
+      expect(trade.tradeType, 'liquidity_pool');
+      expect(trade.liquidityPoolFeeBp, 30);
+      final base = (
+        account: trade.baseAccount,
+        poolId: trade.baseLiquidityPoolId,
+        amount: trade.baseAmount,
+        asset: trade.baseAsset,
       );
-
-      AssetTypePoolShare poolShareAsset = AssetTypePoolShare(
-        assetA: assetA,
-        assetB: assetB,
+      final counter = (
+        account: trade.counterAccount,
+        poolId: trade.counterLiquidityPoolId,
+        amount: trade.counterAmount,
+        asset: trade.counterAsset,
       );
-      ChangeTrustOperationBuilder chOp = ChangeTrustOperationBuilder(
-        poolShareAsset,
-        ChangeTrustOperationBuilder.MAX_LIMIT,
-      );
-      Transaction transaction = TransactionBuilder(
-        sourceAccount,
-      ).addOperation(chOp.build()).build();
-
-      transaction.sign(testAccountKeyPair, network);
-
-      String envelope = transaction.toEnvelopeXdrBase64();
-      //print(envelope);
-      XdrTransactionEnvelope envelopeXdr =
-          XdrTransactionEnvelope.fromEnvelopeXdrString(envelope);
-      assert(envelope == envelopeXdr.toEnvelopeXdrBase64());
-
-      SubmitTransactionResponse response = await sdk.submitTransaction(
-        transaction,
-      );
-      assert(response.success);
-      TestUtils.resultDeAndEncodingTest(transaction, response);
-
-      Page<LiquidityPoolResponse> myPage = await sdk.liquidityPools
-          .forReserveAssets(assetA, assetB)
-          .limit(4)
-          .order(RequestBuilderOrder.ASC)
-          .execute();
-      List<LiquidityPoolResponse> pools = myPage.records;
-      nonNativeLiquidityPoolId = pools.first.poolId;
-      print("NNPID: " + nonNativeLiquidityPoolId);
-      if (!nonNativeLiquidityPoolId.startsWith("L")) {
-        final strKey = StrKey.encodeLiquidityPoolIdHex(
-          nonNativeLiquidityPoolId,
-        );
-        print("NNPID StrKey: " + strKey);
-      }
-
-      // test operation & effects responses can be parsed
-      var operationsPage = await sdk.operations
-          .forAccount(sourceAccountId)
-          .execute();
-      assert(operationsPage.records.isNotEmpty);
-      var effectsPage = await sdk.effects.forAccount(sourceAccountId).execute();
-      assert(effectsPage.records.isNotEmpty);
-    });
-
-    test('create pool share trustline native', () async {
-      KeyPair sourceAccountKeyPair = KeyPair.fromSecretSeed(seed);
-      String sourceAccountId = sourceAccountKeyPair.accountId;
-
-      AssetTypePoolShare poolShareAsset = AssetTypePoolShare(
-        assetA: assetNative,
-        assetB: assetB,
-      );
-      ChangeTrustOperationBuilder chOp = ChangeTrustOperationBuilder(
-        poolShareAsset,
-        ChangeTrustOperationBuilder.MAX_LIMIT,
-      );
-
-      AccountResponse sourceAccount = await sdk.accounts.account(
-        sourceAccountId,
-      );
-      Transaction transaction = TransactionBuilder(
-        sourceAccount,
-      ).addOperation(chOp.build()).build();
-
-      transaction.sign(sourceAccountKeyPair, network);
-
-      String envelope = transaction.toEnvelopeXdrBase64();
-      //print(envelope);
-      XdrTransactionEnvelope envelopeXdr =
-          XdrTransactionEnvelope.fromEnvelopeXdrString(envelope);
-      assert(envelope == envelopeXdr.toEnvelopeXdrBase64());
-
-      SubmitTransactionResponse response = await sdk.submitTransaction(
-        transaction,
-      );
-      assert(response.success);
-      TestUtils.resultDeAndEncodingTest(transaction, response);
-
-      Page<LiquidityPoolResponse> myPage = await sdk.liquidityPools
-          .forReserveAssets(assetNative, assetB)
-          .limit(4)
-          .order(RequestBuilderOrder.ASC)
-          .execute();
-      List<LiquidityPoolResponse> pools = myPage.records;
-      nativeLiquidityPoolId = pools.first.poolId;
-      print("NATPID: " + nativeLiquidityPoolId);
-      if (!nativeLiquidityPoolId.startsWith("L")) {
-        final strKey = StrKey.encodeLiquidityPoolIdHex(nativeLiquidityPoolId);
-        print("NATPID StrKey: " + strKey);
-      }
-
-      expect(pools.first.lastModifiedLedger, response.ledger);
-      expect(pools.first.lastModifiedTime, isNotNull);
-      sourceAccount = await sdk.accounts.account(sourceAccountId);
-      final shares = sourceAccount.balances.singleWhere(
-        (balance) => balance.liquidityPoolId == nativeLiquidityPoolId,
-      );
-      expect(shares.assetType, 'liquidity_pool_shares');
-      expect(shares.asset, isNull);
-      expect(shares.assetCode, isNull);
-      expect(shares.assetIssuer, isNull);
-
-      // test operation & effects responses can be parsed
-      var operationsPage = await sdk.operations
-          .forAccount(sourceAccountId)
-          .execute();
-      assert(operationsPage.records.isNotEmpty);
-      var effectsPage = await sdk.effects.forAccount(sourceAccountId).execute();
-      assert(effectsPage.records.isNotEmpty);
-    }, timeout: Timeout(Duration(minutes: 5)));
-
-    test('deposit non native', () async {
-      print("NNPID: " + nonNativeLiquidityPoolId);
-      KeyPair sourceAccountKeyPair = KeyPair.fromSecretSeed(seed);
-      String sourceAccountId = sourceAccountKeyPair.accountId;
-
-      LiquidityPoolDepositOperationBuilder op =
-          LiquidityPoolDepositOperationBuilder(
-            liquidityPoolId: nonNativeLiquidityPoolId,
-            maxAmountA: "250.0",
-            maxAmountB: "250.0",
-            minPrice: "1.0",
-            maxPrice: "2.0",
-          );
-
-      AccountResponse sourceAccount = await sdk.accounts.account(
-        sourceAccountId,
-      );
-      Transaction transaction = TransactionBuilder(
-        sourceAccount,
-      ).addOperation(op.build()).build();
-
-      transaction.sign(sourceAccountKeyPair, network);
-
-      String envelope = transaction.toEnvelopeXdrBase64();
-      XdrTransactionEnvelope envelopeXdr =
-          XdrTransactionEnvelope.fromEnvelopeXdrString(envelope);
-      assert(envelope == envelopeXdr.toEnvelopeXdrBase64());
-
-      SubmitTransactionResponse response = await sdk.submitTransaction(
-        transaction,
-      );
-      assert(response.success);
-      TestUtils.resultDeAndEncodingTest(transaction, response);
-
-      // test operation & effects responses can be parsed
-      var operationsPage = await sdk.operations
-          .forAccount(sourceAccountId)
-          .execute();
-      assert(operationsPage.records.isNotEmpty);
-      var effectsPage = await sdk.effects.forAccount(sourceAccountId).execute();
-      assert(effectsPage.records.isNotEmpty);
-
-      if (!nonNativeLiquidityPoolId.startsWith("L")) {
-        final strKey = StrKey.encodeLiquidityPoolIdHex(
-          nonNativeLiquidityPoolId,
-        );
-        op = LiquidityPoolDepositOperationBuilder(
-          liquidityPoolId: strKey,
-          maxAmountA: "10.0",
-          maxAmountB: "10.0",
-          minPrice: "1.0",
-          maxPrice: "2.0",
-        );
-
-        sourceAccount = await sdk.accounts.account(sourceAccountId);
-        transaction = TransactionBuilder(
-          sourceAccount,
-        ).addOperation(op.build()).build();
-        transaction.sign(sourceAccountKeyPair, network);
-        response = await sdk.submitTransaction(transaction);
-        assert(response.success);
-      }
-    });
-    test('deposit native', () async {
-      KeyPair sourceAccountKeyPair = KeyPair.fromSecretSeed(seed);
-      String sourceAccountId = sourceAccountKeyPair.accountId;
-
-      LiquidityPoolDepositOperationBuilder op =
-          LiquidityPoolDepositOperationBuilder(
-            liquidityPoolId: nativeLiquidityPoolId,
-            maxAmountA: "250.0",
-            maxAmountB: "250.0",
-            minPrice: "1.0",
-            maxPrice: "2.0",
-          );
-
-      AccountResponse sourceAccount = await sdk.accounts.account(
-        sourceAccountId,
-      );
-      Transaction transaction = TransactionBuilder(
-        sourceAccount,
-      ).addOperation(op.build()).build();
-
-      transaction.sign(sourceAccountKeyPair, network);
-
-      String envelope = transaction.toEnvelopeXdrBase64();
-      XdrTransactionEnvelope envelopeXdr =
-          XdrTransactionEnvelope.fromEnvelopeXdrString(envelope);
-      assert(envelope == envelopeXdr.toEnvelopeXdrBase64());
-
-      SubmitTransactionResponse response = await sdk.submitTransaction(
-        transaction,
-      );
-      assert(response.success);
-      TestUtils.resultDeAndEncodingTest(transaction, response);
-
-      // test operation & effects responses can be parsed
-      var operationsPage = await sdk.operations
-          .forAccount(sourceAccountId)
-          .execute();
-      assert(operationsPage.records.isNotEmpty);
-      var effectsPage = await sdk.effects.forAccount(sourceAccountId).execute();
-      assert(effectsPage.records.isNotEmpty);
-
-      if (!nativeLiquidityPoolId.startsWith("L")) {
-        final strKey = StrKey.encodeLiquidityPoolIdHex(nativeLiquidityPoolId);
-        op = LiquidityPoolDepositOperationBuilder(
-          liquidityPoolId: strKey,
-          maxAmountA: "250.0",
-          maxAmountB: "250.0",
-          minPrice: "1.0",
-          maxPrice: "2.0",
-        );
-
-        sourceAccount = await sdk.accounts.account(sourceAccountId);
-        transaction = TransactionBuilder(
-          sourceAccount,
-        ).addOperation(op.build()).build();
-
-        transaction.sign(sourceAccountKeyPair, network);
-        response = await sdk.submitTransaction(transaction);
-        assert(response.success);
-      }
-    });
-
-    test('withdraw non native', () async {
-      KeyPair sourceAccountKeyPair = KeyPair.fromSecretSeed(seed);
-      String sourceAccountId = sourceAccountKeyPair.accountId;
-
-      LiquidityPoolWithdrawOperationBuilder op =
-          LiquidityPoolWithdrawOperationBuilder(
-            liquidityPoolId: nonNativeLiquidityPoolId,
-            amount: "100",
-            minAmountA: "100",
-            minAmountB: "100",
-          );
-
-      AccountResponse sourceAccount = await sdk.accounts.account(
-        sourceAccountId,
-      );
-      Transaction transaction = TransactionBuilder(
-        sourceAccount,
-      ).addOperation(op.build()).build();
-
-      transaction.sign(sourceAccountKeyPair, network);
-
-      String envelope = transaction.toEnvelopeXdrBase64();
-      XdrTransactionEnvelope envelopeXdr =
-          XdrTransactionEnvelope.fromEnvelopeXdrString(envelope);
-      assert(envelope == envelopeXdr.toEnvelopeXdrBase64());
-
-      SubmitTransactionResponse response = await sdk.submitTransaction(
-        transaction,
-      );
-      assert(response.success);
-      TestUtils.resultDeAndEncodingTest(transaction, response);
-
-      // test operation & effects responses can be parsed
-      var operationsPage = await sdk.operations
-          .forAccount(sourceAccountId)
-          .execute();
-      assert(operationsPage.records.isNotEmpty);
-      var effectsPage = await sdk.effects.forAccount(sourceAccountId).execute();
-      assert(effectsPage.records.isNotEmpty);
-
-      if (!nonNativeLiquidityPoolId.startsWith("L")) {
-        final strKey = StrKey.encodeLiquidityPoolIdHex(
-          nonNativeLiquidityPoolId,
-        );
-        op = LiquidityPoolWithdrawOperationBuilder(
-          liquidityPoolId: strKey,
-          amount: "100",
-          minAmountA: "100",
-          minAmountB: "100",
-        );
-
-        sourceAccount = await sdk.accounts.account(sourceAccountId);
-        transaction = TransactionBuilder(
-          sourceAccount,
-        ).addOperation(op.build()).build();
-
-        transaction.sign(sourceAccountKeyPair, network);
-        response = await sdk.submitTransaction(transaction);
-        assert(response.success);
-      }
-    });
-
-    test('withdraw native', () async {
-      KeyPair sourceAccountKeyPair = KeyPair.fromSecretSeed(seed);
-      String sourceAccountId = sourceAccountKeyPair.accountId;
-
-      LiquidityPoolWithdrawOperationBuilder op =
-          LiquidityPoolWithdrawOperationBuilder(
-            liquidityPoolId: nativeLiquidityPoolId,
-            amount: "1",
-            minAmountA: "1",
-            minAmountB: "1",
-          );
-
-      AccountResponse sourceAccount = await sdk.accounts.account(
-        sourceAccountId,
-      );
-      Transaction transaction = TransactionBuilder(
-        sourceAccount,
-      ).addOperation(op.build()).build();
-
-      transaction.sign(sourceAccountKeyPair, network);
-
-      String envelope = transaction.toEnvelopeXdrBase64();
-      XdrTransactionEnvelope envelopeXdr =
-          XdrTransactionEnvelope.fromEnvelopeXdrString(envelope);
-      assert(envelope == envelopeXdr.toEnvelopeXdrBase64());
-
-      SubmitTransactionResponse response = await sdk.submitTransaction(
-        transaction,
-      );
-      assert(response.success);
-      TestUtils.resultDeAndEncodingTest(transaction, response);
-
-      // test operation & effects responses can be parsed
-      var operationsPage = await sdk.operations
-          .forAccount(sourceAccountId)
-          .execute();
-      assert(operationsPage.records.isNotEmpty);
-      var effectsPage = await sdk.effects.forAccount(sourceAccountId).execute();
-      assert(effectsPage.records.isNotEmpty);
-
-      if (!nativeLiquidityPoolId.startsWith("L")) {
-        final strKey = StrKey.encodeLiquidityPoolIdHex(nativeLiquidityPoolId);
-        op = LiquidityPoolWithdrawOperationBuilder(
-          liquidityPoolId: strKey,
-          amount: "1",
-          minAmountA: "1",
-          minAmountB: "1",
-        );
-
-        sourceAccount = await sdk.accounts.account(sourceAccountId);
-        transaction = TransactionBuilder(
-          sourceAccount,
-        ).addOperation(op.build()).build();
-
-        transaction.sign(sourceAccountKeyPair, network);
-        response = await sdk.submitTransaction(transaction);
-        assert(response.success);
-      }
-    });
-
-    test('Horizon native pool metadata and trade assets', () async {
-      final sourceAccountId = testAccountKeyPair.accountId;
-      final sourceAccount = await sdk.accounts.account(sourceAccountId);
-      final transaction = TransactionBuilder(sourceAccount)
-          .addOperation(
-            LiquidityPoolDepositOperationBuilder(
-              liquidityPoolId: nativeLiquidityPoolId,
-              maxAmountA: '250',
-              maxAmountB: '250',
-              minPrice: '1',
-              maxPrice: '1',
-            ).build(),
-          )
-          .addOperation(
-            PathPaymentStrictSendOperationBuilder(
-              assetNative,
-              '1',
-              sourceAccountId,
-              assetB,
-              '0.1',
-            ).build(),
-          )
-          .addOperation(
-            PathPaymentStrictSendOperationBuilder(
-              assetB,
-              '1',
-              sourceAccountId,
-              assetNative,
-              '0.1',
-            ).build(),
-          )
-          .build();
-      transaction.sign(testAccountKeyPair, network);
-      final traded = await sdk.submitTransaction(transaction);
-      expect(traded.success, isTrue);
-      final pool = await sdk.liquidityPools.forPoolId(nativeLiquidityPoolId);
-      expect(pool.lastModifiedLedger, traded.ledger);
-      expect(pool.lastModifiedTime, isNotNull);
-      final trades = await sdk.trades
-          .liquidityPoolId(nativeLiquidityPoolId)
-          .execute();
-      expect(trades.records, hasLength(2));
-      for (final trade in trades.records) {
-        expect([
-          trade.baseAsset,
-          trade.counterAsset,
-        ], contains(isA<AssetTypeNative>()));
-        expect([trade.baseAsset, trade.counterAsset], contains(assetB));
-      }
-    }, timeout: Timeout(Duration(minutes: 5)));
-
-    test('test liquidity pool queries', () async {
-      Page<EffectResponse> effectsPage = await sdk.effects
-          .forLiquidityPool(nonNativeLiquidityPoolId)
-          .limit(6)
-          .order(RequestBuilderOrder.ASC)
-          .execute();
-      List<EffectResponse> effects = effectsPage.records;
-      assert(effects.length == 6);
-      assert(effects[0] is TrustlineCreatedEffectResponse);
-      assert(effects[1] is LiquidityPoolCreatedEffectResponse);
-      assert(effects[2] is LiquidityPoolDepositedEffectResponse);
-      assert(effects[3] is LiquidityPoolDepositedEffectResponse);
-      assert(effects[4] is LiquidityPoolWithdrewEffectResponse);
-      assert(effects[5] is LiquidityPoolWithdrewEffectResponse);
-
-      Page<TransactionResponse> transactionsPage = await sdk.transactions
-          .forLiquidityPool(nonNativeLiquidityPoolId)
-          .limit(1)
-          .order(RequestBuilderOrder.DESC)
-          .execute();
-      assert(transactionsPage.records.length == 1);
-      TransactionResponse transaction = transactionsPage.records.first;
-      effectsPage = await sdk.effects
-          .forTransaction(transaction.hash)
-          .limit(3)
-          .order(RequestBuilderOrder.ASC)
-          .execute();
-      assert(effects.length > 0);
-
-      Page<OperationResponse> operationsPage = await sdk.operations
-          .forLiquidityPool(nonNativeLiquidityPoolId)
-          .limit(5)
-          .order(RequestBuilderOrder.ASC)
-          .execute();
-
-      List<OperationResponse> operations = operationsPage.records;
-      assert(operations.length == 5);
-      assert(operations[0] is ChangeTrustOperationResponse);
-      assert(operations[1] is LiquidityPoolDepositOperationResponse);
-      assert(operations[2] is LiquidityPoolDepositOperationResponse);
-      assert(operations[3] is LiquidityPoolWithdrawOperationResponse);
-      assert(operations[4] is LiquidityPoolWithdrawOperationResponse);
-
-      Page<LiquidityPoolResponse> poolsPage = await sdk.liquidityPools
-          .limit(4)
-          .order(RequestBuilderOrder.ASC)
-          .execute();
-
-      List<LiquidityPoolResponse> pools = poolsPage.records;
-      assert(pools.length == 4);
-
-      LiquidityPoolResponse nonNativeLiquidityPool = await sdk.liquidityPools
-          .forPoolId(nonNativeLiquidityPoolId);
-      assert(nonNativeLiquidityPool.fee == 30);
-      assert(nonNativeLiquidityPool.poolId == nonNativeLiquidityPoolId);
-
-      if (!nonNativeLiquidityPoolId.startsWith("L")) {
-        final strKey = StrKey.encodeLiquidityPoolIdHex(
-          nonNativeLiquidityPoolId,
-        );
-        nonNativeLiquidityPool = await sdk.liquidityPools.forPoolId(strKey);
-        assert(nonNativeLiquidityPool.fee == 30);
-        assert(nonNativeLiquidityPool.poolId == nonNativeLiquidityPoolId);
-      }
-
-      Page<LiquidityPoolResponse> myPage = await sdk.liquidityPools
-          .forReserveAssets(assetA, assetB)
-          .limit(4)
-          .order(RequestBuilderOrder.ASC)
-          .execute();
-      pools = myPage.records;
-      assert(pools.first.poolId == nonNativeLiquidityPoolId);
-
-      KeyPair accXKp = KeyPair.random();
-      String accXId = accXKp.accountId;
-      KeyPair accYKp = KeyPair.random();
-      String accYId = accYKp.accountId;
-
-      await fundTestAccountAndAwaitVisibility(
-        accXId,
-        horizon: sdk,
-        useFuturenet: testOn != 'testnet',
-      );
-      await fundTestAccountAndAwaitVisibility(
-        accYId,
-        horizon: sdk,
-        useFuturenet: testOn != 'testnet',
-      );
-
-      AccountResponse accX = await sdk.accounts.account(accXId);
-      ChangeTrustOperationBuilder ctOpB1 = ChangeTrustOperationBuilder(
-        assetA,
-        ChangeTrustOperationBuilder.MAX_LIMIT,
-      );
-      ctOpB1.setSourceAccount(accXId);
-      ChangeTrustOperationBuilder ctOpB2 = ChangeTrustOperationBuilder(
-        assetB,
-        ChangeTrustOperationBuilder.MAX_LIMIT,
-      );
-      ctOpB2.setSourceAccount(accYId);
-      Transaction tx = TransactionBuilder(
-        accX,
-      ).addOperation(ctOpB1.build()).addOperation(ctOpB2.build()).build();
-      tx.sign(accXKp, network);
-      tx.sign(accYKp, network);
-      SubmitTransactionResponse response = await sdk.submitTransaction(tx);
-      assert(response.success);
-      TestUtils.resultDeAndEncodingTest(tx, response);
-
-      PaymentOperationBuilder pop1 = PaymentOperationBuilder(
-        accXId,
-        assetA,
-        "19999191",
-      );
-      pop1.setSourceAccount(assetAIssueAccountKeyPair.accountId);
-
-      AccountResponse sc = await sdk.accounts.account(
-        assetAIssueAccountKeyPair.accountId,
-      );
-      tx = TransactionBuilder(sc).addOperation(pop1.build()).build();
-      tx.sign(assetAIssueAccountKeyPair, network);
-      await sdk.submitTransaction(tx);
-      assert(response.success);
-      TestUtils.resultDeAndEncodingTest(tx, response);
-
-      PathPaymentStrictSendOperationBuilder opb =
-          PathPaymentStrictSendOperationBuilder(
-            assetA,
-            "10",
-            accYId,
-            assetB,
-            "1",
-          );
-      accX = await sdk.accounts.account(accXId);
-      tx = TransactionBuilder(accX).addOperation(opb.build()).build();
-      tx.sign(accXKp, network);
-      await sdk.submitTransaction(tx);
-      assert(response.success);
-      TestUtils.resultDeAndEncodingTest(tx, response);
-
-      Page<TradeResponse> tradesPage = await sdk.trades
-          .liquidityPoolId(nonNativeLiquidityPoolId)
-          .order(RequestBuilderOrder.ASC)
-          .execute();
-
-      List<TradeResponse> trades = tradesPage.records;
-      assert(trades.first.baseLiquidityPoolId == nonNativeLiquidityPoolId);
-
-      if (!nonNativeLiquidityPoolId.startsWith("L")) {
-        final strKey = StrKey.encodeLiquidityPoolIdHex(
-          nonNativeLiquidityPoolId,
-        );
-        tradesPage = await sdk.trades
-            .liquidityPoolId(strKey)
-            .order(RequestBuilderOrder.ASC)
-            .execute();
-
-        trades = tradesPage.records;
-        assert(trades.first.baseLiquidityPoolId == nonNativeLiquidityPoolId);
-      }
-
-      Page<TradeResponse> trades2Page = await sdk.liquidityPoolTrades
-          .forPoolId(nonNativeLiquidityPoolId)
-          .order(RequestBuilderOrder.ASC)
-          .execute();
-
-      List<TradeResponse> trades2 = trades2Page.records;
-      assert(trades2.first.baseLiquidityPoolId == nonNativeLiquidityPoolId);
-
-      // test operation & effects responses can be parsed
-      operationsPage = await sdk.operations.forAccount(accXId).execute();
-      assert(operationsPage.records.isNotEmpty);
-      effectsPage = await sdk.effects.forAccount(accXId).execute();
-      assert(effectsPage.records.isNotEmpty);
-    });
-
-    test("parse liquidity pool resultXdr", () {
-      final input = XdrDataInputStream(
-        base64Decode("AAAAAAAAAGT/////AAAAAQAAAAAAAAAW/////AAAAAA="),
-      );
-      final result = XdrTransactionResult.decode(input);
-      final operationResult =
-          result.result.results!.first.tr!.liquidityPoolDepositResult;
-      assert(
-        operationResult!.discriminant ==
-            XdrLiquidityPoolDepositResultCode
-                .LIQUIDITY_POOL_DEPOSIT_UNDERFUNDED,
-      );
-    });
-
-    test('test forAccount query parameter', () async {
-      String sourceAccountId = testAccountKeyPair.accountId;
-
-      // Build a request with forAccount
-      LiquidityPoolsRequestBuilder requestBuilder = sdk.liquidityPools
-          .forAccount(sourceAccountId)
-          .limit(10);
-
-      Uri requestUri = requestBuilder.buildUri();
-
-      // Verify that the account query parameter is present in the URI
-      assert(requestUri.queryParameters.containsKey('account'));
-      assert(requestUri.queryParameters['account'] == sourceAccountId);
-
-      // Verify the URI path is correct
-      assert(requestUri.path.endsWith('/liquidity_pools'));
-
-      // Execute the request and verify it works (may return empty if account has no pools)
-      Page<LiquidityPoolResponse> poolsPage = await requestBuilder.execute();
-
-      // The request should succeed even if there are no pools for this account
-      // If there are pools, verify they contain our created pools
-      if (poolsPage.records.isNotEmpty) {
-        List<String> poolIds = poolsPage.records
-            .map((pool) => pool.poolId)
-            .toList();
-        // At least one of the pools we created should be in the results
-        assert(
-          poolIds.contains(nonNativeLiquidityPoolId) ||
-              poolIds.contains(nativeLiquidityPoolId),
-        );
-      }
-    });
+      // Horizon decides which side is the base. The pool is always the seller.
+      final (seller, buyer) = trade.baseIsSeller
+          ? (base, counter)
+          : (counter, base);
+      expect(seller, (
+        account: null,
+        poolId: pool.id,
+        amount: paidByPool,
+        asset: cool,
+      ));
+      expect(buyer, (
+        account: ownerId,
+        poolId: null,
+        amount: paidByOwner,
+        asset: Asset.NATIVE,
+      ));
+    }
+
+    final effects = await _sdk.effects.forTransaction(payment.hash).execute();
+    final trade = effects.records
+        .whereType<LiquidityPoolTradeEffectResponse>()
+        .single;
+    expect(trade.liquidityPool.poolId, pool.id);
+    expect((trade.sold.amount, trade.sold.asset), (paidByPool, cool));
+    expect(
+      (trade.bought.amount, trade.bought.asset),
+      (paidByOwner, Asset.NATIVE),
+    );
   });
 }
