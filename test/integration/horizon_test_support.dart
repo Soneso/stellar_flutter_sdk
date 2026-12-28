@@ -122,7 +122,7 @@ Transaction _signedTransaction(
 /// the last change in the answer and [atLeast] is the ledger of the write; an
 /// older state starts the count again too. That ledger has to be independent of
 /// the values the test checks, because a wrong value has to fail at once. Every
-/// other error is thrown at once. After 30 seconds the test fails with the last
+/// other error is thrown at once. After 60 seconds the test fails with the last
 /// answer.
 Future<T> readIngested<T>(
   Future<T> Function() read, {
@@ -130,7 +130,7 @@ Future<T> readIngested<T>(
   int atLeast = 0,
 }) async {
   const requiredAnswers = 3;
-  const limit = Duration(seconds: 30);
+  const limit = Duration(seconds: 60);
   const pause = Duration(seconds: 1);
   final watch = Stopwatch()..start();
   var goodAnswers = 0;

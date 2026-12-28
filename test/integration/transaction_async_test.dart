@@ -1,139 +1,81 @@
-@Timeout(const Duration(seconds: 400))
+@Timeout(Duration(minutes: 5))
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 import '../tests_util.dart';
+import 'horizon_test_support.dart';
 
 void main() {
-  String testOn = 'testnet'; //'futurenet';
-  StellarSDK sdk = testOn == 'testnet'
-      ? StellarSDK.TESTNET
-      : StellarSDK.FUTURENET;
-  Network network = testOn == 'testnet' ? Network.TESTNET : Network.FUTURENET;
+  final sdk = StellarSDK.TESTNET;
 
-  /// Polls Horizon until it serves the transaction with [hash]. A 404 means the
-  /// transaction is not ingested yet; every other error is rethrown.
-  Future<TransactionResponse> awaitTransaction(String hash) async {
-    const timeout = Duration(seconds: 60);
-    final deadline = DateTime.now().add(timeout);
-    while (true) {
-      try {
-        return await sdk.transactions.transaction(hash);
-      } on ErrorResponse catch (e) {
-        if (e.code != 404) rethrow;
-      }
-      if (DateTime.now().isAfter(deadline)) {
-        fail(
-          'Transaction $hash is not on Horizon after ${timeout.inSeconds} seconds',
-        );
-      }
-      await Future.delayed(const Duration(seconds: 1));
+  test('transactions submitted asynchronously are applied', () async {
+    final keyPair = KeyPair.random();
+    final accountId = keyPair.accountId;
+    await fundTestAccountAndAwaitVisibility(accountId, horizon: sdk);
+    final account = await sdk.accounts.account(accountId);
+    Transaction signedTransaction() =>
+        TransactionBuilder(account)
+            .addOperation(BumpSequenceOperationBuilder(BigInt.zero).build())
+            .build()
+          ..sign(keyPair, Network.TESTNET);
+
+    Future<void> expectApplied(
+      AbstractTransaction transaction,
+      SubmitAsyncTransactionResponse answer,
+    ) async {
+      final hash = Util.bytesToHex(transaction.hash(Network.TESTNET));
+      expect(answer.txStatus, SubmitAsyncTransactionResponse.txStatusPending);
+      expect(answer.httpStatusCode, 201);
+      expect(answer.hash, hash);
+      final details = await readIngested(
+        () => sdk.transactions.transaction(hash),
+      );
+      expect(details.hash, hash);
+      expect(details.successful, isTrue);
     }
-  }
 
-  test('test submit async success', () async {
-    KeyPair keyPair = KeyPair.random();
-    String accountId = keyPair.accountId;
-
-    await fundTestAccountAndAwaitVisibility(
-      accountId,
-      horizon: sdk,
-      useFuturenet: testOn != 'testnet',
-    );
-
-    var account = await sdk.accounts.account(accountId);
-    BigInt startSequence = account.sequenceNumber;
-
-    var bumpSequenceOperation = BumpSequenceOperationBuilder(
-      startSequence + BigInt.from(10),
-    ).build();
-
-    var transaction = TransactionBuilder(
-      account,
-    ).addOperation(bumpSequenceOperation).build();
-
-    transaction.sign(keyPair, network);
-
-    SubmitAsyncTransactionResponse response = await sdk.submitAsyncTransaction(
+    final transaction = signedTransaction();
+    await expectApplied(
       transaction,
+      await sdk.submitAsyncTransaction(transaction),
     );
-    assert(SubmitAsyncTransactionResponse.txStatusPending == response.txStatus);
-    assert(201 == response.httpStatusCode);
 
-    // check if the transaction was successful
-    var transactionResponse = await awaitTransaction(response.hash);
-    assert(transactionResponse.successful);
+    final feeBump = FeeBumpTransactionBuilder(
+      signedTransaction(),
+    ).setBaseFee(200).setFeeAccount(accountId).build();
+    feeBump.sign(keyPair, Network.TESTNET);
+    await expectApplied(
+      feeBump,
+      await sdk.submitAsyncFeeBumpTransaction(feeBump),
+    );
   });
 
-  test('test submit async malformed', () async {
-    KeyPair keyPair = KeyPair.random();
-    String accountId = keyPair.accountId;
-
-    await fundTestAccountAndAwaitVisibility(
-      accountId,
-      horizon: sdk,
-      useFuturenet: testOn != 'testnet',
+  test('an asynchronous submission is refused with its reason', () async {
+    final keyPair = KeyPair.random();
+    await fundTestAccountAndAwaitVisibility(keyPair.accountId, horizon: sdk);
+    // An account starts with the ledger of its creation in the upper 32 bits of
+    // its sequence number.
+    final transaction = TransactionBuilder(
+      Account(keyPair.accountId, BigInt.one),
+    ).addOperation(BumpSequenceOperationBuilder(BigInt.zero).build()).build();
+    transaction.sign(keyPair, Network.TESTNET);
+    final answer = await sdk.submitAsyncTransaction(transaction);
+    expect(answer.txStatus, SubmitAsyncTransactionResponse.txStatusError);
+    expect(answer.httpStatusCode, 400);
+    final result = XdrTransactionResult.fromBase64EncodedXdrString(
+      answer.errorResultXdr!,
     );
+    expect(result.result.discriminant, XdrTransactionResultCode.txBAD_SEQ);
 
-    var account = await sdk.accounts.account(accountId);
-    BigInt startSequence = account.sequenceNumber;
-
-    var bumpSequenceOperation = BumpSequenceOperationBuilder(
-      startSequence + BigInt.from(10),
-    ).build();
-
-    var transaction = TransactionBuilder(
-      account,
-    ).addOperation(bumpSequenceOperation).build();
-
-    transaction.sign(keyPair, network);
-
-    var envelopeXdrBase64 = transaction.toEnvelopeXdrBase64();
-    envelopeXdrBase64 = envelopeXdrBase64.substring(
-      0,
-      envelopeXdrBase64.length - 10,
+    await expectLater(
+      sdk.submitAsyncTransactionEnvelopeXdrBase64('no envelope'),
+      throwsA(
+        isA<SubmitAsyncTransactionProblem>().having(
+          (problem) => problem.status,
+          'status',
+          400,
+        ),
+      ),
     );
-
-    bool thrown = false;
-    try {
-      await sdk.submitAsyncTransactionEnvelopeXdrBase64(envelopeXdrBase64);
-    } catch (e) {
-      assert(e is SubmitAsyncTransactionProblem);
-      var problem = e as SubmitAsyncTransactionProblem;
-      assert(400 == problem.status);
-      thrown = true;
-    }
-    assert(thrown);
-  });
-
-  test('test submit async error', () async {
-    KeyPair keyPair = KeyPair.random();
-    String accountId = keyPair.accountId;
-
-    await fundTestAccountAndAwaitVisibility(
-      accountId,
-      horizon: sdk,
-      useFuturenet: testOn != 'testnet',
-    );
-
-    // set invalid sequence number to produce error.
-    var account = Account(accountId, BigInt.from(100000000));
-    BigInt startSequence = account.sequenceNumber;
-
-    var bumpSequenceOperation = BumpSequenceOperationBuilder(
-      startSequence + BigInt.from(10),
-    ).build();
-
-    var transaction = TransactionBuilder(
-      account,
-    ).addOperation(bumpSequenceOperation).build();
-
-    transaction.sign(keyPair, network);
-
-    SubmitAsyncTransactionResponse response = await sdk.submitAsyncTransaction(
-      transaction,
-    );
-    assert(SubmitAsyncTransactionResponse.txStatusError == response.txStatus);
-    assert(400 == response.httpStatusCode);
   });
 }
