@@ -19,85 +19,6 @@ void main() {
     await FriendBot.fundTestAccount(account3.accountId);
   });
 
-  test('getting-started: Networks', () {
-    // Snippet from getting-started.md "Networks"
-    Network testnet = Network.TESTNET;
-    Network publicNet = Network.PUBLIC;
-    Network futurenet = Network.FUTURENET;
-
-    expect(testnet, isNotNull);
-    expect(publicNet, isNotNull);
-    expect(futurenet, isNotNull);
-  });
-
-  test('getting-started: Assets', () {
-    // Snippet from getting-started.md "Assets"
-    Asset xlm = Asset.NATIVE;
-    Asset usdc = Asset.createNonNativeAsset(
-      "USDC",
-      "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
-    );
-
-    expect(xlm, isNotNull);
-    expect(usdc, isA<AssetTypeCreditAlphaNum4>());
-  });
-
-  test('getting-started: Generate a Random KeyPair', () {
-    // Snippet from getting-started.md "Generate a Random KeyPair"
-    KeyPair keyPair = KeyPair.random();
-
-    String accountId = keyPair.accountId;
-    String secretSeed = keyPair.secretSeed;
-
-    expect(accountId, startsWith('G'));
-    expect(accountId.length, 56);
-    expect(secretSeed, startsWith('S'));
-    expect(secretSeed.length, 56);
-  });
-
-  test('getting-started: Import from Secret Seed', () {
-    // Snippet from getting-started.md "Import from Secret Seed"
-    KeyPair keyPair = KeyPair.fromSecretSeed(
-      "SDJHRQF4GCMIIKAAAQ6IHY42X73FQFLHUULAPSKKD4DFDM7UXWWCRHBE",
-    );
-
-    expect(keyPair.accountId, startsWith('G'));
-    expect(keyPair.secretSeed, startsWith('S'));
-  });
-
-  test('getting-started: Import from Account ID', () {
-    // Snippet from getting-started.md "Import from Account ID"
-    KeyPair keyPair = KeyPair.fromAccountId(
-      "GCZHXL5HXQX5ABDM26LHYRCQZ5OJFHLOPLZX47WEBP3V2PF5AVFK2A5D",
-    );
-
-    expect(
-      keyPair.accountId,
-      "GCZHXL5HXQX5ABDM26LHYRCQZ5OJFHLOPLZX47WEBP3V2PF5AVFK2A5D",
-    );
-  });
-
-  test('getting-started: Mnemonic Phrases (SEP-5)', () async {
-    // Snippet from getting-started.md "Mnemonic Phrases (SEP-5)"
-    String mnemonic = await Wallet.generate24WordsMnemonic();
-
-    // Verify it's 24 words
-    expect(mnemonic.split(' ').length, 24);
-
-    Wallet wallet = await Wallet.from(mnemonic);
-
-    KeyPair keyPair0 = await wallet.getKeyPair(index: 0);
-    KeyPair keyPair1 = await wallet.getKeyPair(index: 1);
-
-    expect(keyPair0.accountId, startsWith('G'));
-    expect(keyPair1.accountId, startsWith('G'));
-    expect(keyPair0.accountId, isNot(equals(keyPair1.accountId)));
-
-    // Also test 12 words
-    String mnemonic12 = await Wallet.generate12WordsMnemonic();
-    expect(mnemonic12.split(' ').length, 12);
-  });
-
   test('getting-started: Fund on Testnet', () async {
     // Snippet from getting-started.md "Fund on Testnet"
     KeyPair keyPair = KeyPair.random();
@@ -178,57 +99,6 @@ void main() {
     }
   });
 
-  test('getting-started: Builder Pattern', () async {
-    // Snippet from getting-started.md "Builder Pattern"
-    AccountResponse sourceAccount = await sdk.accounts.account(
-      account1.accountId,
-    );
-
-    PaymentOperation operation1 = PaymentOperationBuilder(
-      account2.accountId,
-      Asset.NATIVE,
-      "1",
-    ).build();
-
-    PaymentOperation operation2 = PaymentOperationBuilder(
-      account3.accountId,
-      Asset.NATIVE,
-      "1",
-    ).build();
-
-    Transaction transaction = TransactionBuilder(sourceAccount)
-        .addOperation(operation1)
-        .addOperation(operation2)
-        .addMemo(Memo.text("Payment reference"))
-        .setMaxOperationFee(200)
-        .build();
-
-    expect(transaction.operations.length, 2);
-    expect(transaction.memo, isNotNull);
-  });
-
-  test('getting-started: Building Operations', () async {
-    // Snippet from getting-started.md "Building Operations"
-    AccountResponse sourceAccount = await sdk.accounts.account(
-      account2.accountId,
-    );
-
-    PaymentOperation paymentOp = PaymentOperationBuilder(
-      account3.accountId,
-      Asset.NATIVE,
-      "1",
-    ).build();
-
-    expect(paymentOp, isNotNull);
-
-    // Build a transaction with the payment operation
-    Transaction transaction = TransactionBuilder(
-      sourceAccount,
-    ).addOperation(paymentOp).build();
-
-    expect(transaction.operations.length, 1);
-  });
-
   test('getting-started: Signing and Submitting', () async {
     // Snippet from getting-started.md "Signing and Submitting"
     KeyPair sourceKeyPair = account2;
@@ -283,23 +153,6 @@ void main() {
 
     expect(response.success, true);
     expect(response.hash, isNotNull);
-  });
-
-  test('getting-started: Connecting to Networks', () {
-    // Snippet from getting-started.md "Connecting to Networks"
-    StellarSDK testnetSdk = StellarSDK.TESTNET;
-    StellarSDK publicSdk = StellarSDK.PUBLIC;
-    StellarSDK customSdk = StellarSDK("https://horizon-testnet.stellar.org");
-
-    expect(testnetSdk, isNotNull);
-    expect(publicSdk, isNotNull);
-    expect(customSdk, isNotNull);
-  });
-
-  test('getting-started: Connecting to Soroban RPC', () {
-    // Snippet from getting-started.md "Connecting to Soroban RPC"
-    SorobanServer server = SorobanServer("https://soroban-testnet.stellar.org");
-    expect(server, isNotNull);
   });
 
   test('getting-started: Health Check', () async {

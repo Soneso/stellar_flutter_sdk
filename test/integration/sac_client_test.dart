@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 // Integration tests for the Stellar Asset Contract client (SACClient) on
-// testnet, plus one offline test.
+// testnet.
 //
 // 'SAC client against testnet' deploys the Stellar Asset Contract of a classic
 // TEST asset and checks, in order: the trustlines and the issuer's payment to A;
@@ -15,23 +15,14 @@
 //
 // 'SAC transfer to a muxed contract' transfers to a muxed contract address (W...)
 // and checks the to_muxed_id of its transfer event and the balance of the base
-// contract. It skips on a network below protocol 30.
-//
-// 'protocol gate' checks the protocol gate of the muxed contract test offline,
-// on a mocked RPC: protocol 30 passes, protocol 29 does not, and an answer
-// without a protocol version or with a JSON-RPC error throws.
+// contract.
 
-import 'dart:convert';
-import 'dart:typed_data';
-
-import 'package:dio/dio.dart' as dio;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 import '../tests_util.dart';
 
 const String _testnetRpcUrl = 'https://soroban-testnet.stellar.org';
-const String _gateRpcUrl = 'https://rpc.invalid/soroban';
 
 /// The contract id of the native asset on testnet.
 const String _testnetXlmContractId =
@@ -140,72 +131,6 @@ Future<void> _prepareSac(
   final paymentResponse = await sdk.submitTransaction(paymentTx);
   expect(paymentResponse.success, isTrue);
   await Future.delayed(const Duration(seconds: 5));
-}
-
-/// Whether the protocol of the network behind [server] is at least [version].
-///
-/// A JSON-RPC error or an answer without a protocol version throws an
-/// [Exception] that names [rpcUrl]. A request failure propagates.
-Future<bool> _protocolAtLeast(
-  SorobanServer server,
-  String rpcUrl,
-  int version,
-) async {
-  final latest = await server.getLatestLedger();
-  if (latest.error != null) {
-    throw Exception(
-      'The network at $rpcUrl returned a JSON-RPC error for getLatestLedger: '
-      '${latest.error!.message}',
-    );
-  }
-  final protocolVersion = latest.protocolVersion;
-  if (protocolVersion == null) {
-    throw Exception(
-      'The network at $rpcUrl did not report a protocol version in its '
-      'getLatestLedger answer',
-    );
-  }
-  return protocolVersion >= version;
-}
-
-class _MockDioAdapter implements dio.HttpClientAdapter {
-  _MockDioAdapter(this.onRequest);
-
-  final dio.ResponseBody Function(dio.RequestOptions options) onRequest;
-
-  @override
-  Future<dio.ResponseBody> fetch(
-    dio.RequestOptions options,
-    Stream<Uint8List>? requestStream,
-    Future<void>? cancelFuture,
-  ) async {
-    return onRequest(options);
-  }
-
-  @override
-  void close({bool force = false}) {}
-}
-
-/// A server whose every request is answered with [envelope] and whose method
-/// is checked to be getLatestLedger.
-SorobanServer _gateServer(Map<String, dynamic> envelope) {
-  final adapter = _MockDioAdapter((options) {
-    final body = jsonDecode(options.data as String) as Map<String, dynamic>;
-    if (body['method'] != 'getLatestLedger') {
-      fail(
-        'The protocol gate mock got an unexpected request: ${body['method']}',
-      );
-    }
-    return dio.ResponseBody.fromString(
-      jsonEncode(envelope),
-      200,
-      headers: {
-        'content-type': [dio.Headers.jsonContentType],
-      },
-    );
-  });
-  final httpClient = dio.Dio()..httpClientAdapter = adapter;
-  return SorobanServer(_gateRpcUrl, httpClient: httpClient);
 }
 
 void main() {
@@ -337,15 +262,6 @@ void main() {
     'SAC transfer to a muxed contract',
     timeout: const Timeout(Duration(minutes: 10)),
     () async {
-      final protocolServer = SorobanServer(_testnetRpcUrl);
-      if (!await _protocolAtLeast(protocolServer, _testnetRpcUrl, 30)) {
-        markTestSkipped(
-          'The network at $_testnetRpcUrl runs below protocol 30, the required '
-          'version of this test: muxed contract destinations need protocol 30.',
-        );
-        return;
-      }
-
       final sorobanServer = SorobanServer(_testnetRpcUrl);
       final sdk = StellarSDK.TESTNET;
       final c = await _createContext(sorobanServer, sdk);
@@ -382,58 +298,4 @@ void main() {
       );
     },
   );
-
-  test('protocol gate', () async {
-    final atProtocol30 = _gateServer({
-      'jsonrpc': '2.0',
-      'id': 1,
-      'result': {'id': 'ledger-hash', 'protocolVersion': 30, 'sequence': 1},
-    });
-    expect(await _protocolAtLeast(atProtocol30, _gateRpcUrl, 30), isTrue);
-
-    final atProtocol29 = _gateServer({
-      'jsonrpc': '2.0',
-      'id': 1,
-      'result': {'id': 'ledger-hash', 'protocolVersion': 29, 'sequence': 1},
-    });
-    expect(await _protocolAtLeast(atProtocol29, _gateRpcUrl, 30), isFalse);
-
-    final withoutVersion = _gateServer({
-      'jsonrpc': '2.0',
-      'id': 1,
-      'result': {'id': 'ledger-hash', 'sequence': 1},
-    });
-    await expectLater(
-      () => _protocolAtLeast(withoutVersion, _gateRpcUrl, 30),
-      throwsA(
-        isA<Exception>().having(
-          (e) => e.toString(),
-          'toString',
-          equals(
-            'Exception: The network at https://rpc.invalid/soroban did not '
-            'report a protocol version in its getLatestLedger answer',
-          ),
-        ),
-      ),
-    );
-
-    final rpcError = _gateServer({
-      'jsonrpc': '2.0',
-      'id': 1,
-      'error': {'code': -32600, 'message': 'Invalid request'},
-    });
-    await expectLater(
-      () => _protocolAtLeast(rpcError, _gateRpcUrl, 30),
-      throwsA(
-        isA<Exception>().having(
-          (e) => e.toString(),
-          'toString',
-          equals(
-            'Exception: The network at https://rpc.invalid/soroban returned a '
-            'JSON-RPC error for getLatestLedger: Invalid request',
-          ),
-        ),
-      ),
-    );
-  });
 }

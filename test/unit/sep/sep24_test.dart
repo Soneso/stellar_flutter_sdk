@@ -9,6 +9,9 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
+import '../expectations.dart';
+import '../recording_client.dart';
+
 void main() {
   group('SEP24DepositAsset', () {
     test('fromJson with all fields', () {
@@ -1001,6 +1004,52 @@ void main() {
       expect(response.id, 'deposit-xyz789');
     });
 
+    test(
+      'deposit sends the bank data of a person and an organization',
+      () async {
+        const postDeposit =
+            'POST https://api.example.com/transactions/deposit/interactive';
+        final client = RecordingClient();
+        client.answer(postDeposit, '''
+{
+  "type": "interactive_customer_info_needed",
+  "url": "https://anchor.example.com/deposit/interactive",
+  "id": "deposit-xyz789"
+}''');
+        final service = TransferServerSEP24Service(
+          'https://api.example.com',
+          httpClient: client,
+        );
+
+        final personFields = NaturalPersonKYCFields()
+          ..firstName = 'George'
+          ..financialAccountKYCFields = (FinancialAccountKYCFields()
+            ..bankAccountNumber = 'XX18981288373773');
+        final organizationFields = OrganizationKYCFields()
+          ..name = 'George Ltd.'
+          ..financialAccountKYCFields = (FinancialAccountKYCFields()
+            ..bankAccountNumber = 'YY76253437289616234');
+        final request = SEP24DepositRequest()
+          ..assetCode = 'USD'
+          ..kycFields = (StandardKYCFields()
+            ..naturalPersonKYCFields = personFields
+            ..organizationKYCFields = organizationFields)
+          ..jwt = 'test-jwt';
+        await service.deposit(request);
+
+        expectAuthorizedRequests(client, 'test-jwt', [postDeposit]);
+        final sent = client.requests.single;
+        expect(sent.headers['Content-Type'], startsWith('multipart/form-data'));
+        expect(sent.multipartFields, {
+          'asset_code': 'USD',
+          'first_name': 'George',
+          'bank_account_number': 'XX18981288373773',
+          'organization.name': 'George Ltd.',
+          'organization.bank_account_number': 'YY76253437289616234',
+        });
+      },
+    );
+
     test('deposit throws authentication required exception', () async {
       final mockClient = MockClient((request) async {
         return http.Response(
@@ -1445,6 +1494,8 @@ void main() {
       expect(tx.amountOut, '995.00');
       expect(tx.amountFee, '5.00');
       expect(tx.quoteId, 'quote-456');
+      expect(tx.updatedAt, '2025-10-05T10:00:00Z');
+      expect(tx.completedAt, '2025-10-05T10:30:00Z');
       expect(tx.stellarTransactionId, 'stellar-hash-abc');
       expect(tx.externalTransactionId, 'external-ref-123');
       expect(tx.depositMemo, 'deposit-memo-123');

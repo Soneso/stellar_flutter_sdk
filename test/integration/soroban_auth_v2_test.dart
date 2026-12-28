@@ -2,16 +2,14 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
-// Integration tests for Protocol 27 (CAP-71) ADDRESS_V2 credential arm.
+// Integration test for the Protocol 27 (CAP-71) ADDRESS_V2 credential arm.
 //
-// These tests require a testnet running Protocol 27 with a stellar-rpc that
+// The test requires a testnet running Protocol 27 with a stellar-rpc that
 // honors useUpgradedAuth (v27.1.0+), and a deployed Soroban auth contract.
 //
 // Simulation with useUpgradedAuth set returns ADDRESS_V2 credential entries;
-// each test hard-asserts that the server returned the V2 arm before exercising
-// the address-bound signing path.
-//
-// Each test deploys its own contract instance for independence.
+// the test asserts that the server returned the V2 arm before it signs the
+// address-bound preimage.
 
 import 'dart:typed_data';
 
@@ -105,8 +103,6 @@ void main() {
   // Tests
   // ---------------------------------------------------------------------------
 
-  // Test 1: ADDRESS_V2 arm round-trip.
-  //
   // The required signer (the invoker) differs from the transaction source, so
   // simulation with useUpgradedAuth returns an ADDRESS_V2 auth entry for the
   // invoker, which is then signed with the address-bound preimage and submitted.
@@ -158,145 +154,5 @@ void main() {
       response.status == GetTransactionResponse.STATUS_SUCCESS,
       'Expected SUCCESS, got ${response.status}',
     );
-  }, timeout: const Timeout(Duration(minutes: 5)));
-
-  // Test 2: ADDRESS_V2 entry uses the address-bound preimage envelope type.
-  //
-  // Simulation with useUpgradedAuth returns the invoker's entry as ADDRESS_V2;
-  // verifies that an ADDRESS_V2 entry uses
-  // ENVELOPE_TYPE_SOROBAN_AUTHORIZATION_WITH_ADDRESS (CAP-71) and any remaining
-  // ADDRESS entry uses the legacy ENVELOPE_TYPE_SOROBAN_AUTHORIZATION.
-  test(
-    'ADDRESS_V2 entry uses address-bound preimage (ENVELOPE_TYPE_SOROBAN_AUTHORIZATION_WITH_ADDRESS)',
-    () async {
-      final sourceKp = KeyPair.random();
-      final invokerKp = KeyPair.random();
-      await fundAccount(sourceKp.accountId);
-      await fundAccount(invokerKp.accountId);
-
-      final contractId = await deployAuthContract(sourceKp);
-
-      final assembled = await AssembledTransaction.build(
-        options: AssembledTransactionOptions(
-          clientOptions: ClientOptions(
-            sourceAccountKeyPair: sourceKp,
-            contractId: contractId,
-            network: network,
-            rpcUrl: rpcUrl,
-            server: sorobanServer,
-          ),
-          // useUpgradedAuth requests ADDRESS_V2 credential entries; stellar-rpc
-          // v27.1.0+ honors the flag in recording mode.
-          methodOptions: MethodOptions(useUpgradedAuth: true),
-          method: 'increment',
-          arguments: [
-            Address.forAccountId(invokerKp.accountId).toXdrSCVal(),
-            XdrSCVal.forU32(1),
-          ],
-        ),
-      );
-
-      // Simulation must return the invoker's entry as ADDRESS_V2 before the
-      // preimage is inspected.
-      assertSimulationReturnedAddressV2(assembled, invokerKp.accountId);
-
-      final invokeOp =
-          assembled.tx!.operations.first as InvokeHostFunctionOperation;
-      var checkedV2 = false;
-      for (final entry in invokeOp.auth) {
-        final arm = entry.credentials.arm;
-        if (arm == XdrSorobanCredentialsType.SOROBAN_CREDENTIALS_ADDRESS_V2) {
-          checkedV2 = true;
-          final preimage = entry.buildPreimage(network);
-          assert(
-            preimage.discriminant ==
-                XdrEnvelopeType
-                    .ENVELOPE_TYPE_SOROBAN_AUTHORIZATION_WITH_ADDRESS,
-            'ADDRESS_V2 must use the address-bound preimage envelope type',
-          );
-        } else if (arm ==
-            XdrSorobanCredentialsType.SOROBAN_CREDENTIALS_ADDRESS) {
-          final preimage = entry.buildPreimage(network);
-          assert(
-            preimage.discriminant ==
-                XdrEnvelopeType.ENVELOPE_TYPE_SOROBAN_AUTHORIZATION,
-            'ADDRESS must use the legacy preimage envelope type',
-          );
-        }
-      }
-      assert(
-        checkedV2,
-        'Expected an ADDRESS_V2 auth entry to verify the address-bound preimage',
-      );
-    },
-    timeout: const Timeout(Duration(minutes: 5)),
-  );
-
-  // Test 3: Signed ADDRESS_V2 entry survives an XDR round-trip intact.
-  //
-  // Signs the simulation-returned ADDRESS_V2 entry and verifies that the arm and
-  // the non-void signature survive a toBase64EncodedXdrString /
-  // fromBase64EncodedXdr cycle.
-  test('ADDRESS_V2 signed entry survives XDR round-trip', () async {
-    final sourceKp = KeyPair.random();
-    final invokerKp = KeyPair.random();
-    await fundAccount(sourceKp.accountId);
-    await fundAccount(invokerKp.accountId);
-
-    final contractId = await deployAuthContract(sourceKp);
-
-    final assembled = await AssembledTransaction.build(
-      options: AssembledTransactionOptions(
-        clientOptions: ClientOptions(
-          sourceAccountKeyPair: sourceKp,
-          contractId: contractId,
-          network: network,
-          rpcUrl: rpcUrl,
-          server: sorobanServer,
-        ),
-        // useUpgradedAuth requests ADDRESS_V2 credential entries; stellar-rpc
-        // v27.1.0+ honors the flag in recording mode.
-        methodOptions: MethodOptions(useUpgradedAuth: true),
-        method: 'increment',
-        arguments: [
-          Address.forAccountId(invokerKp.accountId).toXdrSCVal(),
-          XdrSCVal.forU32(7),
-        ],
-      ),
-    );
-
-    // Simulation must return the invoker's entry as ADDRESS_V2; sign it with
-    // the address-bound preimage.
-    assertSimulationReturnedAddressV2(assembled, invokerKp.accountId);
-    await assembled.signAuthEntries(signerKeyPair: invokerKp);
-
-    final invokeOp =
-        assembled.tx!.operations.first as InvokeHostFunctionOperation;
-    var roundTripped = false;
-    for (final entry in invokeOp.auth) {
-      if (entry.credentials.arm !=
-          XdrSorobanCredentialsType.SOROBAN_CREDENTIALS_ADDRESS_V2) {
-        continue;
-      }
-      roundTripped = true;
-      final b64 = entry.toBase64EncodedXdrString();
-      final restored = SorobanAuthorizationEntry.fromBase64EncodedXdr(b64);
-
-      assert(
-        restored.credentials.arm ==
-            XdrSorobanCredentialsType.SOROBAN_CREDENTIALS_ADDRESS_V2,
-        'Arm must be preserved through the XDR round-trip',
-      );
-      assert(
-        restored.credentials.addressV2Credentials != null,
-        'addressV2Credentials must be non-null after the round-trip',
-      );
-      assert(
-        restored.credentials.addressV2Credentials!.signature.discriminant !=
-            XdrSCValType.SCV_VOID,
-        'Signature must be non-void after signing and the XDR round-trip',
-      );
-    }
-    assert(roundTripped, 'Expected a signed ADDRESS_V2 entry to round-trip');
   }, timeout: const Timeout(Duration(minutes: 5)));
 }

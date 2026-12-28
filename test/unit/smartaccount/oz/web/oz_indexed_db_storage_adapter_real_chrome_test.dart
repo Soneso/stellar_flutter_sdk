@@ -2,11 +2,9 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 //
-// Real-browser integration test for the IndexedDB-backed adapter.
-// Skipped during default CI runs; included in the headless-Chrome web
-// integration suite via the `web-integration` tag.
+// Round trips of the IndexedDB-backed storage adapter against the IndexedDB of
+// the browser. Runs under `flutter test --platform chrome` only.
 
-@Tags(['web-integration'])
 @TestOn('browser')
 library;
 

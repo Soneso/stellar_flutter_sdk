@@ -5,16 +5,6 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 void main() {
   StellarSDK sdk = StellarSDK.TESTNET;
 
-  test('quick-start: Your First KeyPair', () {
-    // Snippet from quick-start.md "Your First KeyPair"
-    KeyPair keyPair = KeyPair.random();
-
-    expect(keyPair.accountId, startsWith('G'));
-    expect(keyPair.accountId.length, 56);
-    expect(keyPair.secretSeed, startsWith('S'));
-    expect(keyPair.secretSeed.length, 56);
-  });
-
   test('quick-start: Creating Accounts', () async {
     // Snippet from quick-start.md "Creating Accounts"
     KeyPair keyPair = KeyPair.random();

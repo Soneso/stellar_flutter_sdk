@@ -31,9 +31,8 @@
 // Soneso relayer proxy and two lookups on the Mercury indexer.
 //
 // The software passkey (_SoftwareP256WebAuthnProvider) signs with
-// pointycastle. Every key is generated at run time and never printed; the
-// `RESULT` lines name the case, the wallet and the transaction hash or the
-// error. Run one case at a time from the repository root, for example:
+// pointycastle. Every key is generated at run time and never printed. Run one
+// case at a time from the repository root, for example:
 // flutter test test/integration/smartaccount/oz/oz_auth_digest_live_test.dart --plain-name 'v080 case A'
 
 import 'dart:convert';
@@ -56,7 +55,6 @@ import '../../../unit/smartaccount/oz/oz_pipeline_fixtures.dart'
         inAscendingKeyOrder,
         indexerAnswer,
         indexerCandidate;
-import 'oz_indexer_probe.dart';
 
 /// An account build with the spending-limit policy its rules use.
 class _AccountBuild {
@@ -149,12 +147,6 @@ void main() {
           ),
           _v080WasmHash,
         );
-        _result(
-          'shared-relayer-deploy',
-          _v080,
-          created.contractId,
-          hash: created.transactionHash,
-        );
       } finally {
         await kit.close();
       }
@@ -226,12 +218,6 @@ void main() {
         );
         expect(kit.isConnected, isTrue);
         expect(kit.contractId, deployed.contractId);
-        _result(
-          'deployer-signer-two-signers-relayer-deploy',
-          _v080,
-          deployed.contractId,
-          hash: deployed.transactionHash,
-        );
       } finally {
         await kit.close();
       }
@@ -478,12 +464,6 @@ Future<void> _caseD(_AccountBuild build) async {
     } catch (e) {
       failure = '$e';
     }
-    _result(
-      'D-over-limit',
-      build,
-      walletId,
-      error: failure ?? 'accepted: $overLimit',
-    );
     expect(
       failure,
       isNotNull,
@@ -633,10 +613,6 @@ Future<void> _caseE(_AccountBuild build) async {
       args: <XdrSCVal>[XdrSCVal.forSymbol('friend')],
     );
     final words = <String?>[for (final word in answer.vec!) word.sym];
-    print(
-      'RESULT case=E-hello build=${build.label} contract=$createdId '
-      'answer=$words',
-    );
     expect(words, <String>[
       'Hello',
       'friend',
@@ -696,15 +672,6 @@ Future<void> _caseF(_SignedWalletEntry signed) async {
     signed.ed25519PublicKey,
   ).verify(contractDigest, signature);
 
-  print(
-    'RESULT case=F build=0.8.0 wallet=${signed.walletId} '
-    'ruleIds=${payload.contextRuleIds} '
-    'signaturePayload=${Util.bytesToHex(local.signaturePayload)} '
-    'contract=${Util.bytesToHex(contractDigest)} '
-    'local=${Util.bytesToHex(local.authDigest)} '
-    'independent=${Util.bytesToHex(independent)} '
-    'signatureVerifies=$signatureVerifies',
-  );
   expect(
     local.authDigest,
     contractDigest,
@@ -740,12 +707,6 @@ Future<void> _smoke() async {
     passkeyWallet = await passkeyKit.walletOperations.createWallet(
       userName: 'Relayer smoke',
       autoSubmit: true,
-    );
-    _result(
-      'smoke-relayer-deploy',
-      _v080,
-      passkeyWallet.contractId,
-      hash: passkeyWallet.transactionHash,
     );
     expect(
       passkeyWallet.transactionHash,
@@ -793,20 +754,13 @@ Future<void> _smoke() async {
   final indexer = OZIndexerClient.forNetwork(_network.networkPassphrase);
   expect(indexer, isNotNull, reason: 'testnet must have a default indexer');
   try {
-    final skipReason = await probeTestnetIndexer();
-    if (skipReason != null) {
-      markTestSkipped(skipReason);
-      return;
-    }
     await _awaitIndexed(
-      'smoke-indexer-address',
       ed25519Wallet,
       () async => (await indexer!.lookupByAddress(
         _ed25519Verifier,
       )).contracts.map((contract) => contract.contractId).toList(),
     );
     await _awaitIndexed(
-      'smoke-indexer-credential',
       passkeyWallet.contractId,
       () async => (await indexer!.lookupByCredentialId(
         passkeyWallet.credentialId,
@@ -826,11 +780,6 @@ Future<void> _smoke() async {
 /// of the relayer's fee bump, from RPC and from Horizon, and an unknown hash
 /// on Horizon reads as unavailable.
 Future<void> _verifiedConnect() async {
-  final skipReason = await probeTestnetIndexer();
-  if (skipReason != null) {
-    markTestSkipped(skipReason);
-    return;
-  }
   final deployer = await _fundedAccount();
   final provider = _SoftwareP256WebAuthnProvider();
   // The spending limit is refused on the Default rule; the threshold policy
@@ -856,12 +805,6 @@ Future<void> _verifiedConnect() async {
       userName: 'Verified connect',
       autoSubmit: true,
       policies: policies,
-    );
-    _result(
-      'verified-create',
-      _v080,
-      created.contractId,
-      hash: created.transactionHash,
     );
     _expectApproved(
       await creating.credentialManager.getCredential(created.credentialId),
@@ -889,7 +832,6 @@ Future<void> _verifiedConnect() async {
       await second.credentialManager.getCredential(created.credentialId),
       created.contractId,
     );
-    _result('verified-connect-prompt', _v080, created.contractId);
   } finally {
     await second.close();
   }
@@ -902,7 +844,6 @@ Future<void> _verifiedConnect() async {
     expect((restored! as OZConnectWalletConnected).restoredFromSession, isTrue);
     expect(provider.authenticateCalls, promptsBefore);
     expect(restoreRpc.getTransactionCalls, 0);
-    _result('verified-restore', _v080, created.contractId);
   } finally {
     await restoring.close();
   }
@@ -915,12 +856,6 @@ Future<void> _verifiedConnect() async {
         options: const OZConnectWalletOptions(prompt: true),
       ),
       throwsA(isA<SmartAccountWalletOwnershipUnverified>()),
-    );
-    _result(
-      'verified-tampered-assertion',
-      _v080,
-      created.contractId,
-      error: 'refused as expected',
     );
   } finally {
     provider.tamperChallenge = false;
@@ -958,11 +893,6 @@ Future<void> _verifiedConnect() async {
           latestLedger: latest,
         );
         expect(birth.birthWasmHash, _v080WasmHash);
-        print(
-          'RESULT case=verified-birth-${horizon ? 'horizon' : 'rpc'}-'
-          '${hash == inner ? 'inner' : 'outer'} wallet=${created.contractId} '
-          'tx=$hash',
-        );
       }
     } finally {
       await kit.close();
@@ -1011,21 +941,12 @@ Future<void> _verifiedConnect() async {
         ),
       ),
     );
-    print(
-      'RESULT case=verified-birth-horizon-unknown wallet=${created.contractId} '
-      'tx=$unknownHash unavailable',
-    );
   } finally {
     await unknownKit.close();
   }
 }
 
 Future<void> _passkeyLifecycle() async {
-  final skipReason = await probeTestnetIndexer();
-  if (skipReason != null) {
-    markTestSkipped(skipReason);
-    return;
-  }
   final deployer = await _fundedAccount();
   final provider = _SoftwareP256WebAuthnProvider();
   OZSmartAccountKit device(OZStorageAdapter storage) => _kit(
@@ -1045,15 +966,8 @@ Future<void> _passkeyLifecycle() async {
       userName: 'Passkey lifecycle',
       autoSubmit: true,
     );
-    _result(
-      'lifecycle-create',
-      _v080,
-      created.contractId,
-      hash: created.transactionHash,
-    );
 
     expect(await first.credentialManager.sync(created.credentialId), isTrue);
-    _result('lifecycle-sync-approved', _v080, created.contractId);
 
     added = await first.signerManager.addNewPasskeySigner(
       contextRuleId: 0,
@@ -1065,12 +979,6 @@ Future<void> _passkeyLifecycle() async {
     );
     _expectApproved(addedRecord, created.contractId);
     expect(addedRecord!.contextRuleId, 0);
-    _result(
-      'lifecycle-add',
-      _v080,
-      created.contractId,
-      hash: added.transactionResult.hash,
-    );
 
     final promptsBefore = provider.authenticateCalls;
     final connected = await first.walletOperations.connectWallet(
@@ -1081,7 +989,6 @@ Future<void> _passkeyLifecycle() async {
       created.contractId,
     );
     expect(provider.authenticateCalls, promptsBefore);
-    _result('lifecycle-connect-added', _v080, created.contractId);
   } finally {
     await first.close();
   }
@@ -1103,7 +1010,6 @@ Future<void> _passkeyLifecycle() async {
       created.credentialId,
     );
     expect(record!.deploymentStatus, OZCredentialDeploymentStatus.pending);
-    _result('lifecycle-sync-unapproved', _v080, created.contractId);
   } finally {
     await unapproved.close();
   }
@@ -1118,7 +1024,6 @@ Future<void> _passkeyLifecycle() async {
     );
     _expectApproved(confirmed, created.contractId);
     expect(confirmed.contextRuleId, 0);
-    _result('lifecycle-confirm', _v080, created.contractId);
 
     final promptsBefore = provider.authenticateCalls;
     final connected = await second.walletOperations.connectWallet(
@@ -1129,7 +1034,6 @@ Future<void> _passkeyLifecycle() async {
       created.contractId,
     );
     expect(provider.authenticateCalls, promptsBefore);
-    _result('lifecycle-connect-confirmed', _v080, created.contractId);
   } finally {
     await second.close();
   }
@@ -1159,10 +1063,6 @@ Future<void> _awaitCandidate(OZCreateWalletResult created) async {
       if (candidate?.incomplete == false &&
           ledger != null &&
           last.indexedThroughLedger >= ledger) {
-        print(
-          'RESULT case=verified-indexed wallet=${created.contractId} '
-          'ledger=$ledger indexedThrough=${last.indexedThroughLedger}',
-        );
         return;
       }
       await Future<void>.delayed(const Duration(seconds: 15));
@@ -1487,7 +1387,6 @@ Future<String> _deployWallet(
           'the deployment $hash of $walletId must succeed, got: '
           '${confirmed.status}',
     );
-    print('RESULT case=deploy build=${build.label} wallet=$walletId tx=$hash');
   } finally {
     server.close();
   }
@@ -1582,7 +1481,6 @@ Future<XdrSCVal> _simulateView(
 /// Polls the indexer until [lookup] lists [contractId], for at most three
 /// minutes.
 Future<void> _awaitIndexed(
-  String caseName,
   String contractId,
   Future<List<String>> Function() lookup,
 ) async {
@@ -1590,18 +1488,10 @@ Future<void> _awaitIndexed(
   for (var attempt = 1; attempt <= 18; attempt++) {
     listed = await lookup();
     if (listed.contains(contractId)) {
-      print(
-        'RESULT case=$caseName wallet=$contractId '
-        'listedAfterAttempts=$attempt count=${listed.length}',
-      );
       return;
     }
     await Future<void>.delayed(const Duration(seconds: 10));
   }
-  print(
-    'RESULT case=$caseName wallet=$contractId error=not listed after 18 '
-    'lookups, count=${listed.length}',
-  );
   fail(
     'the indexer must list $contractId, got ${listed.length} contracts '
     'without it',
@@ -1614,39 +1504,21 @@ String _requireSuccess(
   String walletId,
   OZTransactionResult outcome,
 ) {
-  _result(
-    caseName,
-    build,
-    walletId,
-    hash: outcome.hash,
-    error: outcome.success ? null : outcome.error,
-  );
   expect(
     outcome.success,
     isTrue,
     reason:
-        'case $caseName on ${build.label} must succeed, got: '
-        '${outcome.error}',
+        'case $caseName on ${build.label}, wallet $walletId, must succeed, '
+        'got: ${outcome.error}',
   );
   expect(
     outcome.hash,
     isNotNull,
-    reason: 'case $caseName on ${build.label} must report a transaction hash',
+    reason:
+        'case $caseName on ${build.label}, wallet $walletId, must report a '
+        'transaction hash',
   );
   return outcome.hash!;
-}
-
-void _result(
-  String caseName,
-  _AccountBuild build,
-  String walletId, {
-  String? hash,
-  String? error,
-}) {
-  print(
-    'RESULT case=$caseName build=${build.label} wallet=$walletId '
-    '${error != null ? 'error=$error' : 'tx=$hash'}',
-  );
 }
 
 /// The key whose seed is SHA-256 of [label].

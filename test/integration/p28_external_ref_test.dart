@@ -25,17 +25,6 @@ void main() {
   String executableTag = 'sdk-e2e-v1';
 
   test('external reference lifecycle against a live network', () async {
-    final latestLedger = await sorobanServer.getLatestLedger();
-    final protocolVersion = latestLedger.protocolVersion;
-    if (protocolVersion == null || protocolVersion < 28) {
-      markTestSkipped(
-        'The network at $rpcUrl reports protocol '
-        '${protocolVersion ?? 'unavailable'}; external reference executables '
-        'need protocol 28.',
-      );
-      return;
-    }
-
     final keyPair = KeyPair.random();
     await fundTestAccountAndAwaitVisibility(
       keyPair.accountId,

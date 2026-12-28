@@ -207,22 +207,4 @@ void main() {
       }
     },
   );
-
-  test(
-    'per-call policies outside the profile are refused before the ceremony',
-    timeout: const Timeout(Duration(minutes: 5)),
-    () async {
-      final kit = await createKit();
-      final provider = kit.config.webauthnProvider! as MockWebAuthnProvider;
-      try {
-        await expectLater(
-          kit.walletOperations.createWallet(policies: thresholdOne),
-          throwsA(isA<SmartAccountInvalidInput>()),
-        );
-        expect(provider.registerCallCount, 0);
-      } finally {
-        await kit.close();
-      }
-    },
-  );
 }

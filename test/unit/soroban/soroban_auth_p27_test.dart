@@ -1436,9 +1436,9 @@ void main() {
   });
 
   // -------------------------------------------------------------------------
-  // GROUP: SorobanAuthorizationEntry TxRep round-trip for P27 arms
+  // GROUP: SorobanAuthorizationEntry XDR round-trip for P27 arms
   // -------------------------------------------------------------------------
-  group('SorobanAuthorizationEntry TxRep round-trip (P27 arms)', () {
+  group('SorobanAuthorizationEntry XDR round-trip (P27 arms)', () {
     late KeyPair signer;
     late Address accountAddr;
     late SorobanAuthorizedInvocation rootInvocation;
@@ -1449,7 +1449,7 @@ void main() {
       rootInvocation = _buildHelloInvocation();
     });
 
-    test('ADDRESS_V2 entry TxRep round-trip', () {
+    test('signed ADDRESS_V2 entry XDR round-trip', () {
       final inner = SorobanAddressCredentials(
         accountAddr,
         _kNonce,
@@ -1460,8 +1460,8 @@ void main() {
         SorobanCredentials.forAddressV2(inner),
         rootInvocation,
       );
+      entry.sign(signer, Network.TESTNET);
 
-      // Encode to XDR base64 and decode back
       final b64 = entry.toBase64EncodedXdrString();
       final restored = SorobanAuthorizationEntry.fromBase64EncodedXdr(b64);
 
@@ -1473,6 +1473,24 @@ void main() {
       expect(
         restored.credentials.addressV2Credentials!.signatureExpirationLedger,
         equals(_kExpiration),
+      );
+      expect(restored.toBase64EncodedXdrString(), b64);
+
+      final signature = {
+        for (final field
+            in restored
+                .credentials
+                .addressV2Credentials!
+                .signature
+                .vec!
+                .single
+                .map!)
+          field.key.sym: field.val.bytes!.sCBytes,
+      };
+      expect(signature['public_key'], signer.publicKey);
+      expect(
+        signer.verify(_hexToBytes(_kV2PayloadHex), signature['signature']!),
+        isTrue,
       );
     });
 

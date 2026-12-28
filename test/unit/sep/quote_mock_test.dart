@@ -651,6 +651,29 @@ void main() {
       expect(() => service.info(), throwsA(isA<SEP38BadRequest>()));
     });
 
+    test('handle 500 server error from info endpoint', () async {
+      final mockClient = MockClient((request) async {
+        expect(request.method, 'GET');
+        expect(request.url.path, '/info');
+
+        return http.Response('{"error": "out of order"}', 500);
+      });
+
+      final service = SEP38QuoteService(
+        'https://api.example.com',
+        httpClient: mockClient,
+      );
+
+      await expectLater(
+        service.info(),
+        throwsA(
+          isA<SEP38UnknownResponse>()
+              .having((e) => e.code, 'code', 500)
+              .having((e) => e.body, 'body', '{"error": "out of order"}'),
+        ),
+      );
+    });
+
     test('handle 400 bad request from price endpoint', () async {
       final mockClient = MockClient((request) async {
         return http.Response(

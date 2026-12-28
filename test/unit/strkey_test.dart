@@ -457,6 +457,7 @@ void main() {
     var decoded = StrKey.decodeContractId(contractId);
     assert(asHex == Util.bytesToHex(decoded));
     assert(contractId == StrKey.encodeContractId(Util.hexToBytes(asHex)));
+    expect(StrKey.decodeContractIdHex(contractId), asHex);
     assert(contractId == StrKey.encodeContractIdHex(asHex));
 
     assert(StrKey.isValidContractId(contractId));
@@ -809,6 +810,8 @@ void main() {
         () => StrKey.decodeContractId(liquidityPoolOf32Bytes),
         throwsFormat("Version byte is invalid"),
       );
+      expect(StrKey.isValidPreAuthTx(liquidityPoolOf32Bytes), isFalse);
+      expect(StrKey.isValidSha256Hash(liquidityPoolOf32Bytes), isFalse);
     });
 
     test('refuses a version byte naming no type at all', () {
