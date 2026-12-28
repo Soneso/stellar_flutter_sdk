@@ -1,234 +1,168 @@
-@Timeout(const Duration(seconds: 300))
+@Timeout(Duration(minutes: 3))
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
+import '../integration/horizon_test_support.dart';
+import '../tests_util.dart';
+
+final _sdk = StellarSDK.TESTNET;
+
+/// Matches a request that Horizon refuses with [status], in the code of the
+/// error as well as in its body.
+Matcher _throwsHorizonError(int status) => throwsA(
+  isA<ErrorResponse>()
+      .having((error) => error.code, 'code', status)
+      .having(
+        (error) => (jsonDecode(error.body) as Map)['status'],
+        'status in the body',
+        status,
+      ),
+);
+
 void main() {
-  StellarSDK sdk = StellarSDK.TESTNET;
-
-  // Shared funded accounts for reuse across tests
-  late KeyPair account1;
-  late KeyPair account2;
-  late KeyPair account3;
-
-  setUpAll(() async {
-    account1 = KeyPair.random();
-    account2 = KeyPair.random();
-    account3 = KeyPair.random();
-    await FriendBot.fundTestAccount(account1.accountId);
-    await FriendBot.fundTestAccount(account2.accountId);
-    await FriendBot.fundTestAccount(account3.accountId);
-  });
-
-  test('getting-started: Fund on Testnet', () async {
-    // Snippet from getting-started.md "Fund on Testnet"
-    KeyPair keyPair = KeyPair.random();
-    bool funded = await FriendBot.fundTestAccount(keyPair.accountId);
-
-    expect(funded, true);
-  });
-
-  test(
-    'getting-started: Create Account on Public Network (testnet variant)',
-    () async {
-      // Snippet from getting-started.md "Create Account on Public Network"
-      // Using testnet instead of public for testing
-      KeyPair sourceKeyPair = account1;
-      KeyPair newKeyPair = KeyPair.random();
-
-      AccountResponse sourceAccount = await sdk.accounts.account(
-        sourceKeyPair.accountId,
-      );
-
-      CreateAccountOperation createOp = CreateAccountOperationBuilder(
-        newKeyPair.accountId,
-        "10",
-      ).build();
-
-      Transaction transaction = TransactionBuilder(
-        sourceAccount,
-      ).addOperation(createOp).build();
-
-      transaction.sign(sourceKeyPair, Network.TESTNET);
-      SubmitTransactionResponse response = await sdk.submitTransaction(
-        transaction,
-      );
-
-      expect(response.success, true);
-
-      // Verify new account exists
-      AccountResponse newAccount = await sdk.accounts.account(
-        newKeyPair.accountId,
-      );
-      expect(newAccount.accountId, newKeyPair.accountId);
-    },
-  );
-
-  test('getting-started: Query Account Data', () async {
-    // Snippet from getting-started.md "Query Account Data"
-    String accountId = account2.accountId;
-
-    // Check if account exists
-    bool exists = true;
-    try {
-      await sdk.accounts.account(accountId);
-    } on ErrorResponse catch (e) {
-      if (e.code == 404) exists = false;
-    }
-
-    expect(exists, true);
-
-    AccountResponse account = await sdk.accounts.account(accountId);
-
-    expect(account.sequenceNumber, isNotNull);
-
-    // List balances
-    bool foundNativeBalance = false;
-    for (Balance balance in account.balances) {
-      if (balance.assetType == Asset.TYPE_NATIVE) {
-        foundNativeBalance = true;
-        expect(double.parse(balance.balance), greaterThan(0));
-      }
-    }
-    expect(foundNativeBalance, true);
-
-    // List signers
-    expect(account.signers, isNotEmpty);
-    for (Signer signer in account.signers) {
-      expect(signer.key, isNotNull);
-      expect(signer.weight, isNotNull);
-    }
-  });
-
-  test('getting-started: Signing and Submitting', () async {
-    // Snippet from getting-started.md "Signing and Submitting"
-    KeyPair sourceKeyPair = account2;
-
-    AccountResponse sourceAccount = await sdk.accounts.account(
+  // documentation/getting-started.md, "Create Account on Public Network"
+  // documentation/sdk-usage.md, "Create Account"
+  test('creates an account with a starting balance', () async {
+    final sourceKeyPair = KeyPair.random();
+    await fundTestAccountAndAwaitVisibility(
       sourceKeyPair.accountId,
+      horizon: _sdk,
     );
+    final newKeyPair = KeyPair.random();
 
-    PaymentOperation paymentOp = PaymentOperationBuilder(
-      account3.accountId,
-      Asset.NATIVE,
-      "1",
+    final sourceAccount = await _sdk.accounts.account(sourceKeyPair.accountId);
+    final createOp = CreateAccountOperationBuilder(
+      newKeyPair.accountId,
+      '10',
     ).build();
-
-    Transaction transaction = TransactionBuilder(
+    final transaction = TransactionBuilder(
       sourceAccount,
-    ).addOperation(paymentOp).build();
-
+    ).addOperation(createOp).build();
     transaction.sign(sourceKeyPair, Network.TESTNET);
+    final response = await _sdk.submitTransaction(transaction);
 
-    SubmitTransactionResponse response = await sdk.submitTransaction(
-      transaction,
+    expect(response.success, isTrue);
+    final newAccount = await readIngested(
+      () => _sdk.accounts.account(newKeyPair.accountId),
     );
-
-    expect(response.success, true);
-    expect(response.hash, isNotNull);
+    expect(balanceOf(newAccount, Asset.NATIVE)!.balance, '10.0000000');
   });
 
-  test('getting-started: Complete Payment Example', () async {
-    // Snippet from getting-started.md "Complete Payment Example"
-    KeyPair senderKeyPair = account3;
-    String destination = account1.accountId;
+  // documentation/getting-started.md, "Complete Payment Example",
+  // "Building Operations", "Signing and Submitting", "Query Account Data"
+  test('sends payments and queries the account of the sender', () async {
+    final (senderKeyPair, receiverKeyPair) = await twoFundedKeyPairs(_sdk);
+    final accountId = senderKeyPair.accountId;
+    final destination = receiverKeyPair.accountId;
+    final senderAccount = await _sdk.accounts.account(accountId);
+    final sequenceNumberBefore = senderAccount.sequenceNumber;
 
-    AccountResponse senderAccount = await sdk.accounts.account(
-      senderKeyPair.accountId,
-    );
-
-    PaymentOperation paymentOp = PaymentOperationBuilder(
+    final coffeeOp = PaymentOperationBuilder(
       destination,
       Asset.NATIVE,
-      "100",
+      '100',
     ).build();
-
-    Transaction transaction = TransactionBuilder(
+    final coffeeTransaction = TransactionBuilder(
       senderAccount,
-    ).addOperation(paymentOp).addMemo(Memo.text("Coffee payment")).build();
+    ).addOperation(coffeeOp).addMemo(Memo.text('Coffee payment')).build();
+    coffeeTransaction.sign(senderKeyPair, Network.TESTNET);
+    final coffeeResponse = await _sdk.submitTransaction(coffeeTransaction);
+    expect(coffeeResponse.success, isTrue);
 
+    final paymentOp = PaymentOperationBuilder(
+      destination,
+      Asset.NATIVE,
+      '100.50',
+    ).build();
+    final trustOp = ChangeTrustOperationBuilder(
+      Asset.createNonNativeAsset('USD', destination),
+      ChangeTrustOperationBuilder.MAX_LIMIT,
+    ).build();
+    final transaction = TransactionBuilder(
+      senderAccount,
+    ).addOperation(trustOp).addOperation(paymentOp).build();
     transaction.sign(senderKeyPair, Network.TESTNET);
-    SubmitTransactionResponse response = await sdk.submitTransaction(
-      transaction,
+    final response = await _sdk.submitTransaction(transaction);
+    expect(response.success, isTrue);
+
+    final account = await readIngested(
+      () => _sdk.accounts.account(accountId),
+      ledgerOf: (account) => account.lastModifiedLedger,
+      atLeast: response.ledger!,
     );
+    expect(account.sequenceNumber, sequenceNumberBefore + BigInt.two);
+    // 10000 XLM of Friendbot without both payments and the fee of 100 stroops
+    // for each of the three operations.
+    expect(
+      account.balances.map((balance) => (balance.assetCode, balance.balance)),
+      unorderedEquals([(null, '9799.4999700'), ('USD', '0.0000000')]),
+    );
+    expect(account.signers.map((signer) => (signer.key, signer.weight)), [
+      (accountId, 1),
+    ]);
 
-    expect(response.success, true);
-    expect(response.hash, isNotNull);
-  });
-
-  test('getting-started: Health Check', () async {
-    // Snippet from getting-started.md "Health Check"
-    SorobanServer server = SorobanServer("https://soroban-testnet.stellar.org");
-
-    GetHealthResponse health = await server.getHealth();
-
-    expect(health.status, GetHealthResponse.HEALTHY);
-    expect(health.latestLedger, isNotNull);
-    expect(health.oldestLedger, isNotNull);
-  });
-
-  test('getting-started: Latest Ledger Info', () async {
-    // Snippet from getting-started.md "Latest Ledger Info"
-    SorobanServer server = SorobanServer("https://soroban-testnet.stellar.org");
-
-    GetLatestLedgerResponse ledger = await server.getLatestLedger();
-
-    expect(ledger.sequence, isNotNull);
-    expect(ledger.protocolVersion, isNotNull);
-    expect(ledger.sequence, greaterThan(0));
-  });
-
-  test('getting-started: Horizon Request Errors', () async {
-    // Snippet from getting-started.md "Horizon Request Errors"
-    try {
-      await sdk.accounts.account("GINVALIDACCOUNTID");
-      fail("Should have thrown");
-    } on ErrorResponse catch (e) {
-      expect(e.code, 400);
-      expect(e.body, isNotNull);
+    final coffee = await _sdk.transactions.transaction(coffeeResponse.hash!);
+    expect((coffee.memo as MemoText).text, 'Coffee payment');
+    for (final (hash, amount) in [
+      (coffeeResponse.hash!, '100.0000000'),
+      (response.hash!, '100.5000000'),
+    ]) {
+      final payments = await _sdk.payments.forTransaction(hash).execute();
+      final payment = payments.records.single as PaymentOperationResponse;
+      expect((payment.amount, payment.to), (amount, destination));
     }
   });
 
-  test('getting-started: Transaction Failures', () async {
-    // Snippet from getting-started.md "Transaction Failures"
-    // Intentionally create a failing transaction (bad destination)
-    KeyPair senderKeyPair = account1;
-    AccountResponse senderAccount = await sdk.accounts.account(
-      senderKeyPair.accountId,
-    );
+  // documentation/getting-started.md, "Health Check", "Latest Ledger Info"
+  // documentation/sdk-usage.md, "Soroban RPC Server"
+  test('asks the RPC server for its health and latest ledger', () async {
+    final server = SorobanServer('https://soroban-testnet.stellar.org');
 
-    // Send to a non-existent account to trigger op_no_destination
-    KeyPair nonExistent = KeyPair.random();
-    PaymentOperation paymentOp = PaymentOperationBuilder(
-      nonExistent.accountId,
-      Asset.NATIVE,
-      "1",
-    ).build();
+    final health = await server.getHealth();
+    expect(health.status, GetHealthResponse.HEALTHY);
+    expect(health.oldestLedger, greaterThan(0));
+    expect(health.latestLedger, greaterThan(health.oldestLedger!));
 
-    Transaction transaction = TransactionBuilder(
-      senderAccount,
-    ).addOperation(paymentOp).build();
-
-    transaction.sign(senderKeyPair, Network.TESTNET);
-    SubmitTransactionResponse response = await sdk.submitTransaction(
-      transaction,
-    );
-
-    expect(response.success, false);
-
-    String? txCode = response.extras?.resultCodes?.transactionResultCode;
-    List<String?>? opCodes =
-        response.extras?.resultCodes?.operationsResultCodes;
-
-    expect(txCode, isNotNull);
-    expect(opCodes, isNotNull);
-    expect(opCodes!.first, "op_no_destination");
+    final ledger = await server.getLatestLedger();
+    final network = await server.getNetwork();
+    expect(ledger.sequence, greaterThan(health.oldestLedger!));
+    expect(ledger.protocolVersion, network.protocolVersion);
   });
 
-  test('getting-started: Best Practices - Fee Stats', () async {
-    // Snippet from getting-started.md "Best Practices - Set appropriate fees"
-    FeeStatsResponse feeStats = await sdk.feeStats.execute();
-    String recommendedFee = feeStats.lastLedgerBaseFee;
+  // documentation/getting-started.md, "Horizon Request Errors",
+  // "Transaction Failures"
+  // documentation/sdk-usage.md, "Horizon HTTP Errors",
+  // "Handling Submission Errors"
+  test('reports refused requests and failed transactions', () async {
+    await expectLater(
+      _sdk.accounts.account('GINVALIDACCOUNTID'),
+      _throwsHorizonError(400),
+    );
+    await expectLater(
+      _sdk.accounts.account(KeyPair.random().accountId),
+      _throwsHorizonError(404),
+    );
 
-    expect(int.parse(recommendedFee), greaterThan(0));
+    final (senderKeyPair, receiverKeyPair) = await twoFundedKeyPairs(_sdk);
+    // Friendbot starts an account with 10000 XLM.
+    final transaction =
+        TransactionBuilder(await _sdk.accounts.account(senderKeyPair.accountId))
+            .addOperation(
+              PaymentOperationBuilder(
+                receiverKeyPair.accountId,
+                Asset.NATIVE,
+                '10001',
+              ).build(),
+            )
+            .build();
+    transaction.sign(senderKeyPair, Network.TESTNET);
+    final response = await _sdk.submitTransaction(transaction);
+
+    expect(response.success, isFalse);
+    final resultCodes = response.extras?.resultCodes;
+    expect(resultCodes?.transactionResultCode, 'tx_failed');
+    expect(resultCodes?.operationsResultCodes, ['op_underfunded']);
   });
 }

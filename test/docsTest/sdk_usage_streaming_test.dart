@@ -1,198 +1,177 @@
-@Timeout(const Duration(seconds: 600))
+@Timeout(Duration(minutes: 6))
 import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
+import '../integration/horizon_test_support.dart';
+
+final _sdk = StellarSDK.TESTNET;
+
+/// How long a test waits for what a stream has to deliver.
+const _streamLimit = Duration(seconds: 60);
+
+/// The first event of [stream], whose subscription ends with it.
+Future<T> _firstOf<T>(Stream<T> stream) => stream.timeout(_streamLimit).first;
+
 void main() {
-  StellarSDK sdk = StellarSDK.TESTNET;
+  // documentation/sdk-usage.md, "Stream Payments", "Stream Transactions",
+  // "Stream Operations", "Stream Effects"
+  test('streams what a payment does to an account', () async {
+    final (senderKeyPair, receiverKeyPair) = await twoFundedKeyPairs(_sdk);
+    final senderId = senderKeyPair.accountId;
+    final receiverId = receiverKeyPair.accountId;
+    final senderAccount = await _sdk.accounts.account(senderId);
 
-  // Shared accounts funded in setUpAll
-  late KeyPair account1;
-  late KeyPair account2;
+    // Each stream starts after the last record of the account's creation, so it
+    // does not matter whether it opens before the payment.
+    const newestFirst = RequestBuilderOrder.DESC;
+    final (
+      lastPayments,
+      lastTransactions,
+      lastOperations,
+      lastEffects,
+    ) = await (
+      _sdk.payments.forAccount(receiverId).order(newestFirst).execute(),
+      _sdk.transactions.forAccount(receiverId).order(newestFirst).execute(),
+      _sdk.operations.forAccount(receiverId).order(newestFirst).execute(),
+      _sdk.effects.forAccount(receiverId).order(newestFirst).execute(),
+    ).wait;
+    final (submitted, payment, transaction, operation, effect) = await (
+      submit(
+        _sdk,
+        [PaymentOperationBuilder(receiverId, Asset.NATIVE, '10').build()],
+        source: senderAccount,
+        signers: [senderKeyPair],
+      ),
+      _firstOf(
+        _sdk.payments
+            .forAccount(receiverId)
+            .cursor(lastPayments.records.first.pagingToken)
+            .stream(),
+      ),
+      _firstOf(
+        _sdk.transactions
+            .forAccount(receiverId)
+            .cursor(lastTransactions.records.first.pagingToken)
+            .stream(),
+      ),
+      _firstOf(
+        _sdk.operations
+            .forAccount(receiverId)
+            .cursor(lastOperations.records.first.pagingToken)
+            .stream(),
+      ),
+      _firstOf(
+        _sdk.effects
+            .forAccount(receiverId)
+            .cursor(lastEffects.records.first.pagingToken)
+            .stream(),
+      ),
+    ).wait;
 
-  setUpAll(() async {
-    account1 = KeyPair.random();
-    account2 = KeyPair.random();
-    await FriendBot.fundTestAccount(account1.accountId);
-    await FriendBot.fundTestAccount(account2.accountId);
+    payment as PaymentOperationResponse;
+    expect(payment.transactionHash, submitted.hash);
+    expect((payment.amount, payment.from), ('10.0000000', senderId));
+    expect(transaction.hash, submitted.hash);
+    expect(transaction.operationCount, 1);
+    expect(operation.id, payment.id);
+    expect(operation.type, 'payment');
+    effect as AccountCreditedEffectResponse;
+    expect((effect.account, effect.amount), (receiverId, '10.0000000'));
   });
 
-  test('sdk-usage: Stream Payments', () async {
-    // Set up stream before sending payment
-    Completer<OperationResponse> completer = Completer();
+  // documentation/sdk-usage.md, "Stream Ledgers"
+  test('streams each ledger after the last known one', () async {
+    final newest = await _sdk.ledgers
+        .order(RequestBuilderOrder.DESC)
+        .limit(1)
+        .execute();
+    final known = newest.records.single;
 
-    StreamSubscription<OperationResponse> subscription = sdk.payments
-        .forAccount(account2.accountId)
-        .cursor("now")
+    final [first, second] = await _sdk.ledgers
+        .cursor(known.pagingToken)
         .stream()
-        .listen((OperationResponse payment) {
-          if (!completer.isCompleted) {
-            completer.complete(payment);
-          }
-        });
+        .timeout(_streamLimit)
+        .take(2)
+        .toList();
 
-    // Small delay to ensure stream is established
-    await Future.delayed(Duration(seconds: 2));
+    expect(first.sequence, known.sequence + 1);
+    expect(first.prevHash, known.hash);
+    expect(second.sequence, first.sequence + 1);
+    expect(second.prevHash, first.hash);
+  });
 
-    // Send a payment to trigger the stream
-    AccountResponse sender = await sdk.accounts.account(account1.accountId);
-    Transaction tx = TransactionBuilder(sender)
-        .addOperation(
-          PaymentOperationBuilder(
-            account2.accountId,
+  // documentation/sdk-usage.md, "Stream Trades", "Stream Order Book",
+  // "Stream Offers"
+  test('streams the offer, the order book and the trade of a market', () async {
+    final (makerKeyPair, issuerKeyPair) = await twoFundedKeyPairs(_sdk);
+    final makerId = makerKeyPair.accountId;
+    final issuerId = issuerKeyPair.accountId;
+    final makerAccount = await _sdk.accounts.account(makerId);
+    final usdAsset = Asset.createNonNativeAsset('USD', issuerId);
+
+    // The order book sends a state and repeats it when the connection is opened
+    // again, so only changes count.
+    final bookSizes = StreamIterator(
+      _sdk.orderBook
+          .sellingAsset(Asset.NATIVE)
+          .buyingAsset(usdAsset)
+          .stream()
+          .map((book) => (bids: book.bids.length, asks: book.asks.length))
+          .distinct(),
+    );
+    addTearDown(bookSizes.cancel);
+    expect(await bookSizes.moveNext().timeout(_streamLimit), isTrue);
+    expect(bookSizes.current, (bids: 0, asks: 0));
+
+    // Horizon turns the cursor "now" into an ID of the transaction order.
+    // Offers are counted separately, so with that cursor their stream stays
+    // silent.
+    final (_, offer) = await (
+      submit(
+        _sdk,
+        [
+          ChangeTrustOperationBuilder(usdAsset, '10000').build(),
+          ManageSellOfferOperationBuilder(
             Asset.NATIVE,
-            "1",
+            usdAsset,
+            '100',
+            '0.20',
           ).build(),
-        )
-        .build();
-    tx.sign(account1, Network.TESTNET);
-    await sdk.submitTransaction(tx);
+        ],
+        source: makerAccount,
+        signers: [makerKeyPair],
+      ),
+      _firstOf(_sdk.offers.forAccount(makerId).stream()),
+    ).wait;
+    expect((offer.amount, offer.price), ('100.0000000', '0.2000000'));
+    expect(await bookSizes.moveNext().timeout(_streamLimit), isTrue);
+    expect(bookSizes.current, (bids: 0, asks: 1));
 
-    // Wait for stream event (with timeout)
-    OperationResponse event = await completer.future.timeout(
-      Duration(seconds: 30),
-    );
-
-    expect(event, isNotNull);
-    if (event is PaymentOperationResponse) {
-      expect(event.amount, "1.0000000");
-    }
-
-    await subscription.cancel();
-  });
-
-  test('sdk-usage: Stream Transactions', () async {
-    Completer<TransactionResponse> completer = Completer();
-
-    StreamSubscription<TransactionResponse> subscription = sdk.transactions
-        .forAccount(account1.accountId)
-        .cursor("now")
-        .stream()
-        .listen((TransactionResponse tx) {
-          if (!completer.isCompleted) {
-            completer.complete(tx);
-          }
-        });
-
-    await Future.delayed(Duration(seconds: 2));
-
-    // Send a transaction to trigger the stream
-    AccountResponse account = await sdk.accounts.account(account1.accountId);
-    Transaction tx = TransactionBuilder(account)
-        .addOperation(
-          PaymentOperationBuilder(
-            account2.accountId,
+    final (fill, trade) = await (
+      submit(
+        _sdk,
+        [
+          ManageSellOfferOperationBuilder(
+            usdAsset,
             Asset.NATIVE,
-            "1",
-          ).build(),
-        )
-        .build();
-    tx.sign(account1, Network.TESTNET);
-    await sdk.submitTransaction(tx);
-
-    TransactionResponse event = await completer.future.timeout(
-      Duration(seconds: 30),
-    );
-
-    expect(event.hash, isNotNull);
-    expect(event.operationCount, 1);
-
-    await subscription.cancel();
-  });
-
-  test('sdk-usage: Stream Ledgers', () async {
-    Completer<LedgerResponse> completer = Completer();
-
-    StreamSubscription<LedgerResponse> subscription = sdk.ledgers
-        .cursor("now")
-        .stream()
-        .listen((LedgerResponse ledger) {
-          if (!completer.isCompleted) {
-            completer.complete(ledger);
-          }
-        });
-
-    // Wait for next ledger close (typically ~5-6 seconds on testnet)
-    LedgerResponse event = await completer.future.timeout(
-      Duration(seconds: 30),
-    );
-
-    expect(event.sequence, greaterThan(0));
-
-    await subscription.cancel();
-  });
-
-  test('sdk-usage: Stream Effects', () async {
-    Completer<EffectResponse> completer = Completer();
-
-    StreamSubscription<EffectResponse> subscription = sdk.effects
-        .forAccount(account1.accountId)
-        .cursor("now")
-        .stream()
-        .listen((EffectResponse effect) {
-          if (!completer.isCompleted) {
-            completer.complete(effect);
-          }
-        });
-
-    await Future.delayed(Duration(seconds: 2));
-
-    // Send a payment to generate effects
-    AccountResponse account = await sdk.accounts.account(account1.accountId);
-    Transaction tx = TransactionBuilder(account)
-        .addOperation(
-          PaymentOperationBuilder(
-            account2.accountId,
-            Asset.NATIVE,
-            "1",
-          ).build(),
-        )
-        .build();
-    tx.sign(account1, Network.TESTNET);
-    await sdk.submitTransaction(tx);
-
-    EffectResponse event = await completer.future.timeout(
-      Duration(seconds: 30),
-    );
-    expect(event.type, isNotNull);
-
-    await subscription.cancel();
-  });
-
-  test('sdk-usage: Stream Operations', () async {
-    Completer<OperationResponse> completer = Completer();
-
-    StreamSubscription<OperationResponse> subscription = sdk.operations
-        .forAccount(account1.accountId)
-        .cursor("now")
-        .stream()
-        .listen((OperationResponse op) {
-          if (!completer.isCompleted) {
-            completer.complete(op);
-          }
-        });
-
-    await Future.delayed(Duration(seconds: 2));
-
-    // Send a payment to generate operations
-    AccountResponse account = await sdk.accounts.account(account1.accountId);
-    Transaction tx = TransactionBuilder(account)
-        .addOperation(
-          PaymentOperationBuilder(
-            account2.accountId,
-            Asset.NATIVE,
-            "1",
-          ).build(),
-        )
-        .build();
-    tx.sign(account1, Network.TESTNET);
-    await sdk.submitTransaction(tx);
-
-    OperationResponse event = await completer.future.timeout(
-      Duration(seconds: 30),
-    );
-    expect(event.type, isNotNull);
-
-    await subscription.cancel();
+            '20',
+            '5',
+          ).setSourceAccount(issuerId).build(),
+        ],
+        source: makerAccount,
+        signers: [makerKeyPair, issuerKeyPair],
+      ),
+      _firstOf(_sdk.trades.forAccount(makerId).stream()),
+    ).wait;
+    // The ID of a trade is the ID of its operation, here the first one of the
+    // transaction, with its position in the operation from 0 on.
+    expect(trade.id, '${BigInt.parse(fill.pagingToken) + BigInt.one}-0');
+    // Horizon decides which side of the trade is the base.
+    expect([
+      trade.baseAmount,
+      trade.counterAmount,
+    ], unorderedEquals(['100.0000000', '20.0000000']));
   });
 }
