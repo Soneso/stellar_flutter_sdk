@@ -1,1501 +1,780 @@
+@Timeout(Duration(minutes: 5))
 import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
-import '../tests_util.dart';
+
+import 'horizon_test_support.dart';
+import 'soroban_test_support.dart';
+
+// These tests build the transactions with Soroban operations themselves. The
+// contract client only deploys the events contract.
+
+final _server = SorobanServer(testnetRpcUrl);
+final _sdk = StellarSDK.TESTNET;
+
+// Transactions
+
+Future<Transaction> _buildCall(
+  HostFunction function, {
+  required KeyPair source,
+}) => buildTransaction(
+  _server,
+  InvokeHostFuncOpBuilder(function).build(),
+  source: source,
+);
+
+typedef _Upload = ({String wasmId, XdrLedgerKey codeKey, int ledger});
+
+/// Uploads code the network does not have. The network limits how far a
+/// lifetime can grow, so code that other runs share could already be at the
+/// limit.
+Future<_Upload> _uploadNewCode(KeyPair source) async {
+  final wasm = await newContractWasm('soroban_hello_world_contract');
+  final uploaded = await simulateAndSend(
+    _server,
+    UploadContractWasmHostFunction(wasm),
+    source: source,
+  );
+  final wasmId = uploaded.getWasmId()!;
+  return (
+    wasmId: wasmId,
+    codeKey: XdrLedgerKey.forContractCode(Util.hexToBytes(wasmId)),
+    ledger: uploaded.ledger!,
+  );
+}
+
+/// What a contract function without arguments returns in a simulation.
+Future<XdrSCVal> _simulatedValue(
+  String functionName, {
+  required String contractId,
+  required KeyPair source,
+}) async {
+  final transaction = await _buildCall(
+    InvokeContractHostFunction(contractId, functionName),
+    source: source,
+  );
+  final simulation = await simulate(
+    _server,
+    SimulateTransactionRequest(transaction),
+  );
+  return simulation.results!.single.resultValue!;
+}
+
+/// Transaction data that names only the footprint. The simulation fills in
+/// resources and fee.
+XdrSorobanTransactionData _transactionData({
+  List<XdrLedgerKey> readOnly = const [],
+  List<XdrLedgerKey> readWrite = const [],
+}) => XdrSorobanTransactionData(
+  XdrSorobanTransactionDataExt(0),
+  XdrSorobanResources(
+    XdrLedgerFootprint(readOnly, readWrite),
+    XdrUint32(0),
+    XdrUint32(0),
+    XdrUint32(0),
+  ),
+  XdrInt64(BigInt.zero),
+);
+
+// Reads
+
+/// The network hashes the XDR bytes of a value with SHA-256.
+Uint8List _xdrHash(String base64Xdr) => Util.hash(base64Decode(base64Xdr));
+
+XdrLedgerKey _instanceKey(String contractId) => XdrLedgerKey.forContractData(
+  XdrSCAddress.forContractId(contractId),
+  XdrSCVal.forLedgerKeyContractInstance(),
+  XdrContractDataDurability.PERSISTENT,
+);
+
+/// The last ledgers of the given entries, and the ledger of the answer.
+Future<({List<int> liveUntil, int latestLedger})> _lifetimes(
+  List<XdrLedgerKey> keys, {
+  required int asOf,
+}) async {
+  final response = await ledgerEntries(_server, keys, asOf: asOf);
+  expect(response.entries, hasLength(keys.length));
+  return (
+    liveUntil: [
+      for (final entry in response.entries!) entry.liveUntilLedgerSeq!,
+    ],
+    latestLedger: response.latestLedger!,
+  );
+}
+
+/// Checks the code entry and the instance entry of a contract that was not
+/// called yet.
+Future<void> _expectLedgerEntries({
+  required String contractId,
+  required Uint8List wasm,
+  required Footprint footprint,
+  required int uploadLedger,
+  required int creationLedger,
+}) async {
+  final codeKey = footprint.getContractCodeXdrLedgerKey()!;
+  final instanceKey = footprint.getContractDataXdrLedgerKey()!;
+  final response = await ledgerEntries(_server, [
+    codeKey,
+    instanceKey,
+  ], asOf: creationLedger);
+  final [code, instance] = response.entries!;
+
+  expect(code.key, footprint.getContractCodeLedgerKey());
+  expect(code.lastModifiedLedgerSeq, uploadLedger);
+  expect(code.ledgerEntryDataXdr.contractCode!.code, wasm);
+
+  expect(instance.key, footprint.getContractDataLedgerKey());
+  expect(instance.key, _instanceKey(contractId).toBase64EncodedXdrString());
+  expect(instance.lastModifiedLedgerSeq, creationLedger);
+  // The extension of a ledger entry that is not sponsored is the union arm 0
+  // without a value.
+  expect(instance.ext, 'AAAAAA==');
+  final executable =
+      instance.ledgerEntryDataXdr.contractData!.val.instance!.executable;
+  expect(executable.type, XdrContractExecutableType.CONTRACT_EXECUTABLE_WASM);
+  expect(executable.wasmHash!.hash, Util.hash(wasm));
+
+  final contractData = (await _server.getContractData(
+    contractId,
+    XdrSCVal.forLedgerKeyContractInstance(),
+    XdrContractDataDurability.PERSISTENT,
+  ))!;
+  expect(contractData.key, instance.key);
+  expect(contractData.xdr, instance.xdr);
+  expect(contractData.lastModifiedLedgerSeq, instance.lastModifiedLedgerSeq);
+  expect(contractData.liveUntilLedgerSeq, instance.liveUntilLedgerSeq);
+  expect(contractData.ext, instance.ext);
+}
+
+/// Finds a transaction in the pages of `getTransactions` that start at its
+/// ledger. A page holds at most 200 transactions, and a ledger can hold more.
+Future<TransactionInfo> _transactionInfo(
+  GetTransactionResponse response,
+) async {
+  const pageSize = 200;
+  final ledger = response.ledger!;
+  var request = GetTransactionsRequest(
+    startLedger: ledger,
+    paginationOptions: PaginationOptions(limit: pageSize),
+  );
+  while (true) {
+    final page = answered(await _server.getTransactions(request));
+    final transactions = page.transactions!;
+    for (final transaction in transactions) {
+      if (transaction.txHash == response.txHash) {
+        return transaction;
+      }
+    }
+    // A page that is not full or whose last transaction is in a later ledger
+    // holds the end of this ledger.
+    if (transactions.length < pageSize || transactions.last.ledger != ledger) {
+      fail('getTransactions does not list the transaction in ledger $ledger');
+    }
+    request = GetTransactionsRequest(
+      paginationOptions: PaginationOptions(
+        cursor: page.cursor,
+        limit: pageSize,
+      ),
+    );
+  }
+}
+
+/// The transaction meta without its diagnostic events. They hold the execution
+/// time that each node measures itself, so they differ between RPC instances.
+String _metaWithoutDiagnostics(String metaXdr) {
+  final meta = XdrTransactionMeta.fromBase64EncodedXdrString(metaXdr);
+  meta.v4!.diagnosticEvents = [];
+  return meta.toBase64EncodedXdrString();
+}
+
+/// The only operation of a transaction as Horizon shows it, after a check of
+/// the envelope that Horizon holds.
+Future<T> _horizonOperation<T extends OperationResponse>(
+  GetTransactionResponse response,
+) async {
+  final hash = response.txHash!;
+  final transaction = await readIngested(
+    () => _sdk.transactions.transaction(hash),
+  );
+  expect(transaction.operationCount, 1);
+  expect(transaction.envelopeXdr, response.envelopeXdr);
+  final operations = await _sdk.operations.forTransaction(hash).execute();
+  return operations.records.single as T;
+}
+
+void _expectCounterEvent(
+  GetEventsResponse page, {
+  required GetTransactionResponse invocation,
+  required String contractId,
+  required List<String> topics,
+  required int counter,
+}) {
+  final event = page.events!.single;
+  expect(event.txHash, invocation.txHash);
+  expect(event.ledger, invocation.ledger);
+  expect(event.type, 'contract');
+  expect(event.contractId, contractId);
+  expect(event.topic, topics);
+  expect(event.value, XdrSCVal.forU32(counter).toBase64EncodedXdrString());
+}
 
 void main() {
-  String testOn = 'testnet'; //'futurenet';
+  test('the RPC describes itself and its network', () async {
+    final health = answered(await _server.getHealth());
+    expect(health.status, GetHealthResponse.HEALTHY);
+    expect(health.ledgerRetentionWindow, isPositive);
+    expect(health.latestLedger, greaterThan(health.oldestLedger!));
+    expect(
+      int.parse(health.latestLedgerCloseTime!),
+      greaterThan(int.parse(health.oldestLedgerCloseTime!)),
+    );
 
-  SorobanServer sorobanServer = testOn == 'testnet'
-      ? SorobanServer("https://soroban-testnet.stellar.org")
-      : SorobanServer("https://rpc-futurenet.stellar.org");
+    final network = answered(await _server.getNetwork());
+    expect(network.passphrase, 'Test SDF Network ; September 2015');
+    expect(network.friendbotUrl, 'https://friendbot.stellar.org/');
+    expect(network.protocolVersion, greaterThanOrEqualTo(30));
+    final versionInfo = answered(await _server.getVersionInfo());
+    expect(versionInfo.protocolVersion, network.protocolVersion);
+    expect(versionInfo.version, isNotEmpty);
+    expect(versionInfo.commitHash, isNotEmpty);
+    expect(versionInfo.buildTimeStamp, isNotEmpty);
+    expect(versionInfo.captiveCoreVersion, isNotEmpty);
 
-  StellarSDK sdk = testOn == 'testnet'
-      ? StellarSDK.TESTNET
-      : StellarSDK.FUTURENET;
-
-  Network network = testOn == 'testnet' ? Network.TESTNET : Network.FUTURENET;
-
-  KeyPair keyPairA = KeyPair.random();
-  String accountAId = keyPairA.accountId;
-  KeyPair keyPairB = KeyPair.random();
-  String accountBId = keyPairB.accountId;
-  Asset assetFsdk = AssetTypeCreditAlphaNum4("Fsdk", accountBId);
-
-  String helloContractPath = "test/wasm/soroban_hello_world_contract.wasm";
-  String? helloContractWasmId;
-  String? helloContractId;
-  Footprint? helloContractCreateFootprint;
-
-  String eventsContractPath = "test/wasm/soroban_events_contract.wasm";
-
-  Uint8List? helloContractCode;
-
-  setUp(() async {
-    sorobanServer.enableLogging = true;
-    try {
-      await sdk.accounts.account(accountAId);
-    } catch (e) {
-      await fundTestAccountAndAwaitVisibility(
-        accountAId,
-        rpc: sorobanServer,
-        horizon: sdk,
-        useFuturenet: testOn != 'testnet',
+    final feeStats = answered(await _server.getFeeStats());
+    expect(feeStats.latestLedger, isPositive);
+    for (final fees in [
+      feeStats.sorobanInclusionFee!,
+      feeStats.inclusionFee!,
+    ]) {
+      // Percentiles ascend, and the most frequent fee is within their range.
+      final ascending = [
+        fees.min,
+        fees.p10,
+        fees.p20,
+        fees.p30,
+        fees.p40,
+        fees.p50,
+        fees.p60,
+        fees.p70,
+        fees.p80,
+        fees.p90,
+        fees.p99,
+        fees.max,
+      ].map(int.parse).toList();
+      expect(ascending, [...ascending]..sort());
+      expect(
+        int.parse(fees.mode),
+        inInclusiveRange(ascending.first, ascending.last),
       );
+      expect(int.parse(fees.transactionCount), isNonNegative);
+      expect(fees.ledgerCount, isPositive);
     }
+
+    final latestLedger = answered(await _server.getLatestLedger());
+    expect(latestLedger.protocolVersion, network.protocolVersion);
+    final headerXdr = latestLedger.headerXdr!;
+    expect(latestLedger.id, Util.bytesToHex(_xdrHash(headerXdr)));
+    final header = XdrLedgerHeader.fromBase64EncodedXdrString(headerXdr);
+    expect(header.toBase64EncodedXdrString(), headerXdr);
+    expect(header.ledgerSeq.uint32, latestLedger.sequence);
+    expect(header.ledgerVersion.uint32, latestLedger.protocolVersion);
+    expect(
+      header.scpValue.closeTime.uint64,
+      BigInt.from(latestLedger.closeTime!),
+    );
+    final metadata = XdrLedgerCloseMeta.fromBase64EncodedXdrString(
+      latestLedger.metadataXdr!,
+    );
+    expect(metadata.toBase64EncodedXdrString(), latestLedger.metadataXdr);
   });
 
-  // poll until success or error
-  Future<GetTransactionResponse> pollStatus(String transactionId) async {
-    var status = GetTransactionResponse.STATUS_NOT_FOUND;
-    GetTransactionResponse? transactionResponse;
-    while (status == GetTransactionResponse.STATUS_NOT_FOUND) {
-      await Future.delayed(const Duration(seconds: 3), () {});
-      transactionResponse = await sorobanServer.getTransaction(transactionId);
-      assert(transactionResponse.error == null);
-      status = transactionResponse.status!;
-      if (status == GetTransactionResponse.STATUS_FAILED) {
-        assert(transactionResponse.resultXdr != null);
-        assert(false);
-      } else if (status == GetTransactionResponse.STATUS_SUCCESS) {
-        assert(transactionResponse.resultXdr != null);
+  test('transactions are read page by page', () async {
+    // Ten ledgers of testnet hold far more than the four transactions of the
+    // pages.
+    final startLedger = await latestLedgerSequence(_server) - 10;
+    Future<GetTransactionsResponse> read({
+      int? startLedger,
+      String? cursor,
+      required int limit,
+    }) async => answered(
+      await _server.getTransactions(
+        GetTransactionsRequest(
+          startLedger: startLedger,
+          paginationOptions: PaginationOptions(cursor: cursor, limit: limit),
+        ),
+      ),
+    );
+    final firstPage = await read(startLedger: startLedger, limit: 2);
+    final secondPage = await read(cursor: firstPage.cursor!, limit: 2);
+    final together = await read(startLedger: startLedger, limit: 4);
+
+    expect(firstPage.transactions, hasLength(2));
+    expect(together.transactions, hasLength(4));
+    expect(together.latestLedger, greaterThan(together.oldestLedger!));
+    expect(
+      together.latestLedgerCloseTimestamp,
+      greaterThan(together.oldestLedgerCloseTimestamp!),
+    );
+    Iterable<(String, int, int)> places(List<TransactionInfo> transactions) =>
+        transactions.map(
+          (transaction) => (
+            transaction.txHash!,
+            transaction.ledger,
+            transaction.applicationOrder,
+          ),
+        );
+    expect(
+      places([...firstPage.transactions!, ...secondPage.transactions!]),
+      places(together.transactions!),
+    );
+
+    final unknown = answered(
+      await _server.getTransaction(Util.bytesToHex(randomBytes32())),
+    );
+    expect(unknown.status, GetTransactionResponse.STATUS_NOT_FOUND);
+  });
+
+  test('ledgers are read page by page', () async {
+    final startLedger = await latestLedgerSequence(_server) - 10;
+    // The two pages hold four ledgers, the page without a limit at least one
+    // more.
+    await awaitLedger(_server, startLedger + 4);
+    final firstPage = answered(
+      await _server.getLedgers(
+        GetLedgersRequest(
+          startLedger: startLedger,
+          paginationOptions: PaginationOptions(limit: 2),
+        ),
+      ),
+    );
+    final secondPage = answered(
+      await _server.getLedgers(
+        GetLedgersRequest(
+          paginationOptions: PaginationOptions(
+            cursor: firstPage.cursor,
+            limit: 2,
+          ),
+        ),
+      ),
+    );
+    final paged = [...firstPage.ledgers!, ...secondPage.ledgers!];
+    expect(firstPage.ledgers, hasLength(2));
+    expect(
+      paged.map((ledger) => ledger.sequence),
+      List.generate(4, (index) => startLedger + index),
+    );
+
+    Uint8List? previousHash;
+    for (final ledger in paged) {
+      final entry = XdrLedgerHeaderHistoryEntry.fromBase64EncodedXdrString(
+        ledger.headerXdr!,
+      );
+      expect(entry.toBase64EncodedXdrString(), ledger.headerXdr);
+      final header = entry.header;
+      expect(header.ledgerSeq.uint32, ledger.sequence);
+      expect(
+        header.scpValue.closeTime.uint64,
+        BigInt.parse(ledger.ledgerCloseTime),
+      );
+      // The hash of a ledger is the SHA-256 of its header, and the header
+      // holds the hash of the ledger before.
+      final hash = Util.hexToBytes(ledger.hash);
+      expect(hash, _xdrHash(header.toBase64EncodedXdrString()));
+      expect(entry.hash.hash, hash);
+      if (previousHash != null) {
+        expect(header.previousLedgerHash.hash, previousHash);
       }
-    }
-    return transactionResponse!;
-  }
+      previousHash = hash;
 
-  Future restoreContractFootprint(String contractCodePath) async {
-    await Future.delayed(Duration(seconds: 5));
-    // load account
-    Account? account = await sorobanServer.getAccount(accountAId);
-    assert(account != null);
-    Account accountA = account!;
-
-    // load contract wasm file
-    Uint8List contractCode = await loadContractCode(contractCodePath);
-
-    UploadContractWasmHostFunction uploadFunction =
-        UploadContractWasmHostFunction(contractCode);
-    InvokeHostFunctionOperation operation = InvokeHostFuncOpBuilder(
-      uploadFunction,
-    ).build();
-
-    Transaction transaction = new TransactionBuilder(
-      accountA,
-    ).addOperation(operation).build();
-
-    // simulate first to obtain the transaction data + resource fee
-    var request = new SimulateTransactionRequest(transaction);
-    SimulateTransactionResponse simulateResponse = await sorobanServer
-        .simulateTransaction(request);
-    assert(simulateResponse.error == null);
-    assert(simulateResponse.resultError == null);
-    assert(simulateResponse.transactionData != null);
-
-    XdrSorobanTransactionData transactionData =
-        simulateResponse.transactionData!;
-    transactionData.resources.footprint.readWrite.addAll(
-      transactionData.resources.footprint.readOnly,
-    );
-    transactionData.resources.footprint.readOnly = List<XdrLedgerKey>.empty(
-      growable: false,
-    );
-
-    account = await sorobanServer.getAccount(accountAId);
-    assert(account != null);
-    accountA = account!;
-
-    RestoreFootprintOperation restoreOp = RestoreFootprintOperationBuilder()
-        .build();
-    transaction = new TransactionBuilder(
-      accountA,
-    ).addOperation(restoreOp).build();
-    transaction.sorobanTransactionData = transactionData;
-
-    // simulate first to obtain the transaction data + resource fee
-    request = new SimulateTransactionRequest(transaction);
-    simulateResponse = await sorobanServer.simulateTransaction(request);
-    assert(simulateResponse.error == null);
-    assert(simulateResponse.resultError == null);
-    assert(simulateResponse.transactionData != null);
-    assert(simulateResponse.minResourceFee != null);
-
-    // set transaction data, add resource fee and sign transaction
-    transaction.sorobanTransactionData = simulateResponse.transactionData;
-    transaction.addResourceFee(simulateResponse.minResourceFee! + 5000);
-    transaction.sign(keyPairA, network);
-
-    // check transaction xdr encoding and decoding back and forth
-    String transactionEnvelopeXdr = transaction.toEnvelopeXdrBase64();
-    assert(
-      transactionEnvelopeXdr ==
-          AbstractTransaction.fromEnvelopeXdrString(
-            transactionEnvelopeXdr,
-          ).toEnvelopeXdrBase64(),
-    );
-
-    // send transaction to soroban rpc server
-    SendTransactionResponse sendResponse = await sorobanServer.sendTransaction(
-      transaction,
-    );
-    assert(sendResponse.error == null);
-    assert(sendResponse.hash != null);
-    assert(sendResponse.status != null);
-    assert(sendResponse.status != SendTransactionResponse.STATUS_ERROR);
-
-    GetTransactionResponse rpcTransactionResponse = await pollStatus(
-      sendResponse.hash!,
-    );
-    assert(
-      GetTransactionResponse.STATUS_SUCCESS == rpcTransactionResponse.status,
-    );
-
-    // test operation & effects responses can be parsed
-    var operationsPage = await sdk.operations.forAccount(accountAId).execute();
-    assert(operationsPage.records.isNotEmpty);
-    var effectsPage = await sdk.effects.forAccount(accountAId).execute();
-    assert(effectsPage.records.isNotEmpty);
-  }
-
-  Future extendContractCodeFootprintTTL(String wasmId, int extendTo) async {
-    await Future.delayed(Duration(seconds: 5));
-
-    // load account
-    Account? account = await sorobanServer.getAccount(accountAId);
-    assert(account != null);
-    Account accountA = account!;
-
-    ExtendFootprintTTLOperation bumpFunction =
-        ExtendFootprintTTLOperationBuilder(extendTo).build();
-    // create transaction for bumping
-    Transaction transaction = new TransactionBuilder(
-      accountA,
-    ).addOperation(bumpFunction).build();
-
-    List<XdrLedgerKey> readOnly = List<XdrLedgerKey>.empty(growable: true);
-    List<XdrLedgerKey> readWrite = List<XdrLedgerKey>.empty(growable: false);
-    XdrLedgerKey codeKey = XdrLedgerKey(XdrLedgerEntryType.CONTRACT_CODE);
-    codeKey.contractCode = XdrLedgerKeyContractCode(
-      XdrHash(Util.hexToBytes(wasmId)),
-    );
-    readOnly.add(codeKey);
-
-    XdrLedgerFootprint footprint = XdrLedgerFootprint(readOnly, readWrite);
-    XdrSorobanResources resources = XdrSorobanResources(
-      footprint,
-      XdrUint32(0),
-      XdrUint32(0),
-      XdrUint32(0),
-    );
-    XdrSorobanTransactionData transactionData = XdrSorobanTransactionData(
-      XdrSorobanTransactionDataExt(0),
-      resources,
-      XdrInt64(BigInt.zero),
-    );
-
-    transaction.sorobanTransactionData = transactionData;
-
-    // simulate first to obtain the transaction data + resource fee
-    var resourceConfig = new ResourceConfig(300000);
-    var request = new SimulateTransactionRequest(
-      transaction,
-      resourceConfig: resourceConfig,
-    );
-    SimulateTransactionResponse simulateResponse = await sorobanServer
-        .simulateTransaction(request);
-    assert(simulateResponse.error == null);
-    // assert(simulateResponse.results != null);
-    assert(simulateResponse.resultError == null);
-    assert(simulateResponse.transactionData != null);
-
-    account = await sorobanServer.getAccount(accountAId);
-    assert(account != null);
-    accountA = account!;
-
-    // set transaction data, add resource fee and sign transaction
-    transaction.sorobanTransactionData = simulateResponse.transactionData;
-    transaction.addResourceFee(simulateResponse.minResourceFee!);
-    transaction.sign(keyPairA, network);
-
-    // check transaction xdr encoding and decoding back and forth
-    String transactionEnvelopeXdr = transaction.toEnvelopeXdrBase64();
-    assert(
-      transactionEnvelopeXdr ==
-          AbstractTransaction.fromEnvelopeXdrString(
-            transactionEnvelopeXdr,
-          ).toEnvelopeXdrBase64(),
-    );
-
-    // send transaction to soroban rpc server
-    SendTransactionResponse sendResponse = await sorobanServer.sendTransaction(
-      transaction,
-    );
-    assert(sendResponse.error == null);
-    assert(sendResponse.hash != null);
-    assert(sendResponse.status != null);
-    assert(sendResponse.status != SendTransactionResponse.STATUS_ERROR);
-
-    GetTransactionResponse rpcTransactionResponse = await pollStatus(
-      sendResponse.hash!,
-    );
-    assert(
-      GetTransactionResponse.STATUS_SUCCESS == rpcTransactionResponse.status,
-    );
-
-    // print("Transaction hash: " + sendResponse.hash!);
-    await Future.delayed(Duration(seconds: 5));
-    // check horizon responses decoding
-    TransactionResponse transactionResponse = await sdk.transactions
-        .transaction(sendResponse.hash!);
-    assert(transactionResponse.operationCount == 1);
-    assert(transactionEnvelopeXdr == transactionResponse.envelopeXdr);
-
-    // check operation response from horizon
-    Page<OperationResponse> operations = await sdk.operations
-        .forTransaction(sendResponse.hash!)
-        .execute();
-    assert(operations.records.isNotEmpty);
-    OperationResponse operationResponse = operations.records.first;
-
-    if (operationResponse is ExtendFootprintTTLOperationResponse) {
-      assert("extend_footprint_ttl" == operationResponse.type);
-    } else {
-      assert(false);
+      final metadata = XdrLedgerCloseMeta.fromBase64EncodedXdrString(
+        ledger.metadataXdr!,
+      );
+      expect(metadata.toBase64EncodedXdrString(), ledger.metadataXdr);
+      expect(
+        metadata.v2!.ledgerHeader.toBase64EncodedXdrString(),
+        ledger.headerXdr,
+      );
     }
 
-    var effectsPage = await sdk.effects.forAccount(accountAId).execute();
-    assert(effectsPage.records.isNotEmpty);
-  }
-
-  group('all tests', () {
-    test('test server health ', () async {
-      GetHealthResponse healthResponse = await sorobanServer.getHealth();
-      assert(GetHealthResponse.HEALTHY == healthResponse.status);
-      assert(healthResponse.ledgerRetentionWindow != null);
-      assert(healthResponse.latestLedger != null);
-      assert(healthResponse.oldestLedger != null);
-      // Testnet runs stellar-rpc v27.1.0+, which returns the ledger close times.
-      assert(healthResponse.latestLedgerCloseTime != null);
-      assert(healthResponse.oldestLedgerCloseTime != null);
-    });
-
-    test('test server version info ', () async {
-      var response = await sorobanServer.getVersionInfo();
-      assert(response.version != null);
-      assert(response.commitHash != null);
-      assert(response.buildTimeStamp != null);
-      assert(response.captiveCoreVersion != null);
-      assert(response.protocolVersion != null);
-    });
-
-    test('test server fee stats ', () async {
-      var response = await sorobanServer.getFeeStats();
-      assert(response.sorobanInclusionFee != null);
-      assert(response.inclusionFee != null);
-      assert(response.latestLedger != null);
-    });
-
-    test('test network request', () async {
-      GetNetworkResponse networkResponse = await sorobanServer.getNetwork();
-
-      assert(!networkResponse.isErrorResponse);
-      if (testOn == 'testnet') {
-        assert(
-          "https://friendbot.stellar.org/" == networkResponse.friendbotUrl,
-        );
-        assert(
-          "Test SDF Network ; September 2015" == networkResponse.passphrase,
-        );
-      } else if (testOn == 'futurenet') {
-        assert(
-          "https://friendbot-futurenet.stellar.org/" ==
-              networkResponse.friendbotUrl,
-        );
-        assert(
-          "Test SDF Future Network ; October 2022" ==
-              networkResponse.passphrase,
-        );
-      }
-    });
-
-    test('test get latest ledger', () async {
-      GetLatestLedgerResponse latestLedgerResponse = await sorobanServer
-          .getLatestLedger();
-
-      assert(!latestLedgerResponse.isErrorResponse);
-      assert(latestLedgerResponse.id != null);
-      assert(latestLedgerResponse.protocolVersion != null);
-      assert(latestLedgerResponse.sequence != null);
-
-      // New fields added in RPC v25.0.0
-      assert(latestLedgerResponse.closeTime != null);
-      assert(latestLedgerResponse.closeTime! > 0);
-      assert(latestLedgerResponse.headerXdr != null);
-      assert(latestLedgerResponse.headerXdr!.isNotEmpty);
-      assert(latestLedgerResponse.metadataXdr != null);
-      assert(latestLedgerResponse.metadataXdr!.isNotEmpty);
-    });
-
-    test('test server get transactions ', () async {
-      var latestLedgerResponse = await sorobanServer.getLatestLedger();
-      assert(latestLedgerResponse.sequence != null);
-
-      var startLedger = latestLedgerResponse.sequence! - 200;
-      var paginationOptions = PaginationOptions(limit: 2);
-      var request = GetTransactionsRequest(
-        startLedger: startLedger,
-        paginationOptions: paginationOptions,
-      );
-      var response = await sorobanServer.getTransactions(request);
-      assert(!response.isErrorResponse);
-      assert(response.transactions != null);
-      assert(response.latestLedger != null);
-      assert(response.oldestLedger != null);
-      assert(response.oldestLedgerCloseTimestamp != null);
-      assert(response.cursor != null);
-      var transactions = response.transactions!;
-      assert(transactions.isNotEmpty);
-
-      paginationOptions = PaginationOptions(cursor: response.cursor!, limit: 2);
-      request = GetTransactionsRequest(paginationOptions: paginationOptions);
-      response = await sorobanServer.getTransactions(request);
-      assert(!response.isErrorResponse);
-      assert(response.transactions != null);
-      transactions = response.transactions!;
-      assert(transactions.length == 2);
-    });
-
-    test('test upload contract', () async {
-      await Future.delayed(Duration(seconds: 5));
-      // load account
-      //AccountResponse accountA = await sdk.accounts.account(accountAId);
-      Account? account = await sorobanServer.getAccount(accountAId);
-      assert(account != null);
-      Account accountA = account!;
-
-      // load contract wasm file
-      helloContractCode = await loadContractCode(helloContractPath);
-
-      UploadContractWasmHostFunction uploadFunction =
-          UploadContractWasmHostFunction(helloContractCode!);
-      InvokeHostFunctionOperation operation = InvokeHostFuncOpBuilder(
-        uploadFunction,
-      ).build();
-      // create transaction for installing the contract
-      Transaction transaction = new TransactionBuilder(
-        accountA,
-      ).addOperation(operation).build();
-
-      // simulate first to obtain the transaction data + resource fee
-      var request = new SimulateTransactionRequest(transaction);
-      SimulateTransactionResponse simulateResponse = await sorobanServer
-          .simulateTransaction(request);
-      assert(simulateResponse.error == null);
-      assert(simulateResponse.results != null);
-      assert(simulateResponse.resultError == null);
-      assert(simulateResponse.footprint != null);
-      assert(simulateResponse.latestLedger != null);
-      assert(simulateResponse.transactionData != null);
-      assert(simulateResponse.minResourceFee != null);
-
-      // set transaction data, add resource fee and sign transaction
-      transaction.sorobanTransactionData = simulateResponse.transactionData;
-      transaction.addResourceFee(simulateResponse.minResourceFee!);
-      transaction.sign(keyPairA, network);
-
-      // check transaction xdr encoding and decoding back and forth
-      String transactionEnvelopeXdr = transaction.toEnvelopeXdrBase64();
-      assert(
-        transactionEnvelopeXdr ==
-            AbstractTransaction.fromEnvelopeXdrString(
-              transactionEnvelopeXdr,
-            ).toEnvelopeXdrBase64(),
-      );
-
-      // send transaction to soroban rpc server
-      SendTransactionResponse sendResponse = await sorobanServer
-          .sendTransaction(transaction);
-      assert(sendResponse.error == null);
-      assert(sendResponse.hash != null);
-      assert(sendResponse.status != null);
-      assert(sendResponse.status != SendTransactionResponse.STATUS_ERROR);
-
-      GetTransactionResponse rpcTransactionResponse = await pollStatus(
-        sendResponse.hash!,
-      );
-      if (rpcTransactionResponse.status ==
-          GetTransactionResponse.STATUS_SUCCESS) {
-        helloContractWasmId = rpcTransactionResponse.getWasmId();
-      }
-
-      assert(helloContractWasmId != null);
-
-      await Future.delayed(Duration(seconds: 5));
-      // check horizon responses decoding
-      TransactionResponse transactionResponse = await sdk.transactions
-          .transaction(sendResponse.hash!);
-      assert(transactionResponse.operationCount == 1);
-      assert(transactionEnvelopeXdr == transactionResponse.envelopeXdr);
-
-      // check if meta can be parsed
-      if (transactionResponse.resultMetaXdr != null) {
-        XdrTransactionMeta meta = XdrTransactionMeta.fromBase64EncodedXdrString(
-          transactionResponse.resultMetaXdr!,
-        );
-        assert(
-          meta.toBase64EncodedXdrString() == transactionResponse.resultMetaXdr!,
-        );
-      }
-
-      // check operation response from horizon
-      Page<OperationResponse> operations = await sdk.operations
-          .forTransaction(sendResponse.hash!)
-          .execute();
-      assert(operations.records.isNotEmpty);
-      OperationResponse operationResponse = operations.records.first;
-
-      if (operationResponse is InvokeHostFunctionOperationResponse) {
-        assert(
-          "HostFunctionTypeHostFunctionTypeUploadContractWasm" ==
-              operationResponse.function,
-        );
-      } else {
-        assert(false);
-      }
-      await extendContractCodeFootprintTTL(helloContractWasmId!, 100000);
-
-      var effectsPage = await sdk.effects.forAccount(accountAId).execute();
-      assert(effectsPage.records.isNotEmpty);
-
-      var contractInfo = await sorobanServer.loadContractInfoForWasmId(
-        helloContractWasmId!,
-      );
-      assert(contractInfo != null);
-      assert(contractInfo!.specEntries.length > 0);
-      assert(contractInfo!.metaEntries.length > 0);
-    });
-
-    test('test create contract', () async {
-      await Future.delayed(Duration(seconds: 5));
-      assert(helloContractWasmId != null);
-
-      // reload account for current sequence nr
-      Account? account = await sorobanServer.getAccount(accountAId);
-      assert(account != null);
-      Account accountA = account!;
-
-      CreateContractHostFunction function = CreateContractHostFunction(
-        Address.forAccountId(accountAId),
-        helloContractWasmId!,
-      );
-      InvokeHostFunctionOperation operation = InvokeHostFuncOpBuilder(
-        function,
-      ).build();
-      // create transaction for creating the contract
-      Transaction transaction = new TransactionBuilder(
-        accountA,
-      ).addOperation(operation).build();
-
-      // simulate first to obtain the transaction data + resource fee
-      var request = new SimulateTransactionRequest(transaction);
-      SimulateTransactionResponse simulateResponse = await sorobanServer
-          .simulateTransaction(request);
-      assert(simulateResponse.error == null);
-      assert(simulateResponse.results != null);
-      assert(simulateResponse.resultError == null);
-      assert(simulateResponse.footprint != null);
-      assert(simulateResponse.latestLedger != null);
-      assert(simulateResponse.transactionData != null);
-      assert(simulateResponse.minResourceFee != null);
-
-      helloContractCreateFootprint = simulateResponse.footprint;
-
-      // set transaction data, add resource fee and sign transaction
-      transaction.sorobanTransactionData = simulateResponse.transactionData;
-      transaction.addResourceFee(simulateResponse.minResourceFee!);
-      transaction.setSorobanAuth(simulateResponse.sorobanAuth);
-      transaction.sign(keyPairA, network);
-
-      // check transaction xdr encoding and decoding back and forth
-      String transactionEnvelopeXdr = transaction.toEnvelopeXdrBase64();
-      assert(
-        transactionEnvelopeXdr ==
-            AbstractTransaction.fromEnvelopeXdrString(
-              transactionEnvelopeXdr,
-            ).toEnvelopeXdrBase64(),
-      );
-
-      // send transaction to soroban rpc server
-      SendTransactionResponse sendResponse = await sorobanServer
-          .sendTransaction(transaction);
-
-      assert(sendResponse.error == null);
-      assert(sendResponse.hash != null);
-      assert(sendResponse.status != null);
-      assert(sendResponse.status != SendTransactionResponse.STATUS_ERROR);
-
-      GetTransactionResponse rpcTransactionResponse = await pollStatus(
-        sendResponse.hash!,
-      );
-      if (rpcTransactionResponse.status ==
-          GetTransactionResponse.STATUS_SUCCESS) {
-        helloContractId = rpcTransactionResponse.getCreatedContractId();
-      }
-      assert(helloContractId != null);
-
-      await Future.delayed(Duration(seconds: 5));
-      // check horizon responses decoding
-      TransactionResponse transactionResponse = await sdk.transactions
-          .transaction(sendResponse.hash!);
-      assert(transactionResponse.operationCount == 1);
-      assert(transactionEnvelopeXdr == transactionResponse.envelopeXdr);
-
-      // check if meta can be parsed
-      if (transactionResponse.resultMetaXdr != null) {
-        XdrTransactionMeta meta = XdrTransactionMeta.fromBase64EncodedXdrString(
-          transactionResponse.resultMetaXdr!,
-        );
-        assert(
-          meta.toBase64EncodedXdrString() == transactionResponse.resultMetaXdr!,
-        );
-      }
-
-      // check operation response from horizon
-      Page<OperationResponse> operations = await sdk.operations
-          .forTransaction(sendResponse.hash!)
-          .execute();
-      assert(operations.records.isNotEmpty);
-      OperationResponse operationResponse = operations.records.first;
-      if (operationResponse is InvokeHostFunctionOperationResponse) {
-        assert(
-          "HostFunctionTypeHostFunctionTypeCreateContract" ==
-              operationResponse.function,
-        );
-      } else {
-        assert(false);
-      }
-
-      var effectsPage = await sdk.effects.forAccount(accountAId).execute();
-      assert(effectsPage.records.isNotEmpty);
-
-      var contractInfo = await sorobanServer.loadContractInfoForContractId(
-        helloContractId!,
-      );
-      assert(contractInfo != null);
-      assert(contractInfo!.specEntries.length > 0);
-      assert(contractInfo!.metaEntries.length > 0);
-    });
-
-    test('test restore footprint', () async {
-      await restoreContractFootprint(helloContractPath);
-      await restoreContractFootprint(eventsContractPath);
-    });
-
-    test('test invoke contract', () async {
-      await Future.delayed(Duration(seconds: 5));
-      assert(helloContractId != null);
-
-      // load account for sequence number
-      Account? account = await sorobanServer.getAccount(accountAId);
-      assert(account != null);
-      Account accountA = account!;
-
-      // prepare argument
-      XdrSCVal arg = XdrSCVal.forSymbol("friend");
-
-      String functionName = "hello";
-      InvokeContractHostFunction hostFunction = InvokeContractHostFunction(
-        helloContractId!,
-        functionName,
-        arguments: [arg],
-      );
-
-      InvokeHostFunctionOperation operation = InvokeHostFuncOpBuilder(
-        hostFunction,
-      ).build();
-
-      // create transaction for creating the contract
-      Transaction transaction = new TransactionBuilder(
-        accountA,
-      ).addOperation(operation).build();
-
-      // simulate first to obtain the transaction data + resource fee
-      var request = new SimulateTransactionRequest(transaction);
-      SimulateTransactionResponse simulateResponse = await sorobanServer
-          .simulateTransaction(request);
-      assert(simulateResponse.error == null);
-      assert(simulateResponse.results != null);
-      assert(simulateResponse.resultError == null);
-      assert(simulateResponse.footprint != null);
-      assert(simulateResponse.latestLedger != null);
-      assert(simulateResponse.transactionData != null);
-      assert(simulateResponse.minResourceFee != null);
-
-      // set transaction data, add resource fee and sign transaction
-      transaction.sorobanTransactionData = simulateResponse.transactionData;
-      transaction.addResourceFee(simulateResponse.minResourceFee!);
-      transaction.sign(keyPairA, network);
-
-      // check transaction xdr encoding and decoding back and forth
-      String transactionEnvelopeXdr = transaction.toEnvelopeXdrBase64();
-      assert(
-        transactionEnvelopeXdr ==
-            AbstractTransaction.fromEnvelopeXdrString(
-              transactionEnvelopeXdr,
-            ).toEnvelopeXdrBase64(),
-      );
-
-      // send the transaction
-      SendTransactionResponse sendResponse = await sorobanServer
-          .sendTransaction(transaction);
-      assert(sendResponse.error == null);
-      assert(sendResponse.hash != null);
-      assert(sendResponse.status != null);
-      assert(sendResponse.status != SendTransactionResponse.STATUS_ERROR);
-
-      GetTransactionResponse rpcTransactionResponse = await pollStatus(
-        sendResponse.hash!,
-      );
-      if (rpcTransactionResponse.status ==
-          GetTransactionResponse.STATUS_SUCCESS) {
-        XdrSCVal resVal = rpcTransactionResponse.getResultValue()!;
-
-        assert(resVal.vec!.length == 2);
-        assert(resVal.vec![0].sym == "Hello");
-        assert(resVal.vec![1].sym == "friend");
-        print(resVal.vec![0].sym! + " " + resVal.vec![1].sym!);
-
-        // user friendly
-        XdrSCVal? resValO = rpcTransactionResponse.getResultValue();
-        List<XdrSCVal>? vec = resValO?.vec;
-        if (vec != null && vec.length > 1) {
-          print("[${vec[0].sym} , ${vec[1].sym}]");
-        }
-      }
-
-      await Future.delayed(Duration(seconds: 5));
-
-      // check horizon responses decoding
-      TransactionResponse transactionResponse = await sdk.transactions
-          .transaction(sendResponse.hash!);
-      assert(transactionResponse.operationCount == 1);
-      assert(transactionEnvelopeXdr == transactionResponse.envelopeXdr);
-
-      // check if meta can be parsed
-      if (transactionResponse.resultMetaXdr != null) {
-        XdrTransactionMeta meta = XdrTransactionMeta.fromBase64EncodedXdrString(
-          transactionResponse.resultMetaXdr!,
-        );
-        assert(
-          meta.toBase64EncodedXdrString() == transactionResponse.resultMetaXdr!,
-        );
-      }
-
-      // check operation response from horizon
-      Page<OperationResponse> operations = await sdk.operations
-          .forTransaction(sendResponse.hash!)
-          .execute();
-      assert(operations.records.isNotEmpty);
-      OperationResponse operationResponse = operations.records.first;
-      if (operationResponse is InvokeHostFunctionOperationResponse) {
-        assert(
-          "HostFunctionTypeHostFunctionTypeInvokeContract" ==
-              operationResponse.function,
-        );
-      } else {
-        assert(false);
-      }
-
-      var effectsPage = await sdk.effects.forAccount(accountAId).execute();
-      assert(effectsPage.records.isNotEmpty);
-
-      await Future.delayed(Duration(seconds: 5));
-      // test contract data fetching
-      print(StrKey.encodeContractIdHex(helloContractId!));
-      LedgerEntry? entry = await sorobanServer.getContractData(
-        helloContractId!,
-        XdrSCVal.forLedgerKeyContractInstance(),
-        XdrContractDataDurability.PERSISTENT,
-      );
-      assert(entry != null);
-    });
-
-    test('test events', () async {
-      await Future.delayed(Duration(seconds: 5));
-      // Install contract
-      Account? account = await sorobanServer.getAccount(accountAId);
-      assert(account != null);
-      Account submitter = account!;
-
-      Uint8List contractCode = await loadContractCode(eventsContractPath);
-
-      InvokeHostFunctionOperation operation = InvokeHostFuncOpBuilder(
-        UploadContractWasmHostFunction(contractCode),
-      ).build();
-      // create transaction for installing the contract
-      Transaction transaction = new TransactionBuilder(
-        submitter,
-      ).addOperation(operation).build();
-
-      var request = new SimulateTransactionRequest(transaction);
-      SimulateTransactionResponse simulateResponse = await sorobanServer
-          .simulateTransaction(request);
-      assert(simulateResponse.transactionData != null);
-
-      // set transaction data, add resource fee and sign transaction
-      transaction.sorobanTransactionData = simulateResponse.transactionData;
-      transaction.addResourceFee(simulateResponse.minResourceFee!);
-      transaction.sign(keyPairA, network);
-
-      SendTransactionResponse sendResponse = await sorobanServer
-          .sendTransaction(transaction);
-      assert(sendResponse.error == null);
-      assert(sendResponse.status != SendTransactionResponse.STATUS_ERROR);
-
-      String? eventsContractWasmId;
-      GetTransactionResponse rpcTransactionResponse = await pollStatus(
-        sendResponse.hash!,
-      );
-      if (rpcTransactionResponse.status ==
-          GetTransactionResponse.STATUS_SUCCESS) {
-        eventsContractWasmId = rpcTransactionResponse.getWasmId();
-      }
-
-      assert(eventsContractWasmId != null);
-      String wasmId = eventsContractWasmId!;
-
-      await Future.delayed(Duration(seconds: 5));
-
-      // Create contract
-      account = await sorobanServer.getAccount(accountAId);
-      assert(account != null);
-      submitter = account!;
-
-      operation = InvokeHostFuncOpBuilder(
-        CreateContractHostFunction(Address.forAccountId(accountAId), wasmId),
-      ).build();
-      // create transaction for creating the contract
-      transaction = new TransactionBuilder(
-        submitter,
-      ).addOperation(operation).build();
-
-      request = SimulateTransactionRequest(transaction);
-      simulateResponse = await sorobanServer.simulateTransaction(request);
-      assert(simulateResponse.transactionData != null);
-
-      // set transaction data, add resource fee and sign transaction
-      transaction.sorobanTransactionData = simulateResponse.transactionData;
-      transaction.setSorobanAuth(simulateResponse.sorobanAuth);
-      transaction.addResourceFee(simulateResponse.minResourceFee!);
-      transaction.sign(keyPairA, network);
-
-      sendResponse = await sorobanServer.sendTransaction(transaction);
-      assert(sendResponse.error == null);
-      assert(sendResponse.status != SendTransactionResponse.STATUS_ERROR);
-
-      String? eventsContractId;
-      rpcTransactionResponse = await pollStatus(sendResponse.hash!);
-      if (rpcTransactionResponse.status ==
-          GetTransactionResponse.STATUS_SUCCESS) {
-        eventsContractId = rpcTransactionResponse.getCreatedContractId();
-      }
-      assert(eventsContractId != null);
-      String contractId = eventsContractId!;
-
-      await Future.delayed(Duration(seconds: 5));
-      // Invoke contract
-      account = await sorobanServer.getAccount(accountAId);
-      assert(account != null);
-      submitter = account!;
-
-      String functionName = "increment";
-      InvokeContractHostFunction hostFunction = InvokeContractHostFunction(
-        contractId,
-        functionName,
-      );
-
-      operation = InvokeHostFuncOpBuilder(hostFunction).build();
-
-      // create transaction for creating the contract
-      transaction = new TransactionBuilder(
-        submitter,
-      ).addOperation(operation).build();
-
-      request = SimulateTransactionRequest(transaction);
-      simulateResponse = await sorobanServer.simulateTransaction(request);
-      assert(simulateResponse.transactionData != null);
-
-      // set transaction data, add resource fee and sign transaction
-      transaction.sorobanTransactionData = simulateResponse.transactionData;
-      transaction.addResourceFee(simulateResponse.minResourceFee!);
-      transaction.sign(keyPairA, network);
-
-      sendResponse = await sorobanServer.sendTransaction(transaction);
-      assert(sendResponse.error == null);
-      assert(sendResponse.status != SendTransactionResponse.STATUS_ERROR);
-
-      GetTransactionResponse invokeResponse = await pollStatus(
-        sendResponse.hash!,
-      );
-      final diagnosticEventsXdr = invokeResponse.diagnosticEventsXdr;
-      assert(diagnosticEventsXdr != null && diagnosticEventsXdr.isNotEmpty);
-      for (final eventXdr in diagnosticEventsXdr!) {
-        XdrDiagnosticEvent.fromBase64EncodedXdrString(eventXdr);
-      }
-
-      await Future.delayed(Duration(seconds: 5));
-      // query events
-      TransactionResponse transactionResponse = await sdk.transactions
-          .transaction(sendResponse.hash!);
-      int startLedger = transactionResponse.ledger;
-
-      // seams that position of the topic in the filter must match event topics ...
-      TopicFilter topicFilter = TopicFilter([
-        "*",
-        XdrSCVal.forSymbol('increment').toBase64EncodedXdrString(),
-      ]);
-
-      // TopicFilter topicFilter = TopicFilter(
-      //    [XdrSCVal.forSymbol('COUNTER').toBase64EncodedXdrString(), "*"]);
-
-      EventFilter eventFilter = EventFilter(
-        type: "contract",
-        contractIds: [StrKey.encodeContractIdHex(contractId)],
-        topics: [topicFilter],
-      );
-      var paginationOptions = PaginationOptions(limit: 2);
-      GetEventsRequest eventsRequest = GetEventsRequest(
-        startLedger: startLedger,
-        endLedger: startLedger + 5,
-        filters: [eventFilter],
-        paginationOptions: paginationOptions,
-      );
-      GetEventsResponse eventsResponse = await sorobanServer.getEvents(
-        eventsRequest,
-      );
-      assert(!eventsResponse.isErrorResponse);
-      assert(eventsResponse.events != null);
-      assert(eventsResponse.events!.length > 0);
-
-      await extendContractCodeFootprintTTL(eventsContractWasmId, 100000);
-
-      var contractInfo = await sorobanServer.loadContractInfoForContractId(
-        eventsContractId,
-      );
-      assert(contractInfo != null);
-      assert(contractInfo!.specEntries.length > 0);
-      assert(contractInfo!.metaEntries.length > 0);
-    });
-
-    test('test get ledger entries', () async {
-      assert(helloContractCreateFootprint != null);
-      String? contractCodeKey = helloContractCreateFootprint!
-          .getContractCodeLedgerKey();
-      assert(contractCodeKey != null);
-      String? contractDataKey = helloContractCreateFootprint!
-          .getContractDataLedgerKey();
-      assert(contractDataKey != null);
-
-      GetLedgerEntriesResponse contractCodeEntries = await sorobanServer
-          .getLedgerEntries([contractCodeKey!]);
-      assert(contractCodeEntries.latestLedger != null);
-      assert(contractCodeEntries.entries != null);
-      assert(contractCodeEntries.entries!.length == 1);
-
-      GetLedgerEntriesResponse contractDataEntries = await sorobanServer
-          .getLedgerEntries([contractDataKey!]);
-      assert(contractDataEntries.latestLedger != null);
-      assert(contractDataEntries.entries != null);
-      assert(contractDataEntries.entries!.length == 1);
-
-      XdrContractCodeEntry? cCodeEntry = await sorobanServer
-          .loadContractCodeForWasmId(helloContractWasmId!);
-      assert(cCodeEntry != null);
-      assert(
-        base64Encode(cCodeEntry!.code) == base64Encode(helloContractCode!),
-      );
-
-      cCodeEntry = await sorobanServer.loadContractCodeForContractId(
-        helloContractId!,
-      );
-      assert(cCodeEntry != null);
-      assert(
-        base64Encode(cCodeEntry!.code) == base64Encode(helloContractCode!),
-      );
-    });
-
-    test('test SAC with asset', () async {
-      await fundTestAccountAndAwaitVisibility(
-        accountBId,
-        rpc: sorobanServer,
-        horizon: sdk,
-        useFuturenet: testOn != 'testnet',
-      );
-      await Future.delayed(Duration(seconds: 5));
-
-      // prepare trustline
-      Account? account = await sorobanServer.getAccount(accountBId);
-      assert(account != null);
-      Account sourceAccount = account!;
-
-      ChangeTrustOperationBuilder ctOp = ChangeTrustOperationBuilder(
-        assetFsdk,
-        "1000000",
-      );
-      ctOp.setSourceAccount(accountAId);
-      PaymentOperationBuilder pOp = PaymentOperationBuilder(
-        accountAId,
-        assetFsdk,
-        "200",
-      );
-
-      Transaction transaction = TransactionBuilder(
-        sourceAccount,
-      ).addOperation(ctOp.build()).addOperation(pOp.build()).build();
-      transaction.sign(keyPairA, network);
-      transaction.sign(keyPairB, network);
-      SubmitTransactionResponse response = await sdk.submitTransaction(
-        transaction,
-      );
-      assert(response.success);
-
-      // load account
-      account = await sorobanServer.getAccount(accountBId);
-      assert(account != null);
-      Account accountB = account!;
-
-      InvokeHostFunctionOperation operation = InvokeHostFuncOpBuilder(
-        DeploySACWithAssetHostFunction(assetFsdk),
-      ).build();
-      // create transaction for creating the contract
-      transaction = new TransactionBuilder(
-        accountB,
-      ).addOperation(operation).build();
-
-      // simulate first to obtain the transaction data + resource fee
-      var request = SimulateTransactionRequest(transaction);
-      SimulateTransactionResponse simulateResponse = await sorobanServer
-          .simulateTransaction(request);
-      assert(simulateResponse.error == null);
-      assert(simulateResponse.results != null);
-      assert(simulateResponse.resultError == null);
-      assert(simulateResponse.footprint != null);
-      assert(simulateResponse.latestLedger != null);
-      assert(simulateResponse.transactionData != null);
-      assert(simulateResponse.minResourceFee != null);
-
-      // set transaction data, add resource fee and sign transaction
-      transaction.sorobanTransactionData = simulateResponse.transactionData;
-      transaction.addResourceFee(simulateResponse.minResourceFee!);
-      transaction.setSorobanAuth(simulateResponse.sorobanAuth);
-      transaction.sign(keyPairB, network);
-
-      // check transaction xdr encoding and decoding back and forth
-      String transactionEnvelopeXdr = transaction.toEnvelopeXdrBase64();
-      assert(
-        transactionEnvelopeXdr ==
-            AbstractTransaction.fromEnvelopeXdrString(
-              transactionEnvelopeXdr,
-            ).toEnvelopeXdrBase64(),
-      );
-
-      // send transaction to soroban rpc server
-      SendTransactionResponse sendResponse = await sorobanServer
-          .sendTransaction(transaction);
-      assert(sendResponse.error == null);
-      assert(sendResponse.status != null);
-      assert(sendResponse.status != SendTransactionResponse.STATUS_ERROR);
-
-      await pollStatus(sendResponse.hash!);
-
-      await Future.delayed(Duration(seconds: 5));
-      // check horizon responses decoding
-      TransactionResponse transactionResponse = await sdk.transactions
-          .transaction(sendResponse.hash!);
-      assert(transactionResponse.operationCount == 1);
-      assert(transactionEnvelopeXdr == transactionResponse.envelopeXdr);
-
-      // check if meta can be parsed
-      if (transactionResponse.resultMetaXdr != null) {
-        XdrTransactionMeta meta = XdrTransactionMeta.fromBase64EncodedXdrString(
-          transactionResponse.resultMetaXdr!,
-        );
-        assert(
-          meta.toBase64EncodedXdrString() == transactionResponse.resultMetaXdr!,
-        );
-      }
-
-      // check operation response from horizon
-      Page<OperationResponse> operations = await sdk.operations
-          .forTransaction(sendResponse.hash!)
-          .execute();
-      assert(operations.records.isNotEmpty);
-      OperationResponse operationResponse = operations.records.first;
-      if (operationResponse is InvokeHostFunctionOperationResponse) {
-        assert(
-          "HostFunctionTypeHostFunctionTypeCreateContract" ==
-              operationResponse.function,
-        );
-      } else {
-        assert(false);
-      }
-
-      var effectsPage = await sdk.effects.forAccount(accountAId).execute();
-      assert(effectsPage.records.isNotEmpty);
-
-      // deploy the contract of a second asset through CREATE_CONTRACT_V2
-      account = await sorobanServer.getAccount(accountBId);
-      Asset assetV2 = AssetTypeCreditAlphaNum12("FsdkV2", accountBId);
-      operation = InvokeHostFuncOpBuilder(
-        DeploySACWithAssetHostFunction(assetV2, constructorArgs: []),
-      ).build();
-      XdrHostFunction hostFunction = operation.function.toXdr();
+    // Without a limit the page goes on to the latest ledger of the server.
+    final withoutLimit = answered(
+      await _server.getLedgers(GetLedgersRequest(startLedger: startLedger)),
+    );
+    final ledgers = withoutLimit.ledgers!;
+    expect(ledgers.length, greaterThan(paged.length));
+    expect(
+      ledgers.map((ledger) => ledger.sequence),
+      List.generate(ledgers.length, (index) => startLedger + index),
+    );
+    expect(ledgers.last.sequence, withoutLimit.latestLedger);
+    expect(
+      ledgers.take(4).map((ledger) => ledger.hash),
+      paged.map((ledger) => ledger.hash),
+    );
+    expect(withoutLimit.latestLedger, greaterThan(withoutLimit.oldestLedger!));
+    expect(
+      withoutLimit.latestLedgerCloseTime,
+      greaterThan(withoutLimit.oldestLedgerCloseTime!),
+    );
+
+    final outOfRange = await _server.getLedgers(
+      GetLedgersRequest(startLedger: startLedger + 1000000),
+    );
+    // -32600 is the JSON-RPC code of an invalid request.
+    expect(outOfRange.error!.code, '-32600');
+    expect(outOfRange.ledgers, isNull);
+  });
+
+  test('a contract is uploaded, created, read and called', () async {
+    final source = await fundedKeyPair(_server, horizon: _sdk);
+    final wasm = await newContractWasm('soroban_hello_world_contract');
+    final uploaded = await simulateAndSend(
+      _server,
+      UploadContractWasmHostFunction(wasm),
+      source: source,
+    );
+    final wasmId = uploaded.getWasmId()!;
+    expect(wasmId, Util.bytesToHex(Util.hash(wasm)));
+
+    final deployer = Address.forAccountId(source.accountId);
+    final salt = randomBytes32();
+    final creation = await _buildCall(
+      CreateContractHostFunction(deployer, wasmId, salt: XdrUint256(salt)),
+      source: source,
+    );
+    final creationSimulation = await simulate(
+      _server,
+      SimulateTransactionRequest(creation),
+    );
+    expect(creationSimulation.sorobanAuth!.map((e) => e.credentials.arm), [
+      XdrSorobanCredentialsType.SOROBAN_CREDENTIALS_SOURCE_ACCOUNT,
+    ]);
+    applySimulation(creation, creationSimulation);
+    final created = await signAndSend(_server, creation, source: source);
+    final contractId = StrKey.encodeContractIdHex(
+      created.getCreatedContractId()!,
+    );
+    expect(
+      contractId,
+      Address.deriveContractId(
+        deployer: deployer,
+        salt: salt,
+        network: Network.TESTNET,
+      ),
+    );
+
+    final codeByWasmId = await _server.loadContractCodeForWasmId(wasmId);
+    expect(codeByWasmId!.code, wasm);
+    final codeByContractId = await _server.loadContractCodeForContractId(
+      contractId,
+    );
+    expect(codeByContractId!.code, wasm);
+    for (final info in [
+      await _server.loadContractInfoForWasmId(wasmId),
+      await _server.loadContractInfoForContractId(contractId),
+    ]) {
+      expect(info!.specEntries, hasLength(1));
+      expect(info.funcs.map((function) => function.name), ['hello']);
+      expect(info.metaEntries, {
+        'rsver': '1.74.1',
+        'rssdkver': '20.0.0#822ce6cc3e461ccc925275b472d77b6ca35b2cd9',
+      });
+    }
+    await _expectLedgerEntries(
+      contractId: contractId,
+      wasm: wasm,
+      footprint: creationSimulation.footprint!,
+      uploadLedger: uploaded.ledger!,
+      creationLedger: created.ledger!,
+    );
+
+    final friend = XdrSCVal.forSymbol('friend');
+    final invoked = await simulateAndSend(
+      _server,
+      InvokeContractHostFunction(contractId, 'hello', arguments: [friend]),
+      source: source,
+    );
+    expect(invoked.getResultValue()!.vec!.map((value) => value.sym), [
+      'Hello',
+      'friend',
+    ]);
+
+    final listed = await _transactionInfo(invoked);
+    expect(
+      (
+        listed.status,
+        listed.ledger,
+        listed.applicationOrder,
+        listed.envelopeXdr,
+        listed.resultXdr,
+        _metaWithoutDiagnostics(listed.resultMetaXdr),
+      ),
+      (
+        invoked.status,
+        invoked.ledger,
+        invoked.applicationOrder,
+        invoked.envelopeXdr,
+        invoked.resultXdr,
+        _metaWithoutDiagnostics(invoked.resultMetaXdr!),
+      ),
+    );
+    final diagnosticEvents = listed.diagnosticEventsXdr!;
+    expect(diagnosticEvents, isNotEmpty);
+    expect(
+      diagnosticEvents.map(
+        (event) => XdrDiagnosticEvent.fromBase64EncodedXdrString(
+          event,
+        ).toBase64EncodedXdrString(),
+      ),
+      diagnosticEvents,
+    );
+    for (final response in [uploaded, created, invoked]) {
       expect(
-        hostFunction.type,
-        XdrHostFunctionType.HOST_FUNCTION_TYPE_CREATE_CONTRACT_V2,
+        response.xdrTransactionMeta!.toBase64EncodedXdrString(),
+        response.resultMetaXdr,
       );
-      expect(hostFunction.createContractV2!.constructorArgs, isEmpty);
-      transaction = TransactionBuilder(
-        account!,
-      ).addOperation(operation).build();
+    }
 
-      simulateResponse = await sorobanServer.simulateTransaction(
-        SimulateTransactionRequest(transaction),
-      );
-      expect(simulateResponse.error, isNull);
-      expect(simulateResponse.resultError, isNull);
-      transaction.sorobanTransactionData = simulateResponse.transactionData;
-      transaction.addResourceFee(simulateResponse.minResourceFee!);
-      transaction.setSorobanAuth(simulateResponse.sorobanAuth);
-      transaction.sign(keyPairB, network);
+    final uploadRecord =
+        await _horizonOperation<InvokeHostFunctionOperationResponse>(uploaded);
+    expect(
+      uploadRecord.function,
+      'HostFunctionTypeHostFunctionTypeUploadContractWasm',
+    );
+    final creationRecord =
+        await _horizonOperation<InvokeHostFunctionOperationResponse>(created);
+    expect(
+      creationRecord.function,
+      'HostFunctionTypeHostFunctionTypeCreateContract',
+    );
+    final invocationRecord =
+        await _horizonOperation<InvokeHostFunctionOperationResponse>(invoked);
+    expect(
+      invocationRecord.function,
+      'HostFunctionTypeHostFunctionTypeInvokeContract',
+    );
+    expect(
+      invocationRecord.parameters!.map(
+        (parameter) => (parameter.type, parameter.value),
+      ),
+      [
+        (
+          'Address',
+          XdrSCVal.forContractAddress(contractId).toBase64EncodedXdrString(),
+        ),
+        ('Sym', XdrSCVal.forSymbol('hello').toBase64EncodedXdrString()),
+        ('Sym', friend.toBase64EncodedXdrString()),
+      ],
+    );
+  });
 
-      sendResponse = await sorobanServer.sendTransaction(transaction);
-      expect(sendResponse.error, isNull);
-      expect(sendResponse.status, isNot(SendTransactionResponse.STATUS_ERROR));
-      expect(sendResponse.hash, Util.bytesToHex(transaction.hash(network)));
-      GetTransactionResponse deployV2 = await pollStatus(sendResponse.hash!);
-      expect(deployV2.status, GetTransactionResponse.STATUS_SUCCESS);
-      expect(
-        StrKey.encodeContractIdHex(deployV2.getCreatedContractId()!),
-        assetV2.contractId(network),
-      );
-    });
+  test('a constructor receives its arguments', () async {
+    final source = await fundedKeyPair(_server);
+    final uploaded = await simulateAndSend(
+      _server,
+      UploadContractWasmHostFunction(
+        await contractWasm('soroban_token_contract'),
+      ),
+      source: source,
+    );
+    final admin = Address.forAccountId(source.accountId);
+    final created = await simulateAndSend(
+      _server,
+      CreateContractWithConstructorHostFunction(admin, uploaded.getWasmId()!, [
+        admin.toXdrSCVal(),
+        XdrSCVal.forU32(8),
+        XdrSCVal.forString('Test Token'),
+        XdrSCVal.forString('TTK'),
+      ]),
+      source: source,
+    );
+    final contractId = created.getCreatedContractId()!;
 
-    test('test basic getLedgers request with limit', () async {
-      // Get latest ledger to determine a valid start point
-      GetLatestLedgerResponse latestLedgerResponse = await sorobanServer
-          .getLatestLedger();
-      expect(
-        latestLedgerResponse.error,
-        isNull,
-        reason: 'Should not have error getting latest ledger',
-      );
-      expect(
-        latestLedgerResponse.sequence,
-        isNotNull,
-        reason: 'Latest ledger sequence should not be null',
-      );
+    Future<XdrSCVal> read(String functionName) =>
+        _simulatedValue(functionName, contractId: contractId, source: source);
+    expect((await read('decimals')).u32!.uint32, 8);
+    expect((await read('name')).str, 'Test Token');
+    expect((await read('symbol')).str, 'TTK');
+  });
 
-      int currentLedger = latestLedgerResponse.sequence!;
+  test('the lifetime of code and instance is extended', () async {
+    final source = await fundedKeyPair(_server, horizon: _sdk);
+    final upload = await _uploadNewCode(source);
+    final created = await simulateAndSend(
+      _server,
+      CreateContractHostFunction(
+        Address.forAccountId(source.accountId),
+        upload.wasmId,
+      ),
+      source: source,
+    );
+    final keys = [
+      upload.codeKey,
+      _instanceKey(created.getCreatedContractId()!),
+    ];
+    final before = await _lifetimes(keys, asOf: created.ledger!);
 
-      // Test 1: Basic getLedgers request with limit
-      // Use a start ledger far enough back to ensure we have multiple ledgers available
-      int startLedger = currentLedger > 100 ? currentLedger - 100 : 1;
+    // The network leaves an entry as it is that already lives longer than the
+    // target.
+    final longestLifetime =
+        before.liveUntil.reduce((a, b) => a > b ? a : b) - before.latestLedger;
+    final extendTo = longestLifetime + 10000;
+    final transaction = await buildTransaction(
+      _server,
+      ExtendFootprintTTLOperationBuilder(extendTo).build(),
+      source: source,
+    );
+    transaction.sorobanTransactionData = _transactionData(readOnly: keys);
+    applySimulation(
+      transaction,
+      await simulate(_server, SimulateTransactionRequest(transaction)),
+    );
+    final extended = await signAndSend(_server, transaction, source: source);
 
-      GetLedgersRequest request = GetLedgersRequest(
-        startLedger: startLedger,
-        paginationOptions: PaginationOptions(limit: 5),
-      );
+    // The new lifetime counts from the ledger that holds the transaction.
+    final ledger = extended.ledger!;
+    final after = await _lifetimes(keys, asOf: ledger);
+    expect(after.liveUntil, [ledger + extendTo, ledger + extendTo]);
+    final record = await _horizonOperation<ExtendFootprintTTLOperationResponse>(
+      extended,
+    );
+    expect(record.extendTo, extendTo);
+  });
 
-      GetLedgersResponse response = await sorobanServer.getLedgers(request);
+  // The shortest lifetime of a persistent entry is several days, so a test run
+  // has no archived entry to restore.
+  test('restoring an entry that is live leaves its lifetime', () async {
+    final source = await fundedKeyPair(_server, horizon: _sdk);
+    final upload = await _uploadNewCode(source);
+    final before = await _lifetimes([upload.codeKey], asOf: upload.ledger);
+    expect(before.liveUntil.single, greaterThan(before.latestLedger));
 
-      // Validate response
-      expect(
-        response.error,
-        isNull,
-        reason: 'Should not have error in response',
-      );
-      expect(
-        response.ledgers,
-        isNotNull,
-        reason: 'Ledgers array should not be null',
-      );
-      expect(
-        response.ledgers!.length,
-        greaterThan(0),
-        reason: 'Should return at least one ledger',
-      );
-      expect(
-        response.ledgers!.length,
-        lessThanOrEqualTo(5),
-        reason: 'Should not exceed requested limit of 5',
-      );
-      expect(response.cursor, isNotNull, reason: 'Cursor should not be null');
-      expect(
-        response.latestLedger,
-        greaterThan(0),
-        reason: 'Latest ledger should be greater than 0',
-      );
-      expect(
-        response.oldestLedger,
-        greaterThan(0),
-        reason: 'Oldest ledger should be greater than 0',
-      );
-      expect(
-        response.latestLedgerCloseTime,
-        isNotNull,
-        reason: 'Latest ledger close time should not be null',
-      );
-      expect(
-        response.oldestLedgerCloseTime,
-        isNotNull,
-        reason: 'Oldest ledger close time should not be null',
-      );
+    final transaction = await buildTransaction(
+      _server,
+      RestoreFootprintOperationBuilder().build(),
+      source: source,
+    );
+    transaction.sorobanTransactionData = _transactionData(
+      readWrite: [upload.codeKey],
+    );
+    final simulation = await simulate(
+      _server,
+      SimulateTransactionRequest(transaction),
+    );
+    // The simulation keeps only archived entries in the footprint.
+    final footprint = simulation.footprint!.xdrFootprint;
+    expect(footprint.readOnly, isEmpty);
+    expect(footprint.readWrite, isEmpty);
+    applySimulation(transaction, simulation);
+    final restored = await signAndSend(_server, transaction, source: source);
 
-      // Verify ledger info structure
-      LedgerInfo firstLedger = response.ledgers!.first;
-      expect(
-        firstLedger.hash,
-        isNotEmpty,
-        reason: 'Ledger hash should not be empty',
-      );
-      expect(
-        firstLedger.sequence,
-        greaterThanOrEqualTo(startLedger),
-        reason: 'Ledger sequence should be >= start ledger',
-      );
-      expect(
-        firstLedger.ledgerCloseTime,
-        isNotEmpty,
-        reason: 'Ledger close time should not be empty',
-      );
-      expect(
-        firstLedger.headerXdr,
-        isNotNull,
-        reason: 'Header XDR should not be null',
-      );
-      expect(
-        firstLedger.headerXdr,
-        isNotEmpty,
-        reason: 'Header XDR should not be empty',
-      );
-      expect(
-        firstLedger.metadataXdr,
-        isNotNull,
-        reason: 'Metadata XDR should not be null',
-      );
-      expect(
-        firstLedger.metadataXdr,
-        isNotEmpty,
-        reason: 'Metadata XDR should not be empty',
-      );
-    });
+    final after = await _lifetimes([upload.codeKey], asOf: restored.ledger!);
+    expect(after.liveUntil, before.liveUntil);
+    final record = await _horizonOperation<RestoreFootprintOperationResponse>(
+      restored,
+    );
+    expect(record.type, 'restore_footprint');
+  });
 
-    test('test getLedgers pagination with cursor', () async {
-      // Get latest ledger to determine a valid start point
-      GetLatestLedgerResponse latestLedgerResponse = await sorobanServer
-          .getLatestLedger();
-      expect(latestLedgerResponse.error, isNull);
-      expect(latestLedgerResponse.sequence, isNotNull);
+  test('events are filtered by topic and read page by page', () async {
+    final source = await fundedKeyPair(_server);
+    final client = await deployContract(
+      _server,
+      'soroban_events_contract',
+      source: source,
+    );
+    final contractId = client.getContractId();
+    final increment = InvokeContractHostFunction(contractId, 'increment');
+    final topics = [
+      XdrSCVal.forSymbol('COUNTER').toBase64EncodedXdrString(),
+      XdrSCVal.forSymbol('increment').toBase64EncodedXdrString(),
+    ];
 
-      int currentLedger = latestLedgerResponse.sequence!;
-      int startLedger = currentLedger > 100 ? currentLedger - 100 : 1;
+    final transaction = await _buildCall(increment, source: source);
+    final simulation = await simulate(
+      _server,
+      SimulateTransactionRequest(transaction),
+    );
+    final simulatedEvent = simulation.diagnosticEvents!
+        .map((diagnostic) => diagnostic.event)
+        .where((event) => event.type == XdrContractEventType.CONTRACT)
+        .single;
+    final body = simulatedEvent.body.v0!;
+    expect(
+      body.topics.map((topic) => topic.toBase64EncodedXdrString()),
+      topics,
+    );
+    expect(body.data.u32!.uint32, 1);
 
-      // First request to get a cursor
-      GetLedgersRequest firstRequest = GetLedgersRequest(
-        startLedger: startLedger,
-        paginationOptions: PaginationOptions(limit: 5),
-      );
+    applySimulation(transaction, simulation);
+    final first = await signAndSend(_server, transaction, source: source);
+    final second = await simulateAndSend(_server, increment, source: source);
 
-      GetLedgersResponse firstResponse = await sorobanServer.getLedgers(
-        firstRequest,
-      );
-      expect(firstResponse.error, isNull);
-      expect(firstResponse.cursor, isNotNull);
+    final startLedger = first.ledger!;
+    // The network refuses a request that has both a cursor and a ledger.
+    Future<GetEventsResponse> read({
+      int? endLedger,
+      String? cursor,
+      int? limit,
+      String? secondTopic,
+    }) async => answered(
+      await _server.getEvents(
+        GetEventsRequest(
+          startLedger: cursor == null ? startLedger : null,
+          endLedger: endLedger,
+          filters: [
+            EventFilter(
+              type: 'contract',
+              contractIds: [contractId],
+              topics: [
+                TopicFilter(['*', secondTopic ?? topics.last]),
+              ],
+            ),
+          ],
+          paginationOptions: PaginationOptions(cursor: cursor, limit: limit),
+        ),
+      ),
+    );
 
-      String cursor = firstResponse.cursor!;
+    // The end ledger is exclusive.
+    final afterSecond = second.ledger! + 1;
+    _expectCounterEvent(
+      await read(endLedger: second.ledger!),
+      invocation: first,
+      contractId: contractId,
+      topics: topics,
+      counter: 1,
+    );
+    final firstPage = await read(endLedger: afterSecond, limit: 1);
+    _expectCounterEvent(
+      firstPage,
+      invocation: first,
+      contractId: contractId,
+      topics: topics,
+      counter: 1,
+    );
+    expect(firstPage.oldestLedger, lessThanOrEqualTo(startLedger));
+    expect(firstPage.latestLedger, greaterThanOrEqualTo(second.ledger!));
+    expect(
+      int.parse(firstPage.latestLedgerCloseTime!),
+      greaterThan(int.parse(firstPage.oldestLedgerCloseTime!)),
+    );
 
-      // Second request using cursor (startLedger must be omitted when using cursor)
-      GetLedgersRequest secondRequest = GetLedgersRequest(
-        paginationOptions: PaginationOptions(cursor: cursor, limit: 3),
-      );
+    final secondPage = await read(cursor: firstPage.cursor, limit: 1);
+    _expectCounterEvent(
+      secondPage,
+      invocation: second,
+      contractId: contractId,
+      topics: topics,
+      counter: 2,
+    );
 
-      GetLedgersResponse secondResponse = await sorobanServer.getLedgers(
-        secondRequest,
-      );
-
-      // Validate the second response structure
-      expect(
-        secondResponse.error,
-        isNull,
-        reason: 'Second request should not have error',
-      );
-      expect(
-        secondResponse.ledgers,
-        isNotNull,
-        reason: 'Ledgers should not be null',
-      );
-      if (secondResponse.ledgers!.isNotEmpty) {
-        expect(
-          secondResponse.ledgers!.length,
-          lessThanOrEqualTo(3),
-          reason: 'Should not exceed requested limit of 3',
-        );
-      }
-      expect(
-        secondResponse.latestLedger,
-        greaterThan(0),
-        reason: 'Latest ledger should be greater than 0',
-      );
-    });
-
-    test('test getLedgers verifies ledger sequence ordering', () async {
-      // Get latest ledger to determine a valid start point
-      GetLatestLedgerResponse latestLedgerResponse = await sorobanServer
-          .getLatestLedger();
-      expect(latestLedgerResponse.error, isNull);
-      expect(latestLedgerResponse.sequence, isNotNull);
-
-      int currentLedger = latestLedgerResponse.sequence!;
-      int startLedger = currentLedger > 50 ? currentLedger - 50 : 1;
-
-      GetLedgersRequest request = GetLedgersRequest(
-        startLedger: startLedger,
-        paginationOptions: PaginationOptions(limit: 10),
-      );
-
-      GetLedgersResponse response = await sorobanServer.getLedgers(request);
-
-      expect(response.error, isNull);
-      expect(response.ledgers, isNotNull);
-      expect(
-        response.ledgers!.length,
-        greaterThan(1),
-        reason: 'Should have multiple ledgers to test ordering',
-      );
-
-      // Verify ledgers are in ascending order
-      for (int i = 1; i < response.ledgers!.length; i++) {
-        expect(
-          response.ledgers![i].sequence,
-          greaterThan(response.ledgers![i - 1].sequence),
-          reason: 'Ledgers should be in ascending sequence order',
-        );
-      }
-    });
-
-    test('test getLedgers without pagination options', () async {
-      // Get latest ledger to determine a valid start point
-      GetLatestLedgerResponse latestLedgerResponse = await sorobanServer
-          .getLatestLedger();
-      expect(latestLedgerResponse.error, isNull);
-      expect(latestLedgerResponse.sequence, isNotNull);
-
-      int currentLedger = latestLedgerResponse.sequence!;
-      int startLedger = currentLedger > 100 ? currentLedger - 100 : 1;
-
-      // Request without pagination options (should use default limit)
-      GetLedgersRequest request = GetLedgersRequest(startLedger: startLedger);
-
-      GetLedgersResponse response = await sorobanServer.getLedgers(request);
-
-      expect(
-        response.error,
-        isNull,
-        reason: 'Should not have error without pagination',
-      );
-      expect(response.ledgers, isNotNull, reason: 'Ledgers should not be null');
-      expect(
-        response.ledgers!.length,
-        greaterThan(0),
-        reason: 'Should return at least one ledger without pagination',
-      );
-      expect(
-        response.cursor,
-        isNotNull,
-        reason: 'Cursor should not be nil in unpaginated response',
-      );
-    });
-
-    test('test getLedgers with different limits', () async {
-      // Get latest ledger to determine a valid start point
-      GetLatestLedgerResponse latestLedgerResponse = await sorobanServer
-          .getLatestLedger();
-      expect(latestLedgerResponse.error, isNull);
-      expect(latestLedgerResponse.sequence, isNotNull);
-
-      int currentLedger = latestLedgerResponse.sequence!;
-      int startLedger = currentLedger > 100 ? currentLedger - 100 : 1;
-
-      // Test with limit of 1
-      GetLedgersRequest request1 = GetLedgersRequest(
-        startLedger: startLedger,
-        paginationOptions: PaginationOptions(limit: 1),
-      );
-
-      GetLedgersResponse response1 = await sorobanServer.getLedgers(request1);
-      expect(response1.error, isNull);
-      expect(response1.ledgers, isNotNull);
-      expect(
-        response1.ledgers!.length,
-        equals(1),
-        reason: 'Should return exactly 1 ledger',
-      );
-
-      // Test with limit of 10
-      GetLedgersRequest request10 = GetLedgersRequest(
-        startLedger: startLedger,
-        paginationOptions: PaginationOptions(limit: 10),
-      );
-
-      GetLedgersResponse response10 = await sorobanServer.getLedgers(request10);
-      expect(response10.error, isNull);
-      expect(response10.ledgers, isNotNull);
-      expect(
-        response10.ledgers!.length,
-        greaterThan(0),
-        reason: 'Should return at least one ledger',
-      );
-      expect(
-        response10.ledgers!.length,
-        lessThanOrEqualTo(10),
-        reason: 'Should not exceed limit of 10',
-      );
-    });
-
-    test('test getLedgers validates all response fields', () async {
-      // Get latest ledger to determine a valid start point
-      GetLatestLedgerResponse latestLedgerResponse = await sorobanServer
-          .getLatestLedger();
-      expect(latestLedgerResponse.error, isNull);
-      expect(latestLedgerResponse.sequence, isNotNull);
-
-      int currentLedger = latestLedgerResponse.sequence!;
-      int startLedger = currentLedger > 50 ? currentLedger - 50 : 1;
-
-      GetLedgersRequest request = GetLedgersRequest(
-        startLedger: startLedger,
-        paginationOptions: PaginationOptions(limit: 3),
-      );
-
-      GetLedgersResponse response = await sorobanServer.getLedgers(request);
-
-      expect(response.error, isNull);
-
-      // Validate all top-level response fields
-      expect(response.ledgers, isNotNull);
-      expect(response.latestLedger, isNotNull);
-      expect(response.latestLedgerCloseTime, isNotNull);
-      expect(response.oldestLedger, isNotNull);
-      expect(response.oldestLedgerCloseTime, isNotNull);
-      expect(response.cursor, isNotNull);
-
-      // Validate ledger info fields for each ledger
-      for (LedgerInfo ledger in response.ledgers!) {
-        expect(
-          ledger.hash,
-          isNotEmpty,
-          reason: 'Each ledger should have a hash',
-        );
-        expect(
-          ledger.sequence,
-          greaterThan(0),
-          reason: 'Each ledger should have a valid sequence',
-        );
-        expect(
-          ledger.ledgerCloseTime,
-          isNotEmpty,
-          reason: 'Each ledger should have a close time',
-        );
-        expect(
-          ledger.headerXdr,
-          isNotNull,
-          reason: 'Each ledger should have headerXdr',
-        );
-        expect(
-          ledger.metadataXdr,
-          isNotNull,
-          reason: 'Each ledger should have metadataXdr',
-        );
-      }
-    });
-
-    test('test getLedgers error handling with invalid start ledger', () async {
-      // Get latest ledger to determine boundaries
-      GetLatestLedgerResponse latestLedgerResponse = await sorobanServer
-          .getLatestLedger();
-      expect(latestLedgerResponse.error, isNull);
-      expect(latestLedgerResponse.sequence, isNotNull);
-
-      // Try with a start ledger far in the future (invalid)
-      int invalidStartLedger = latestLedgerResponse.sequence! + 1000000;
-
-      GetLedgersRequest request = GetLedgersRequest(
-        startLedger: invalidStartLedger,
-        paginationOptions: PaginationOptions(limit: 5),
-      );
-
-      try {
-        GetLedgersResponse response = await sorobanServer.getLedgers(request);
-        // If we get a response, it should have an error
-        expect(
-          response.error,
-          isNotNull,
-          reason: 'Should have error for invalid start ledger',
-        );
-      } catch (e) {
-        // It's also acceptable to throw an exception
-        expect(
-          e,
-          isNotNull,
-          reason: 'Should throw exception for invalid start ledger',
-        );
-      }
-    });
-
-    test('test getLedgers with recent ledger', () async {
-      // Get the most recent ledger
-      GetLatestLedgerResponse latestLedgerResponse = await sorobanServer
-          .getLatestLedger();
-      expect(latestLedgerResponse.error, isNull);
-      expect(latestLedgerResponse.sequence, isNotNull);
-
-      int latestLedger = latestLedgerResponse.sequence!;
-
-      // Request starting from a very recent ledger
-      int startLedger = latestLedger > 10 ? latestLedger - 10 : 1;
-
-      GetLedgersRequest request = GetLedgersRequest(
-        startLedger: startLedger,
-        paginationOptions: PaginationOptions(limit: 5),
-      );
-
-      GetLedgersResponse response = await sorobanServer.getLedgers(request);
-
-      expect(
-        response.error,
-        isNull,
-        reason: 'Should not have error for recent ledger',
-      );
-      expect(
-        response.ledgers,
-        isNotNull,
-        reason: 'Should have ledgers for recent start',
-      );
-      expect(
-        response.ledgers!.length,
-        greaterThan(0),
-        reason: 'Should return at least one recent ledger',
-      );
-
-      // Verify the first ledger sequence is at or after the start
-      expect(
-        response.ledgers!.first.sequence,
-        greaterThanOrEqualTo(startLedger),
-        reason: 'First ledger should be at or after start ledger',
-      );
-    });
+    final withoutHit = await read(
+      endLedger: afterSecond,
+      secondTopic: XdrSCVal.forSymbol('decrement').toBase64EncodedXdrString(),
+    );
+    expect(withoutHit.events, isEmpty);
   });
 }

@@ -1,301 +1,259 @@
-// Copyright 2026 The Stellar Flutter SDK Authors. All rights reserved.
-// Use of this source code is governed by a license that can be
-// found in the LICENSE file.
-
-// Integration tests for the Stellar Asset Contract client (SACClient) on
-// testnet.
-//
-// 'SAC client against testnet' deploys the Stellar Asset Contract of a classic
-// TEST asset and checks, in order: the trustlines and the issuer's payment to A;
-// the detection of the embedded spec by SorobanClient (17 functions); the
-// read-only balance, decimals, name and symbol; a transfer from A to B with A as
-// the source; a transfer from A to a muxed account of B, with the decoded
-// transfer event; a transfer with the issuer as the source, which needs A's
-// authorization entry; and the read-only reads of the native (XLM) contract.
-//
-// 'SAC transfer to a muxed contract' transfers to a muxed contract address (W...)
-// and checks the to_muxed_id of its transfer event and the balance of the base
-// contract.
-
+@Timeout(Duration(minutes: 5))
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 import '../tests_util.dart';
+import 'horizon_test_support.dart';
+import 'soroban_test_support.dart';
 
-const String _testnetRpcUrl = 'https://soroban-testnet.stellar.org';
+final _server = SorobanServer(testnetRpcUrl);
 
-/// The contract id of the native asset on testnet.
-const String _testnetXlmContractId =
-    'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';
+typedef _IssuedAsset = ({
+  Asset asset,
+  String contractId,
+  KeyPair issuer,
+  KeyPair holderA,
+  KeyPair holderB,
+});
 
-/// The accounts and the Stellar Asset Contract of one test.
-class _Context {
-  _Context({
-    required this.issuer,
-    required this.a,
-    required this.b,
-    required this.asset,
-    required this.sacId,
-  });
-
-  final KeyPair issuer;
-  final KeyPair a;
-  final KeyPair b;
-  final Asset asset;
-  final String sacId;
-}
-
-/// Creates three funded accounts and derives the contract id of their TEST
-/// asset. Each network test calls it, so every test stands alone.
-Future<_Context> _createContext(SorobanServer server, StellarSDK sdk) async {
-  final issuer = KeyPair.random();
-  final a = KeyPair.random();
-  final b = KeyPair.random();
-  for (final keyPair in [issuer, a, b]) {
-    await fundTestAccountAndAwaitVisibility(
-      keyPair.accountId,
-      rpc: server,
-      horizon: sdk,
-    );
-  }
+/// Issues a new asset TEST, opens the trustlines of two holders, pays 1000
+/// TEST to the first one and deploys the contract of the asset at the ID that
+/// the asset gives. The network has to store the deployment, which takes
+/// [constructorArgs] as they are, as a host function of the type [deployedAs].
+Future<_IssuedAsset> _issueAsset({
+  List<XdrSCVal>? constructorArgs,
+  required XdrHostFunctionType deployedAs,
+}) async {
+  final sdk = StellarSDK.TESTNET;
+  final [issuer, holderA, holderB] = await Future.wait([
+    fundedKeyPair(_server, horizon: sdk),
+    fundedKeyPair(_server, horizon: sdk),
+    fundedKeyPair(_server, horizon: sdk),
+  ]);
   final asset = AssetTypeCreditAlphaNum4('TEST', issuer.accountId);
-  return _Context(
-    issuer: issuer,
-    a: a,
-    b: b,
-    asset: asset,
-    sacId: asset.contractId(Network.TESTNET),
+  final issued = await submit(
+    sdk,
+    [
+      for (final holder in [holderA, holderB])
+        ChangeTrustOperationBuilder(
+          asset,
+          ChangeTrustOperationBuilder.MAX_LIMIT,
+        ).setSourceAccount(holder.accountId).build(),
+      PaymentOperationBuilder(holderA.accountId, asset, '1000').build(),
+    ],
+    source: await sdk.accounts.account(issuer.accountId),
+    signers: [issuer, holderA, holderB],
   );
-}
+  await awaitLedger(_server, issued.ledger);
 
-/// Sets up the trustlines of A and B, deploys the Stellar Asset Contract of
-/// the asset, and pays A 1000 TEST from the issuer.
-Future<void> _prepareSac(
-  SorobanServer server,
-  StellarSDK sdk,
-  _Context c,
-) async {
-  // Trustlines: one issuer transaction with a change-trust operation for each
-  // of A and B as source.
-  final issuerAccount = await server.getAccount(c.issuer.accountId);
-  expect(issuerAccount, isNotNull);
-  final trustA = ChangeTrustOperationBuilder(c.asset, '1000000');
-  trustA.setSourceAccount(c.a.accountId);
-  final trustB = ChangeTrustOperationBuilder(c.asset, '1000000');
-  trustB.setSourceAccount(c.b.accountId);
-  final trustTx = TransactionBuilder(
-    issuerAccount!,
-  ).addOperation(trustA.build()).addOperation(trustB.build()).build();
-  trustTx.sign(c.issuer, Network.TESTNET);
-  trustTx.sign(c.a, Network.TESTNET);
-  trustTx.sign(c.b, Network.TESTNET);
-  final trustResponse = await sdk.submitTransaction(trustTx);
-  expect(trustResponse.success, isTrue);
-  await Future.delayed(const Duration(seconds: 5));
-
-  // Deploy the Stellar Asset Contract with the issuer as source.
-  final deployOperation = InvokeHostFuncOpBuilder(
-    DeploySACWithAssetHostFunction(c.asset),
-  ).build();
-  final deployOptions = AssembledTransactionOptions(
-    clientOptions: ClientOptions(
-      sourceAccountKeyPair: c.issuer,
-      contractId: c.sacId,
-      network: Network.TESTNET,
-      rpcUrl: _testnetRpcUrl,
-      server: server,
-    ),
-    methodOptions: MethodOptions(),
-    method: 'deploy_sac',
+  final deployed = await simulateAndSend(
+    _server,
+    DeploySACWithAssetHostFunction(asset, constructorArgs: constructorArgs),
+    source: issuer,
   );
-  final deployTx = await AssembledTransaction.buildWithOp(
-    operation: deployOperation,
-    options: deployOptions,
-  );
-  final deployResponse = await deployTx.signAndSend();
-  expect(deployResponse.status, GetTransactionResponse.STATUS_SUCCESS);
+  final contractId = asset.contractId(Network.TESTNET);
   expect(
-    StrKey.encodeContractIdHex(deployResponse.getCreatedContractId()!),
-    c.sacId,
+    StrKey.encodeContractIdHex(deployed.getCreatedContractId()!),
+    contractId,
   );
-
-  // The issuer pays A 1000 TEST.
-  await Future.delayed(const Duration(seconds: 5));
-  final issuerAfterDeploy = await server.getAccount(c.issuer.accountId);
-  expect(issuerAfterDeploy, isNotNull);
-  final payment = PaymentOperationBuilder(c.a.accountId, c.asset, '1000');
-  final paymentTx = TransactionBuilder(
-    issuerAfterDeploy!,
-  ).addOperation(payment.build()).build();
-  paymentTx.sign(c.issuer, Network.TESTNET);
-  final paymentResponse = await sdk.submitTransaction(paymentTx);
-  expect(paymentResponse.success, isTrue);
-  await Future.delayed(const Duration(seconds: 5));
+  final operation = deployed.xdrTransactionEnvelope!.v1!.tx.operations.single;
+  expect(operation.body.invokeHostFunctionOp!.function.type, deployedAs);
+  return (
+    asset: asset,
+    contractId: contractId,
+    issuer: issuer,
+    holderA: holderA,
+    holderB: holderB,
+  );
 }
+
+SACClient _openClient(Asset asset, {required KeyPair source}) =>
+    SACClient.forAsset(
+      asset: asset,
+      sourceAccountKeyPair: source,
+      network: Network.TESTNET,
+      rpcUrl: testnetRpcUrl,
+      server: _server,
+    );
+
+SACClient _openReader(Asset asset) => SACClient.readOnlyForAsset(
+  asset: asset,
+  network: Network.TESTNET,
+  rpcUrl: testnetRpcUrl,
+  server: _server,
+);
 
 void main() {
-  test(
-    'SAC client against testnet',
-    timeout: const Timeout(Duration(minutes: 10)),
-    () async {
-      final sorobanServer = SorobanServer(_testnetRpcUrl);
-      final sdk = StellarSDK.TESTNET;
-      final c = await _createContext(sorobanServer, sdk);
-      await _prepareSac(sorobanServer, sdk, c);
-      final aId = c.a.accountId;
-      final bId = c.b.accountId;
-      final issuerId = c.issuer.accountId;
+  test('an asset is read and transferred through its contract', () async {
+    final (
+      :asset,
+      :contractId,
+      :issuer,
+      :holderA,
+      :holderB,
+    ) = await _issueAsset(
+      deployedAs: XdrHostFunctionType.HOST_FUNCTION_TYPE_CREATE_CONTRACT,
+    );
+    final a = Address.forAccountId(holderA.accountId);
+    final b = Address.forAccountId(holderB.accountId);
 
-      // Detection: the embedded spec of a SAC has 17 functions.
-      final detected = await SorobanClient.forClientOptions(
-        options: ClientOptions(
-          sourceAccountKeyPair: c.a,
-          contractId: c.sacId,
-          network: Network.TESTNET,
-          rpcUrl: _testnetRpcUrl,
-          server: sorobanServer,
-        ),
-      );
-      expect(detected.getMethodNames(), hasLength(17));
+    // The contract has no wasm that holds a specification.
+    final detected = await SorobanClient.forClientOptions(
+      options: testnetClientOptions(
+        _server,
+        contractId: contractId,
+        source: holderA,
+      ),
+    );
+    expect(
+      detected.getMethodNames(),
+      unorderedEquals([
+        'admin',
+        'allowance',
+        'approve',
+        'authorized',
+        'balance',
+        'burn',
+        'burn_from',
+        'clawback',
+        'decimals',
+        'mint',
+        'name',
+        'set_admin',
+        'set_authorized',
+        'symbol',
+        'transfer',
+        'transfer_from',
+        'trust',
+      ]),
+    );
 
-      // Read-only reads of the TEST asset.
-      final readOnly = SACClient.readOnlyForAsset(
-        asset: c.asset,
+    final reader = _openReader(asset);
+    expect(reader.contractId, contractId);
+    expect(await reader.decimals(), 7);
+    expect(await reader.name(), 'TEST:${issuer.accountId}');
+    expect(await reader.symbol(), 'TEST');
+
+    Future<void> expectBalances({required int ofA, required int ofB}) async {
+      expect(await reader.balance(a), BigInt.from(ofA));
+      expect(await reader.balance(b), BigInt.from(ofB));
+    }
+
+    // The issuer paid 1000 TEST, and an amount has 7 decimals.
+    await expectBalances(ofA: 10000000000, ofB: 0);
+    for (final client in [
+      SACClient.readOnlyForContractId(
+        contractId: contractId,
         network: Network.TESTNET,
-        rpcUrl: _testnetRpcUrl,
-        server: sorobanServer,
-      );
-      expect(readOnly.contractId, c.sacId);
-      expect(
-        await readOnly.balance(Address.forAccountId(aId)),
-        BigInt.from(10000000000),
-      );
-      expect(await readOnly.decimals(), 7);
-      expect(await readOnly.name(), 'TEST:$issuerId');
-      expect(await readOnly.symbol(), 'TEST');
-
-      // A to B, with A as the source.
-      final clientA = SACClient.forAsset(
-        asset: c.asset,
-        sourceAccountKeyPair: c.a,
+        rpcUrl: testnetRpcUrl,
+        server: _server,
+      ),
+      SACClient.forContractId(
+        contractId: contractId,
+        sourceAccountKeyPair: holderA,
         network: Network.TESTNET,
-        rpcUrl: _testnetRpcUrl,
-        server: sorobanServer,
-      );
-      final toB = await clientA.transferAndSend(
-        to: Address.forAccountId(bId),
+        rpcUrl: testnetRpcUrl,
+        server: _server,
+      ),
+    ]) {
+      expect(await client.balance(a), BigInt.from(10000000000));
+    }
+
+    final clientOfA = _openClient(asset, source: holderA);
+    await awaitSuccess(
+      _server,
+      await clientOfA.transferAndSend(
+        to: b,
         amount: SACClient.toBaseUnits('100'),
-      );
-      expect(toB.status, GetTransactionResponse.STATUS_SUCCESS);
-      expect(
-        await readOnly.balance(Address.forAccountId(bId)),
-        BigInt.from(1000000000),
-      );
-      expect(
-        await readOnly.balance(Address.forAccountId(aId)),
-        BigInt.from(9000000000),
-      );
+      ),
+    );
+    await expectBalances(ofA: 9000000000, ofB: 1000000000);
 
-      // A to a muxed account of B.
-      final muxedB = Address.forMuxedAccountId(
-        MuxedAccount(bId, BigInt.from(4242)).accountId,
-      );
-      final muxedTx = await clientA.transfer(
-        from: Address.forAccountId(aId),
-        to: muxedB,
-        amount: BigInt.from(250000000),
-      );
-      final muxedResponse = await muxedTx.signAndSend();
-      expect(muxedResponse.status, GetTransactionResponse.STATUS_SUCCESS);
-      final muxedEvent = transferEvent(muxedResponse);
-      final muxedTopics = muxedEvent.body.v0!.topics;
-      expect(Address.fromXdrSCVal(muxedTopics[2]).accountId, bId);
-      final muxedData = eventDataMap(muxedEvent);
-      expect(muxedData['amount']!.toBigInt(), BigInt.from(250000000));
-      expect(muxedData['to_muxed_id']!.u64!.uint64, BigInt.from(4242));
-      expect(
-        await readOnly.balance(Address.forAccountId(bId)),
-        BigInt.from(1250000000),
-      );
+    // A transfer to a muxed account credits the account, and the event carries
+    // the ID.
+    final muxedAmount = BigInt.from(250000000);
+    final muxedId = BigInt.from(4242);
+    final muxedTransfer = await clientOfA.transfer(
+      from: a,
+      to: Address.forMuxedAccountId(
+        MuxedAccount(holderB.accountId, muxedId).accountId,
+      ),
+      amount: muxedAmount,
+    );
+    final muxedResponse = await muxedTransfer.signAndSend();
+    await awaitSuccess(_server, muxedResponse);
+    final event = transferEvent(muxedResponse);
+    expect(
+      event.body.v0!.topics.map((topic) => topic.toBase64EncodedXdrString()),
+      [
+        XdrSCVal.forSymbol('transfer'),
+        a.toXdrSCVal(),
+        b.toXdrSCVal(),
+        XdrSCVal.forString('TEST:${issuer.accountId}'),
+      ].map((topic) => topic.toBase64EncodedXdrString()),
+    );
+    final data = eventDataMap(event);
+    expect(data['amount']!.toBigInt(), muxedAmount);
+    expect(data['to_muxed_id']!.u64!.uint64, muxedId);
+    await expectBalances(ofA: 8750000000, ofB: 1250000000);
 
-      // The issuer as the source; A authorizes its transfer.
-      final clientIssuer = SACClient.forAsset(
-        asset: c.asset,
-        sourceAccountKeyPair: c.issuer,
-        network: Network.TESTNET,
-        rpcUrl: _testnetRpcUrl,
-        server: sorobanServer,
-      );
-      final authTx = await clientIssuer.transfer(
-        from: Address.forAccountId(aId),
-        to: Address.forAccountId(bId),
-        amount: SACClient.toBaseUnits('10.5'),
-      );
-      expect(authTx.needsNonInvokerSigningBy(), [aId]);
-      await authTx.signAuthEntries(signerKeyPair: c.a);
-      final authResponse = await authTx.signAndSend();
-      expect(authResponse.status, GetTransactionResponse.STATUS_SUCCESS);
-      expect(
-        await readOnly.balance(Address.forAccountId(bId)),
-        BigInt.from(1355000000),
-      );
+    // The issuer is the source account, so A authorizes the transfer with an
+    // entry.
+    final authorizedTransfer = await _openClient(
+      asset,
+      source: issuer,
+    ).transfer(from: a, to: b, amount: SACClient.toBaseUnits('10.5'));
+    expect(authorizedTransfer.needsNonInvokerSigningBy(), [holderA.accountId]);
+    await authorizedTransfer.signAuthEntries(signerKeyPair: holderA);
+    await awaitSuccess(_server, await authorizedTransfer.signAndSend());
+    await expectBalances(ofA: 8645000000, ofB: 1355000000);
 
-      // The native asset's contract on testnet.
-      final xlm = SACClient.readOnlyForAsset(
-        asset: Asset.NATIVE,
-        network: Network.TESTNET,
-        rpcUrl: _testnetRpcUrl,
-        server: sorobanServer,
-      );
-      expect(xlm.contractId, _testnetXlmContractId);
-      expect(
-        await xlm.balance(Address.forAccountId(aId)),
-        greaterThan(BigInt.zero),
-      );
-      expect(await xlm.decimals(), 7);
-      expect(await xlm.name(), 'native');
-      expect(await xlm.symbol(), 'native');
-    },
-  );
+    // The contract of every asset reports a balance that is too low with this
+    // code.
+    const balanceError = 10;
+    await expectLater(
+      clientOfA.transferAndSend(to: b, amount: BigInt.from(8645000001)),
+      throwsContractError(balanceError),
+    );
 
-  test(
-    'SAC transfer to a muxed contract',
-    timeout: const Timeout(Duration(minutes: 10)),
-    () async {
-      final sorobanServer = SorobanServer(_testnetRpcUrl);
-      final sdk = StellarSDK.TESTNET;
-      final c = await _createContext(sorobanServer, sdk);
-      await _prepareSac(sorobanServer, sdk, c);
+    final nativeReader = _openReader(Asset.NATIVE);
+    expect(
+      nativeReader.contractId,
+      'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC',
+    );
+    // Friendbot starts an account with 10,000 XLM, and B is the source of no
+    // transaction, so it paid no fee.
+    expect(await nativeReader.balance(b), BigInt.from(100000000000));
+    expect(await nativeReader.decimals(), 7);
+    expect(await nativeReader.name(), 'native');
+    expect(await nativeReader.symbol(), 'native');
+  });
 
-      final clientA = SACClient.forAsset(
-        asset: c.asset,
-        sourceAccountKeyPair: c.a,
-        network: Network.TESTNET,
-        rpcUrl: _testnetRpcUrl,
-        server: sorobanServer,
-      );
-      final muxedContract = MuxedContract(c.sacId, BigInt.from(7)).toAddress();
-      final tx = await clientA.transfer(
-        from: Address.forAccountId(c.a.accountId),
-        to: muxedContract,
-        amount: BigInt.from(50000000),
-      );
-      final response = await tx.signAndSend();
-      expect(response.status, GetTransactionResponse.STATUS_SUCCESS);
+  test('a transfer to a muxed contract credits the contract', () async {
+    final issued = await _issueAsset(
+      constructorArgs: [],
+      deployedAs: XdrHostFunctionType.HOST_FUNCTION_TYPE_CREATE_CONTRACT_V2,
+    );
+    final client = _openClient(issued.asset, source: issued.holderA);
+    final amount = BigInt.from(50000000);
+    final id = BigInt.from(7);
+    final a = Address.forAccountId(issued.holderA.accountId);
+    final transfer = await client.transfer(
+      from: a,
+      to: Address.forMuxedContract(contractId: issued.contractId, id: id),
+      amount: amount,
+    );
+    final response = await transfer.signAndSend();
+    await awaitSuccess(_server, response);
 
-      final event = transferEvent(response);
-      expect(eventDataMap(event)['to_muxed_id']!.u64!.uint64, BigInt.from(7));
-
-      final readOnly = SACClient.readOnlyForAsset(
-        asset: c.asset,
-        network: Network.TESTNET,
-        rpcUrl: _testnetRpcUrl,
-        server: sorobanServer,
-      );
-      expect(
-        await readOnly.balance(Address.forContractId(c.sacId)),
-        BigInt.from(50000000),
-      );
-    },
-  );
+    final data = eventDataMap(transferEvent(response));
+    expect(data['amount']!.toBigInt(), amount);
+    expect(data['to_muxed_id']!.u64!.uint64, id);
+    // A held 1000 TEST, and the contract without the ID is credited.
+    expect(await client.balance(a), BigInt.from(9950000000));
+    expect(
+      await client.balance(Address.forContractId(issued.contractId)),
+      amount,
+    );
+  });
 }

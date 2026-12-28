@@ -1,177 +1,121 @@
+@Timeout(Duration(minutes: 5))
 import 'dart:convert';
-import 'dart:math';
 import 'dart:typed_data';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
-import '../tests_util.dart';
+
+import 'soroban_test_support.dart';
+
+final _server = SorobanServer(testnetRpcUrl);
 
 void main() {
-  String testOn = 'testnet'; //'futurenet';
-
-  final String rpcUrl = testOn == 'testnet'
-      ? "https://soroban-testnet.stellar.org"
-      : "https://rpc-futurenet.stellar.org";
-  SorobanServer sorobanServer = SorobanServer(rpcUrl);
-  StellarSDK sdk = testOn == 'testnet'
-      ? StellarSDK.TESTNET
-      : StellarSDK.FUTURENET;
-  Network network = testOn == 'testnet' ? Network.TESTNET : Network.FUTURENET;
-
-  // The owner fixture exposes set_executable(tag, wasm_hash) and
-  // get_executable(tag) over the CAP-85 host functions; its source lives in this
-  // repo under tools/p28-owner-fixture.
-  String ownerFixturePath = "test/wasm/p28_owner_fixture.wasm";
-  String targetContractPath = "test/wasm/soroban_hello_world_contract.wasm";
-  String executableTag = 'sdk-e2e-v1';
-
-  test('external reference lifecycle against a live network', () async {
-    final keyPair = KeyPair.random();
-    await fundTestAccountAndAwaitVisibility(
-      keyPair.accountId,
-      rpc: sorobanServer,
-      horizon: sdk,
-      useFuturenet: testOn != 'testnet',
+  // An external reference (CAP-85) names a contract and a tag under which it
+  // stores the hash of the code. The source of the owner contract, which
+  // stores these entries, is in tools/p28-owner-fixture.
+  test('a contract runs the code of an external reference', () async {
+    final source = await fundedKeyPair(_server);
+    final ownerClient = await deployContract(
+      _server,
+      'p28_owner_fixture',
+      source: source,
     );
+    expect(ownerClient.getMethodNames(), contains('set_executable'));
+    final owner = Address.forContractId(ownerClient.getContractId());
 
-    // Install and deploy the owner fixture holding the executable tag entries.
-    final ownerWasmHash = await SorobanClient.install(
-      installRequest: InstallRequest(
-        wasmBytes: await loadContractCode(ownerFixturePath),
-        sourceAccountKeyPair: keyPair,
-        network: network,
-        rpcUrl: rpcUrl,
-        server: sorobanServer,
-      ),
+    final targetWasmHash = await installContract(
+      _server,
+      'soroban_hello_world_contract',
+      source: source,
     );
-    final owner = await SorobanClient.deploy(
-      deployRequest: DeployRequest(
-        sourceAccountKeyPair: keyPair,
-        network: network,
-        rpcUrl: rpcUrl,
-        wasmHash: ownerWasmHash,
-        server: sorobanServer,
-      ),
-    );
-    expect(owner.getMethodNames(), contains('set_executable'));
-    final ownerIdHex = StrKey.decodeContractIdHex(owner.getContractId());
-    final ownerAddress = Address.forContractId(ownerIdHex);
-
-    // Install the target code and write the tag entry naming it.
-    final targetBytes = await loadContractCode(targetContractPath);
-    final targetWasmHash = await SorobanClient.install(
-      installRequest: InstallRequest(
-        wasmBytes: targetBytes,
-        sourceAccountKeyPair: keyPair,
-        network: network,
-        rpcUrl: rpcUrl,
-        server: sorobanServer,
-      ),
-    );
-    await owner.invokeMethod(
+    final targetHashBytes = Util.hexToBytes(targetWasmHash);
+    const tag = 'sdk-e2e-v1';
+    final tagging = await ownerClient.buildInvokeMethodTx(
       name: 'set_executable',
-      args: [
-        XdrSCVal.forString(executableTag),
-        XdrSCVal.forBytes(Util.hexToBytes(targetWasmHash)),
-      ],
+      args: [XdrSCVal.forString(tag), XdrSCVal.forBytes(targetHashBytes)],
+    );
+    final taggedLedger = await awaitSuccess(
+      _server,
+      await tagging.signAndSend(),
     );
 
-    // The reference resolves to the stored wasm hash; an unknown tag answers
-    // an accepted-but-empty read and a null from the resolver.
-    final ref = XdrContractExecutableExternalRef(
-      ownerAddress.toXdr(),
-      Uint8List.fromList(utf8.encode(executableTag)),
+    XdrContractExecutableExternalRef reference(String tag) =>
+        XdrContractExecutableExternalRef(
+          owner.toXdr(),
+          Uint8List.fromList(utf8.encode(tag)),
+        );
+    expect(
+      await _server.getExternalRefWasmHash(reference(tag)),
+      targetHashBytes,
     );
-    final resolved = await sorobanServer.getExternalRefWasmHash(ref);
-    expect(resolved, isNotNull);
-    expect(Util.bytesToHex(resolved!), targetWasmHash);
 
+    // The lookup returns null also when the RPC refuses the ledger key, so the
+    // test reads the key itself too.
     const unusedTag = 'no entry exists under this tag';
     final unusedKey = XdrLedgerKey.forContractData(
-      ownerAddress.toXdr(),
+      owner.toXdr(),
       XdrSCVal.forExecutableTag(unusedTag),
       XdrContractDataDurability.PERSISTENT,
     );
-    final response = await sorobanServer.getLedgerEntries([
-      unusedKey.toBase64EncodedXdrString(),
-    ]);
-    expect(response.error, isNull);
-    expect(response.entries, isNotNull);
-    expect(response.entries, isEmpty);
-    final unusedRef = XdrContractExecutableExternalRef(
-      ownerAddress.toXdr(),
-      Uint8List.fromList(utf8.encode(unusedTag)),
-    );
-    expect(await sorobanServer.getExternalRefWasmHash(unusedRef), isNull);
+    final unused = await ledgerEntries(_server, [
+      unusedKey,
+    ], asOf: taggedLedger);
+    expect(unused.entries, isEmpty);
+    expect(await _server.getExternalRefWasmHash(reference(unusedTag)), isNull);
 
-    // Deploy from the reference with an explicit salt; the created contract id
-    // must match the derivation, and the instance must run the target's code.
-    final random = Random.secure();
-    final salt = Uint8List.fromList(
-      List<int>.generate(32, (_) => random.nextInt(256)),
-    );
-    final predictedContractId = Address.deriveContractId(
-      deployer: Address.forAccountId(keyPair.accountId),
-      salt: salt,
-      network: network,
-    );
+    final salt = randomBytes32();
+    final beforeDeployment = await latestAccountState(_server, source);
     final client = await SorobanClient.deployFromExternalRef(
       deployRequest: DeployFromExternalRefRequest.forTagString(
-        sourceAccountKeyPair: keyPair,
-        network: network,
-        rpcUrl: rpcUrl,
-        executableOwner: ownerAddress,
-        tag: executableTag,
+        sourceAccountKeyPair: source,
+        network: Network.TESTNET,
+        rpcUrl: testnetRpcUrl,
+        executableOwner: owner,
+        tag: tag,
         salt: XdrUint256(salt),
-        server: sorobanServer,
+        server: _server,
       ),
     );
-    expect(client.getContractId(), predictedContractId);
-    expect(client.getMethodNames(), contains('hello'));
+    await awaitTransaction(_server, source, after: beforeDeployment);
+    final contractId = client.getContractId();
+    expect(
+      contractId,
+      Address.deriveContractId(
+        deployer: Address.forAccountId(source.accountId),
+        salt: salt,
+        network: Network.TESTNET,
+      ),
+    );
+    expect(client.getMethodNames(), ['hello']);
 
-    // The instance entry carries the external reference arm naming owner and
-    // tag, and the loading paths recover the target's code through it.
-    final newIdHex = StrKey.decodeContractIdHex(client.getContractId());
-    final instanceEntry = await sorobanServer.getContractData(
-      newIdHex,
+    final instance = (await _server.getContractData(
+      contractId,
       XdrSCVal.forLedgerKeyContractInstance(),
       XdrContractDataDurability.PERSISTENT,
-    );
-    expect(instanceEntry, isNotNull);
-    final executable = instanceEntry!
-        .ledgerEntryDataXdr
-        .contractData
-        ?.val
-        .instance
-        ?.executable;
-    expect(executable, isNotNull);
+    ))!;
+    final executable =
+        instance.ledgerEntryDataXdr.contractData!.val.instance!.executable;
     expect(
-      executable!.type,
+      executable.type,
       XdrContractExecutableType.CONTRACT_EXECUTABLE_EXTERNAL_REF,
     );
+    final storedReference = executable.externalRef!;
     expect(
-      Util.bytesToHex(executable.externalRef!.executableOwner.contractId!.hash),
-      ownerIdHex,
+      storedReference.executableOwner.toStrKey(),
+      ownerClient.getContractId(),
     );
-    expect(
-      executable.externalRef!.tag,
-      Uint8List.fromList(utf8.encode(executableTag)),
-    );
+    expect(storedReference.tag, utf8.encode(tag));
 
-    final codeEntry = await sorobanServer.loadContractCodeForContractId(
-      newIdHex,
-    );
-    expect(codeEntry, isNotNull);
-    expect(codeEntry!.code, equals(targetBytes));
-    final info = await sorobanServer.loadContractInfoForContractId(newIdHex);
-    expect(info, isNotNull);
-    expect(info!.funcs.map((func) => func.name), contains('hello'));
+    final code = (await _server.loadContractCodeForContractId(contractId))!;
+    expect(code.hash.hash, targetHashBytes);
+    expect(code.code, await contractWasm('soroban_hello_world_contract'));
+    final info = (await _server.loadContractInfoForContractId(contractId))!;
+    expect(info.funcs.map((function) => function.name), ['hello']);
 
-    // The deployed instance is live: it answers as the target contract.
-    final result = await client.invokeMethod(
+    final greeting = await client.invokeMethod(
       name: 'hello',
       args: [XdrSCVal.forSymbol('friend')],
     );
-    expect(result.vec![0].sym, 'Hello');
-    expect(result.vec![1].sym, 'friend');
-  }, timeout: const Timeout(Duration(minutes: 8)));
+    expect(greeting.vec!.map((value) => value.sym), ['Hello', 'friend']);
+  });
 }
