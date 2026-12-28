@@ -67,7 +67,6 @@ Future<void> fundTestAccountAndAwaitVisibility(
   String accountId, {
   SorobanServer? rpc,
   StellarSDK? horizon,
-  bool useFuturenet = false,
   Duration pollInterval = const Duration(seconds: 2),
   Duration confirmationInterval = const Duration(seconds: 1),
   int requiredConsecutiveSuccesses = 3,
@@ -81,9 +80,7 @@ Future<void> fundTestAccountAndAwaitVisibility(
 
   Future<bool> fund() async {
     try {
-      return useFuturenet
-          ? await FuturenetFriendBot.fundTestAccount(accountId)
-          : await FriendBot.fundTestAccount(accountId);
+      return await FriendBot.fundTestAccount(accountId);
     } catch (_) {
       return false; // transport failure: the visibility poll decides
     }
@@ -175,34 +172,4 @@ XdrContractEvent transferEvent(GetTransactionResponse response) {
 Map<String, XdrSCVal> eventDataMap(XdrContractEvent event) {
   final entries = event.body.v0!.data.map ?? const <XdrSCMapEntry>[];
   return {for (final entry in entries) entry.key.sym!: entry.val};
-}
-
-class TestUtils {
-  static void resultDeAndEncodingTest(
-    AbstractTransaction transaction,
-    SubmitTransactionResponse response,
-  ) {
-    String? metaXdrStr = response.resultMetaXdr;
-    if (metaXdrStr != null) {
-      XdrTransactionMeta? meta = response.getTransactionMetaResultXdr();
-      assert(meta != null);
-      assert(metaXdrStr == meta!.toBase64EncodedXdrString());
-    }
-
-    String envelopeXdrStr = response.envelopeXdr!;
-    XdrTransactionEnvelope envelope =
-        XdrTransactionEnvelope.fromEnvelopeXdrString(envelopeXdrStr);
-    assert(envelopeXdrStr == envelope.toEnvelopeXdrBase64());
-
-    String resultXdrStr = response.resultXdr!;
-    XdrTransactionResult result =
-        XdrTransactionResult.fromBase64EncodedXdrString(resultXdrStr);
-    assert(resultXdrStr == result.toBase64EncodedXdrString());
-
-    String? feeMetaXdrStr = response.feeMetaXdr;
-    if (feeMetaXdrStr != null) {
-      XdrLedgerEntryChanges changes = response.getFeeMetaXdr()!;
-      assert(feeMetaXdrStr == changes.toBase64EncodedXdrString());
-    }
-  }
 }

@@ -1,89 +1,65 @@
-@Timeout(const Duration(seconds: 400))
+@Timeout(Duration(minutes: 1))
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
+import 'anchor_test_support.dart';
+
+const _clientDomain = 'testsigner.stellargate.com';
+
 void main() {
-  test('testWithStellarTestAnchor', () async {
-    final webAuth = await WebAuth.fromDomain(
-      'testanchor.stellar.org',
-      Network.TESTNET,
-    );
+  test('logs an account in, without and with a memo', () async {
+    final webAuth = await WebAuth.fromDomain(anchorDomain, Network.TESTNET);
+    final user = KeyPair.random();
 
-    final userKeyPair = KeyPair.random();
-    final userAccountId = userKeyPair.accountId;
+    final accountToken = await webAuth.jwtToken(user.accountId, [user]);
+    expect(anchorTokenClaims(accountToken)['sub'], user.accountId);
 
-    final jwt = await webAuth.jwtToken(userAccountId, [userKeyPair]);
-
-    expect(jwt, isNotEmpty);
+    const memo = 1234567890;
+    final memoToken = await webAuth.jwtToken(user.accountId, [
+      user,
+    ], memo: memo);
+    expect(anchorTokenClaims(memoToken)['sub'], '${user.accountId}:$memo');
   });
 
-  /// Integration test: SEP-10 authentication with testanchor.stellar.org and client domain
-  ///
-  /// Uses testsigner.stellargate.com as the client domain signing server.
-  /// Remote signer source: https://github.com/Soneso/go-server-signer
-  test('testWithStellarTestAnchorAndClientDomain', () async {
-    final webAuth = await WebAuth.fromDomain(
-      'testanchor.stellar.org',
-      Network.TESTNET,
+  test('logs an account in with a client domain', () async {
+    final webAuth = await WebAuth.fromDomain(anchorDomain, Network.TESTNET);
+    final user = KeyPair.random();
+
+    final token = await webAuth.jwtToken(
+      user.accountId,
+      [user],
+      clientDomain: _clientDomain,
+      clientDomainSigningDelegate: _signedByClientDomain,
     );
 
-    // Client domain configuration
-    // Remote signer: https://github.com/Soneso/go-server-signer
-    const clientDomain = 'testsigner.stellargate.com';
-    const remoteSigningUrl = 'https://testsigner.stellargate.com/sign-sep-10';
-    const bearerToken =
-        '7b23fe8428e7fb9b3335ed36c39fb5649d3cd7361af8bf88c2554d62e8ca3017';
-
-    // Track callback invocation
-    var callbackInvoked = false;
-
-    // Create callback that calls the remote signing server
-    Future<String> signingCallback(String transactionXdr) async {
-      callbackInvoked = true;
-
-      final httpClient = http.Client();
-      try {
-        final response = await httpClient.post(
-          Uri.parse(remoteSigningUrl),
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': 'Bearer $bearerToken',
-          },
-          body: json.encode({
-            'transaction': transactionXdr,
-            'network_passphrase': 'Test SDF Network ; September 2015',
-          }),
-        );
-
-        if (response.statusCode != 200) {
-          throw Exception('Remote signing failed: ${response.body}');
-        }
-
-        final jsonData = json.decode(response.body) as Map<String, dynamic>;
-        if (!jsonData.containsKey('transaction')) {
-          throw Exception('Invalid server response: ${response.body}');
-        }
-
-        return jsonData['transaction'] as String;
-      } finally {
-        httpClient.close();
-      }
-    }
-
-    final userKeyPair = KeyPair.random();
-    final userAccountId = userKeyPair.accountId;
-
-    final jwt = await webAuth.jwtToken(
-      userAccountId,
-      [userKeyPair],
-      clientDomain: clientDomain,
-      clientDomainSigningDelegate: signingCallback,
-    );
-
-    expect(jwt, isNotEmpty);
-    expect(callbackInvoked, isTrue);
+    expect(anchorTokenClaims(token)['client_domain'], _clientDomain);
   });
+}
+
+/// Lets the signing service of the client domain sign the challenge
+/// transaction.
+///
+/// Source of the service: https://github.com/Soneso/go-server-signer
+Future<String> _signedByClientDomain(String transaction) async {
+  const bearerToken =
+      '7b23fe8428e7fb9b3335ed36c39fb5649d3cd7361af8bf88c2554d62e8ca3017';
+  final response = await http.post(
+    Uri.parse('https://$_clientDomain/sign-sep-10'),
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer $bearerToken',
+    },
+    body: jsonEncode({
+      'transaction': transaction,
+      'network_passphrase': Network.TESTNET.networkPassphrase,
+    }),
+  );
+  if (response.statusCode != 200) {
+    fail('The signing service answered with status ${response.statusCode}');
+  }
+  final answer = jsonDecode(response.body) as Map<String, dynamic>;
+  return answer['transaction'] as String;
 }

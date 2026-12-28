@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 /// The domain of the test anchor of the SDF.
 const anchorDomain = 'testanchor.stellar.org';
@@ -21,4 +22,13 @@ Map<String, dynamic> anchorTokenClaims(String token) {
     // The exception holds the text of the token.
     fail('The payload of the token is not JSON in Base64URL');
   }
+}
+
+/// Logs a new account in at the test anchor with SEP-10. The account does not
+/// exist on the network.
+Future<({String accountId, String token})> logInAtAnchor() async {
+  final user = KeyPair.random();
+  final webAuth = await WebAuth.fromDomain(anchorDomain, Network.TESTNET);
+  final token = await webAuth.jwtToken(user.accountId, [user]);
+  return (accountId: user.accountId, token: token);
 }
