@@ -78,43 +78,51 @@ Future<void> fundTestAccountAndAwaitVisibility(
     throw ArgumentError('Provide at least one of rpc and horizon');
   }
 
-  Future<bool> fund() async {
+  // The last error of each endpoint, null after a success.
+  String? friendbotError;
+  String? rpcError;
+  String? horizonError;
+
+  Future<void> fund() async {
     try {
-      return await FriendBot.fundTestAccount(accountId);
-    } catch (_) {
-      return false; // transport failure: the visibility poll decides
+      final funded = await FriendBot.fundTestAccount(accountId);
+      friendbotError = funded ? null : 'HTTP status other than 200';
+    } catch (error) {
+      friendbotError = '$error'; // the visibility poll decides
     }
   }
-
-  var rpcVisible = rpc == null;
-  var horizonVisible = horizon == null;
 
   Future<bool> visibleEverywhere() async {
     if (rpc != null) {
       try {
-        rpcVisible = await rpc.getAccount(accountId) != null;
-      } catch (_) {
-        rpcVisible = false;
+        final account = await rpc.getAccount(accountId);
+        rpcError = account == null ? 'account not found' : null;
+      } catch (error) {
+        rpcError = '$error';
       }
     }
     if (horizon != null) {
       try {
         await horizon.accounts.account(accountId);
-        horizonVisible = true;
-      } catch (_) {
-        horizonVisible = false;
+        horizonError = null;
+      } catch (error) {
+        horizonError = '$error';
       }
     }
-    return rpcVisible && horizonVisible;
+    return rpcError == null && horizonError == null;
   }
 
-  var funded = await fund();
-  for (var attempt = 1; !funded && attempt < fundingAttempts; attempt++) {
+  await fund();
+  for (
+    var attempt = 1;
+    friendbotError != null && attempt < fundingAttempts;
+    attempt++
+  ) {
     if (await visibleEverywhere()) {
       break;
     }
     await Future.delayed(fundingRetryDelay);
-    funded = await fund();
+    await fund();
   }
 
   final deadline = DateTime.now().add(timeout);
@@ -131,13 +139,13 @@ Future<void> fundTestAccountAndAwaitVisibility(
     consecutiveSuccesses = 0;
     if (DateTime.now().isAfter(deadline)) {
       final endpoints = [
-        if (rpc != null) 'rpc visible: $rpcVisible',
-        if (horizon != null) 'horizon visible: $horizonVisible',
+        'friendbot: ${friendbotError ?? 'success'}',
+        if (rpc != null) 'rpc: ${rpcError ?? 'account served'}',
+        if (horizon != null) 'horizon: ${horizonError ?? 'account served'}',
       ].join(', ');
       throw Exception(
         'Account $accountId is not consistently visible after friendbot '
-        'funding (friendbot success: $funded, $endpoints, waited '
-        '${timeout.inSeconds} seconds)',
+        'funding, waited ${timeout.inSeconds} seconds ($endpoints)',
       );
     }
     await Future.delayed(pollInterval);
