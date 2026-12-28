@@ -2,209 +2,110 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
-// Testnet integration tests for constructor-time policy installation: a
-// wallet deployed with `policies` installs them on the Default context rule
-// via the contract constructor.
-//
-// The deploy transaction is signed by the deployer, not the passkey, so the
-// passkey side is a MockWebAuthnProvider carrying a valid secp256r1 point
-// (the curve's generator) as the public key: it passes client-side curve
-// validation and the on-chain verifier's key canonicalization, and is never
-// used for signing here. A random credential ID gives every run a fresh
-// derived contract address.
-
-import 'dart:math';
-import 'dart:typed_data';
+/// Creating wallets with policies on testnet: the constructor of the wallet
+/// installs them on the Default rule.
+///
+/// The deployer signs the deployment, so no test asks the passkey for a
+/// signature.
+@Timeout(Duration(minutes: 5))
+library;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
-import '../../../tests_util.dart';
-import '../../../unit/smartaccount/core/mock_webauthn_provider.dart';
+import '../../soroban_test_support.dart';
+import 'oz_testnet_support.dart';
+
+final _server = SorobanServer(testnetRpcUrl);
+
+/// A policy for which [threshold] signers of the rule have to sign.
+Map<String, OZPolicyInstallParams> _thresholdPolicy(int threshold) => {
+  build070.thresholdPolicy: OZSimpleThresholdPolicyParams(threshold: threshold),
+};
+
+/// Runs [body] with a kit that has a new account as its deployer and accepts
+/// wallets with [policies], and checks that no passkey signature was asked
+/// for.
+Future<void> _withDeployingKit(
+  Future<void> Function(OZSmartAccountKit kit) body, {
+  Map<String, OZPolicyInstallParams> policies = const {},
+}) async {
+  final provider = SoftwareP256WebAuthnProvider();
+  final config = testnetConfig(
+    build070,
+    deployer: await fundedKeyPair(_server),
+    webauthnProvider: provider,
+    acceptedPolicySets: [policies],
+  );
+  await withKit(config, body);
+  expect(provider.authenticateCalls, 0);
+}
 
 void main() {
-  const rpcUrl = 'https://soroban-testnet.stellar.org';
-  const accountWasmHash =
-      '86b49fe03f7df0ad1c2a28bd8361b923ab57096e09f397f92f0c00ae3bd06d28';
-  const webauthnVerifier =
-      'CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY';
+  test('a kit connects to a wallet with the deployment of its pending '
+      'credential', () async {
+    await _withDeployingKit((kit) async {
+      final created = await kit.walletOperations.createWallet(
+        autoSubmit: false,
+      );
+      expect(kit.isConnected, isFalse);
 
-  /// SimpleThreshold policy contract deployed on testnet.
-  const thresholdPolicy =
-      'CAZJ3UVRY3R3S5C5BH32GMYBRSN23N75ZEEXEOLXOUUAHDFIMVP4AXUC';
-
-  /// Uncompressed secp256r1 generator point: a valid on-curve public key.
-  final p256GeneratorPubKey = Util.hexToBytes(
-    '04'
-    '6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296'
-    '4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5',
-  );
-
-  final random = Random.secure();
-
-  Uint8List randomBytes(int length) => Uint8List.fromList(
-    List<int>.generate(length, (_) => random.nextInt(256)),
-  );
-
-  Future<OZSmartAccountKit> createKit({
-    List<Map<String, OZPolicyInstallParams>> acceptedPolicySets = const [],
-  }) async {
-    final deployer = KeyPair.random();
-    final sorobanServer = SorobanServer(rpcUrl);
-    await fundTestAccountAndAwaitVisibility(
-      deployer.accountId,
-      rpc: sorobanServer,
-    );
-
-    final provider = MockWebAuthnProvider();
-    provider.registrationResult = WebAuthnRegistrationResult(
-      credentialId: randomBytes(16),
-      publicKey: p256GeneratorPubKey,
-      attestationObject: MockWebAuthnProvider.testAttestationObject(),
-      transports: const ['internal'],
-      deviceType: 'multiDevice',
-      backedUp: true,
-    );
-
-    return OZSmartAccountKit.create(
-      config: OZSmartAccountConfig(
-        rpcUrl: rpcUrl,
-        networkPassphrase: Network.TESTNET.networkPassphrase,
-        accountWasmHash: accountWasmHash,
-        webauthnVerifierAddress: webauthnVerifier,
-        webauthnProvider: provider,
-        deployerKeypair: deployer,
-        sorobanServer: sorobanServer,
-        authDigestSchemes: const <String, OZAuthDigestScheme>{
-          accountWasmHash: OZAuthDigestScheme.legacyConcat,
-        },
-        acceptedPolicySets: acceptedPolicySets,
-      ),
-    );
-  }
-
-  /// Expects the stored credential of [credentialId] approved for
-  /// [contractId].
-  Future<void> expectApproved(
-    OZSmartAccountKit kit,
-    String credentialId,
-    String contractId,
-  ) async {
-    final record = await kit.credentialManager.getCredential(credentialId);
-    expect(record!.deploymentStatus, OZCredentialDeploymentStatus.deployed);
-    expect(record.birthWasmHash, accountWasmHash);
-    expect(record.contractId, contractId);
-  }
-
-  const thresholdOne = <String, OZPolicyInstallParams>{
-    thresholdPolicy: OZSimpleThresholdPolicyParams(threshold: 1),
-  };
+      final deployed = await kit.walletOperations.deployPendingCredential(
+        credentialId: created.credentialId,
+      );
+      await confirmedTransaction(_server, deployed.transactionHash!);
+      expect(deployed.contractId, created.contractId);
+      expect(kit.isConnected, isTrue);
+      expect(kit.contractId, created.contractId);
+      expectApproved(
+        await kit.credentialManager.getCredential(created.credentialId),
+        created,
+        build070,
+      );
+    });
+  });
 
   test(
-    'deploy pending credential connects after the confirmed deployment',
-    timeout: const Timeout(Duration(minutes: 5)),
+    'a new wallet carries its threshold policy on the Default rule',
     () async {
-      final kit = await createKit();
-      try {
+      final policies = _thresholdPolicy(1);
+      await _withDeployingKit(policies: policies, (kit) async {
         final created = await kit.walletOperations.createWallet(
-          autoSubmit: false,
-        );
-        expect(kit.isConnected, isFalse);
-
-        final result = await kit.walletOperations.deployPendingCredential(
-          credentialId: created.credentialId,
-        );
-        expect(kit.isConnected, isTrue);
-        expect(kit.contractId, result.contractId);
-        expect(result.contractId, created.contractId);
-        await expectApproved(kit, created.credentialId, result.contractId);
-      } finally {
-        await kit.close();
-      }
-    },
-  );
-
-  test(
-    'deploy with threshold-one policy installs it on the default rule',
-    timeout: const Timeout(Duration(minutes: 5)),
-    () async {
-      final kit = await createKit(acceptedPolicySets: [thresholdOne]);
-      try {
-        final result = await kit.walletOperations.createWallet(
-          userName: 'Constructor Policy Test',
           autoSubmit: true,
-          policies: thresholdOne,
+          policies: policies,
         );
-        await expectApproved(kit, result.credentialId, result.contractId);
-        expect(
-          result.contractId,
-          isNotEmpty,
-          reason: 'deploy must yield a contract address',
+        expectApproved(
+          await kit.credentialManager.getCredential(created.credentialId),
+          created,
+          build070,
         );
+        await confirmedTransaction(_server, created.transactionHash!);
 
-        // Read back the Default rule and verify the policy was installed at
-        // construction.
         final rules = await kit.contextRuleManager.listContextRules();
-        final defaultRule = rules.firstWhere((rule) => rule.id == 0);
-        expect(
-          defaultRule.policies,
-          contains(thresholdPolicy),
-          reason:
-              'Default rule must carry the constructor-installed '
-              'threshold policy, got: ${defaultRule.policies}',
-        );
-      } finally {
-        await kit.close();
-      }
+        final defaultRule = rules.singleWhere((rule) => rule.id == 0);
+        expect(defaultRule.policies, [build070.thresholdPolicy]);
+      });
     },
   );
 
-  test(
-    'deploy with two-of-one threshold fails at simulation with '
-    'InvalidThreshold',
-    timeout: const Timeout(Duration(minutes: 5)),
-    () async {
-      const thresholdTwo = <String, OZPolicyInstallParams>{
-        thresholdPolicy: OZSimpleThresholdPolicyParams(threshold: 2),
-      };
-      final kit = await createKit(acceptedPolicySets: [thresholdTwo]);
-      try {
-        // A threshold of 2 exceeds the Default rule's single initial signer;
-        // the policy contract rejects the install during deploy simulation.
-        Object? thrown;
-        try {
-          await kit.walletOperations.createWallet(
-            userName: 'Constructor Policy Negative Test',
-            autoSubmit: false,
-            policies: thresholdTwo,
-          );
-        } catch (e) {
-          thrown = e;
-        }
-        expect(
-          thrown,
-          isA<SmartAccountTransactionException>(),
-          reason:
-              'createWallet must fail when the threshold exceeds the '
-              'signer count, got: $thrown',
-        );
-        final exception = thrown as SmartAccountTransactionException;
-        final decoded = OZContractErrorCodes.decodeFromMessage(
-          exception.message,
-        );
-        expect(
-          decoded,
-          isNotNull,
-          reason:
-              'simulation error must carry a decodable contract error, '
-              'got: ${exception.message}',
-        );
-        expect(decoded!.code, 3201);
-        expect(decoded.name, 'InvalidThreshold');
-        expect(decoded.contract, 'SimpleThresholdError');
-      } finally {
-        await kit.close();
-      }
-    },
-  );
+  // The passkey is the only signer of a new wallet. The app accepts the
+  // policy, so the policy contract decides in the simulation.
+  test('the policy refuses a threshold above the number of signers', () async {
+    final policies = _thresholdPolicy(2);
+    await _withDeployingKit(policies: policies, (kit) async {
+      await expectLater(
+        kit.walletOperations.createWallet(
+          autoSubmit: false,
+          policies: policies,
+        ),
+        throwsSimulationFailure(
+          const OZContractError(
+            3201,
+            'SimpleThresholdError',
+            'InvalidThreshold',
+          ),
+        ),
+      );
+    });
+  });
 }
