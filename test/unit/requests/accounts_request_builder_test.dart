@@ -218,6 +218,43 @@ void main() {
 
       expect(stream, isA<Stream<AccountResponse>>());
     });
+
+    test('accountData returns a value that is not UTF-8 as bytes', () async {
+      final value = [0xFF, 0xFE, 0x00, 0x01, 0x02];
+      final mockClient = MockClient((request) async {
+        return http.Response(json.encode({'value': base64Encode(value)}), 200);
+      });
+
+      final accountId =
+          'GCDNJUBQSX7AJWLJACMJ7I4BC3Z47BQUTMHEICZLE6MU4KQBRYG5JY6B';
+      final builder = AccountsRequestBuilder(mockClient, serverUri);
+      final response = await builder.accountData(accountId, 'binary_key');
+
+      expect(response.value, equals(base64Encode(value)));
+      expect(response.decodedValue, equals(value));
+      expect(response.decodedStringOrNull, isNull);
+      expect(() => response.decodedString, throwsFormatException);
+    });
+
+    test('accountData escapes the key in the path', () async {
+      late Uri requested;
+      final mockClient = MockClient((request) async {
+        requested = request.url;
+        return http.Response('{"value": "dGVzdA=="}', 200);
+      });
+
+      final accountId =
+          'GCDNJUBQSX7AJWLJACMJ7I4BC3Z47BQUTMHEICZLE6MU4KQBRYG5JY6B';
+      final builder = AccountsRequestBuilder(mockClient, serverUri);
+      await builder.accountData(accountId, 'special+key with spaces');
+
+      expect(
+        requested.toString(),
+        equals(
+          '$serverUri/accounts/$accountId/data/special+key%20with%20spaces',
+        ),
+      );
+    });
   });
 
   group('AccountsRequestBuilder strkey id validation', () {
