@@ -466,7 +466,7 @@ class SEP38PostQuoteRequest {
   /// Amount of buyAsset to receive (provide either this or sellAmount).
   String? buyAmount;
 
-  /// Optional expiration time for the quote.
+  /// Optional expiration time for the quote. It is sent in UTC.
   DateTime? expireAfter;
 
   /// Optional delivery method for sell asset.
@@ -510,7 +510,7 @@ class SEP38PostQuoteRequest {
     }
 
     if (expireAfter != null) {
-      result['expire_after'] = expireAfter!.toIso8601String();
+      result['expire_after'] = expireAfter!.toUtc().toIso8601String();
     }
 
     if (sellDeliveryMethod != null) {

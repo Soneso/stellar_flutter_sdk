@@ -447,12 +447,12 @@ void main() {
       expect(response.buyAmount, '250.00');
     });
 
-    test('create firm quote with expiration', () async {
+    test('create firm quote sends a local expiration in UTC', () async {
       final mockClient = MockClient((request) async {
         expect(request.url.path, endsWith('/quote'));
 
         final body = json.decode(request.body);
-        expect(body['expire_after'], isNotNull);
+        expect(body['expire_after'], '2025-10-05T12:30:00.000Z');
 
         return http.Response(
           json.encode({
@@ -482,7 +482,7 @@ void main() {
         buyAsset:
             'stellar:USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5',
         sellAmount: '50',
-        expireAfter: DateTime.now().add(Duration(minutes: 5)),
+        expireAfter: DateTime.utc(2025, 10, 5, 12, 30).toLocal(),
       );
 
       final response = await service.postQuote(request, 'test-jwt');

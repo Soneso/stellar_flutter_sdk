@@ -670,7 +670,9 @@ class TransferServerService {
     };
 
     if (request.noOlderThan != null) {
-      queryParams["no_older_than"] = request.noOlderThan!.toIso8601String();
+      queryParams["no_older_than"] = request.noOlderThan!
+          .toUtc()
+          .toIso8601String();
     }
 
     if (request.limit != null) {
@@ -749,6 +751,10 @@ class TransferServerService {
   /// extra details about the transaction after it has been initiated, such as
   /// additional KYC information or transaction-specific details.
   ///
+  /// The request body is a JSON object with the fields in its member
+  /// `transaction`, sent as `application/json` also when [httpRequestHeaders]
+  /// holds another `Content-Type`.
+  ///
   /// Parameters:
   /// - [request] A [PatchTransactionRequest] containing:
   ///   - id: The transaction ID to update
@@ -764,7 +770,7 @@ class TransferServerService {
   /// Example:
   /// ```dart
   /// final patchRequest = PatchTransactionRequest(
-  ///   id: 'transaction-id-123',
+  ///   'transaction-id-123',
   ///   fields: {
   ///     'dest': 'GB123...',
   ///     'dest_extra': 'memo-value',
@@ -2832,7 +2838,7 @@ class AnchorTransactionsRequest {
   String account;
 
   /// (optional) The response should contain transactions starting on or
-  /// after this date & time.
+  /// after this date & time. It is sent in UTC.
   DateTime? noOlderThan;
 
   /// (optional) The response should contain at most limit transactions.
@@ -3614,9 +3620,11 @@ class _PatchTransactionRequestBuilder extends RequestBuilder {
       ...(httpRequestHeaders ?? {}),
       if (jwt != null) "Authorization": "Bearer $jwt",
     };
+    atHeaders.removeWhere((name, _) => name.toLowerCase() == "content-type");
+    atHeaders["Content-Type"] = "application/json";
     return await httpClient.patch(
       uri,
-      body: {"transaction": json.encode(fields)},
+      body: json.encode({"transaction": fields}),
       headers: atHeaders,
     );
   }

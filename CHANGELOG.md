@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Horizon streams report each failed connection through `onError` and then reconnect: `TooManyRequestsException` for the status 429, `ErrorResponse` for another status, and an exception of the HTTP client, such as `ClientException`, for a broken connection. In 3.15.0, the stream stopped after a failed connection without a call of `onError` or `onDone`.
 - Canceling the subscription of a Horizon stream closes its connection. In 3.15.0, the connection stayed open until Horizon ended it.
 - `TooManyRequestsException.retryAfter` is null when the server names a date in place of seconds. In 3.15.0, the request threw a `FormatException`.
+- Local times such as `DateTime.now()` go to an anchor in UTC, as `expireAfter` in a SEP-38 quote and as `noOlderThan` in the transaction lists of SEP-6 and SEP-24. In 3.15.0, they went out without a time zone, and an anchor could refuse the request or read another moment from them.
+- `TransferServerService.patchTransaction`, the SEP-6 update for anchors that still use the deprecated `fields` of `/info`, sends the values as JSON, as SEP-6 defines. In 3.15.0, it sent a form.
 - A SEP-45 login for which your app sets neither an RPC server nor `signatureExpirationLedger` throws an `ArgumentError` that says so, except on testnet, where the SDK has a default server. In 3.15.0, the SDK asked `https://soroban.stellar.org` in this case, a website, and the login failed without naming the cause.
 - A SEP-45 login with an empty list of signers gets an expiration ledger if the server sets none and an RPC server is known. In 3.15.0, the ledger stayed 0, so the login counted as expired.
 

@@ -1317,7 +1317,10 @@ void main() {
         expect(request.url.queryParameters['limit'], '10');
         expect(request.url.queryParameters['paging_id'], 'page-token-123');
         expect(request.url.queryParameters['lang'], 'es');
-        expect(request.url.queryParameters.containsKey('no_older_than'), true);
+        expect(
+          request.url.queryParameters['no_older_than'],
+          '2025-09-01T12:30:00.000Z',
+        );
 
         return http.Response(json.encode({'transactions': []}), 200);
       });
@@ -1332,7 +1335,7 @@ void main() {
         ..kind = 'deposit'
         ..limit = 10
         ..pagingId = 'page-token-123'
-        ..noOlderThan = DateTime.utc(2025, 9, 1)
+        ..noOlderThan = DateTime.utc(2025, 9, 1, 12, 30).toLocal()
         ..lang = 'es'
         ..jwt = 'test-jwt';
 
