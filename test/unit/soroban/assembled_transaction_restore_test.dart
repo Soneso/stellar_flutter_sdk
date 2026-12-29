@@ -404,6 +404,52 @@ void main() {
       }
     });
 
+    for (final automatic in [true, false]) {
+      test('offers the fee of the app and one resource fee, '
+          'automatic=$automatic', () async {
+        final keyPair = KeyPair.random();
+        final simulateEnvelopes = <String>[];
+        final sentEnvelopes = <String>[];
+        // A resource fee that the fee of the app covers.
+        final resourceFee = XdrInt64(BigInt.from(200));
+        final server = restoreFlowMockServer(
+          keyPair,
+          transactionDataWithWrites(keyPair)..resourceFee = resourceFee,
+          simulateEnvelopes: simulateEnvelopes,
+          sentEnvelopes: sentEnvelopes,
+        );
+
+        final tx = await AssembledTransaction.build(
+          options: buildOptions(
+            keyPair,
+            server,
+            MethodOptions(fee: 250, restore: automatic),
+          ),
+        );
+        if (!automatic) {
+          final restorePreamble = tx.simulationResponse!.restorePreamble!;
+          await tx.restoreFootprint(restorePreamble: restorePreamble);
+          expect(
+            restorePreamble.transactionData.resourceFee.int64,
+            resourceFee.int64,
+          );
+        }
+
+        final simulated = AbstractTransaction.fromEnvelopeXdrString(
+          simulateEnvelopes[1],
+        );
+        final sent = AbstractTransaction.fromEnvelopeXdrString(
+          sentEnvelopes.single,
+        );
+        expect((simulated as Transaction).fee, 250);
+        expect((sent as Transaction).fee, 100250);
+        expect(sent.operations.single, isA<RestoreFootprintOperation>());
+        if (automatic) {
+          expect(tx.tx!.fee, 100250);
+        }
+      });
+    }
+
     test('throws when the restore transaction fails', () async {
       final keyPair = KeyPair.random();
       final txData = transactionDataWithWrites(keyPair);

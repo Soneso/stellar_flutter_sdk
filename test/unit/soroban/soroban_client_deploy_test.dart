@@ -1,4 +1,5 @@
-// Tests for SorobanClient.deploy() contract-spec loading.
+// Tests for SorobanClient.deploy() contract-spec loading and for the outcome
+// of the transactions of deploy() and install().
 //
 // The spec of the returned client is loaded from the wasm code entry before
 // the deploy transaction is submitted, because the code entry is already
@@ -76,13 +77,15 @@ void main() {
   /// serve a missing entry to the pre-deploy load and the real one to the
   /// fallback. Every request is appended to [requestLog] as
   /// 'code', 'account', 'contractData', 'simulate', 'send' or 'getTx'; the
-  /// submitted envelope is recorded into [capturedEnvelopes] when given.
+  /// submitted envelope is recorded into [capturedEnvelopes] when given. The
+  /// transaction succeeds, unless [transactionResult] is given.
   SorobanServer deployFlowMockServer(
     KeyPair keyPair,
     List<Uint8List?> codeEntryAnswers,
     List<String> requestLog, {
     List<String>? capturedEnvelopes,
     Map<String, dynamic>? simulationFailure,
+    Map<String, dynamic>? transactionResult,
   }) {
     final txData = transactionDataWithWrites(keyPair);
     var codeRequests = 0;
@@ -153,7 +156,7 @@ void main() {
           requestLog.add('getTx');
           return jsonRpcResponse(
             requestBody['id'],
-            deploySuccessResult(createdContractIdBytes),
+            transactionResult ?? deploySuccessResult(createdContractIdBytes),
           );
         default:
           fail('Unexpected RPC method: ${requestBody['method']}');
@@ -294,4 +297,61 @@ void main() {
       expect(typed.constructorArgs, isEmpty);
     });
   });
+
+  final calls = <String, Future<Object> Function(KeyPair, SorobanServer)>{
+    'deploy': (keyPair, server) =>
+        SorobanClient.deploy(deployRequest: deployRequest(keyPair, server)),
+    'install': (keyPair, server) => SorobanClient.install(
+      installRequest: InstallRequest(
+        wasmBytes: helloWasm,
+        sourceAccountKeyPair: keyPair,
+        network: Network.TESTNET,
+        rpcUrl: rpcUrl,
+        server: server,
+      ),
+    ),
+  };
+  final missingId = {
+    'deploy': 'Could not get contract id for deployed contract',
+    'install': 'Could not get wasm hash for installed contract',
+  };
+  for (final MapEntry(key: method, value: call) in calls.entries) {
+    test('$method names hash and result of a failed transaction', () async {
+      const resultXdr = 'AAAAAAAAAGT////7AAAAAA==';
+      final keyPair = KeyPair.random();
+      final envelopes = <String>[];
+      final server = deployFlowMockServer(
+        keyPair,
+        [helloWasm],
+        [],
+        capturedEnvelopes: envelopes,
+        transactionResult: {'status': 'FAILED', 'resultXdr': resultXdr},
+      );
+
+      final error = await caught(() => call(keyPair, server));
+
+      final sent = AbstractTransaction.fromEnvelopeXdrString(envelopes.single);
+      final hash = Util.bytesToHex(sent.hash(Network.TESTNET));
+      expect(error, isA<Exception>());
+      expect(
+        error.toString(),
+        'Exception: Transaction $hash failed with result: $resultXdr',
+      );
+    });
+
+    test('$method reports a successful transaction without an id', () async {
+      final keyPair = KeyPair.random();
+      final server = deployFlowMockServer(
+        keyPair,
+        [helloWasm],
+        [],
+        transactionResult: {'status': 'SUCCESS'},
+      );
+
+      final error = await caught(() => call(keyPair, server));
+
+      expect(error, isA<Exception>());
+      expect(error.toString(), 'Exception: ${missingId[method]}');
+    });
+  }
 }
