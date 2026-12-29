@@ -2,8 +2,8 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
-// Tests for the challenge validation and the Protocol 27 credential-arm support
-// in WebAuthForContracts.
+// Tests for the challenge validation, the expiration ledger of a login and the
+// Protocol 27 credential-arm support in WebAuthForContracts.
 //
 // Covers:
 // - _verifyServerSignature accepts ADDRESS, ADDRESS_V2, and ADDRESS_WITH_DELEGATES
@@ -16,10 +16,17 @@
 //   and never cause an error in the sign flow.
 // - validateChallenge recognises ADDRESS_V2 and ADDRESS_WITH_DELEGATES entries.
 // - validateChallenge refuses arguments that do not match the request.
+// - jwtToken takes the expiration ledger from the app, the server or the RPC.
 
+import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+
+import '../docs/soroban_support.dart';
 
 // ============================================================================
 // Cross-SDK golden constants (section 8.1 of p27-plan.md)
@@ -1006,6 +1013,343 @@ void main() {
           'Client domain account does not match expected value',
         ),
       );
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // jwtToken, expiration ledger of the client entry
+  // ---------------------------------------------------------------------------
+  group('WebAuthForContracts - jwtToken expiration ledger', () {
+    const latestLedger = 1000;
+    const appLedger = 5000;
+    const serverLedger = 2000;
+    final serverKeyPair = KeyPair.random();
+    final signer = KeyPair.random();
+
+    late HttpServer rpc;
+    late String rpcUrl;
+    late int rpcRequests;
+    late List<String> httpRequests;
+    late SorobanAuthorizationEntry submittedClientEntry;
+
+    setUp(() async {
+      rpcRequests = 0;
+      httpRequests = [];
+      rpc = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      rpcUrl = 'http://${rpc.address.host}:${rpc.port}';
+      rpc.listen((request) async {
+        rpcRequests++;
+        final call = json.decode(await utf8.decodeStream(request)) as Map;
+        expect(call['method'], 'getLatestLedger');
+        request.response
+          ..headers.contentType = ContentType.json
+          ..write(
+            json.encode({
+              'jsonrpc': '2.0',
+              'id': call['id'],
+              'result': {
+                'id': 'aa',
+                'protocolVersion': 27,
+                'sequence': latestLedger,
+              },
+            }),
+          );
+        await request.response.close();
+      });
+    });
+
+    tearDown(() => rpc.close(force: true));
+
+    /// Creates a login at an anchor whose challenge holds [clientEntryLedger]
+    /// in the client entry.
+    WebAuthForContracts webAuth({
+      required Network network,
+      int clientEntryLedger = 0,
+      SorobanServer? sorobanServer,
+    }) {
+      final argsMap = _buildArgsMap(
+        account: _clientAccountId,
+        homeDomain: _homeDomain,
+        webAuthDomain: _webAuthDomain,
+        webAuthDomainAccount: serverKeyPair.accountId,
+        nonce: _nonce,
+      );
+      final entries = [
+        _buildSignedServerEntry(
+          serverKeyPair: serverKeyPair,
+          credentials: SorobanCredentials.forAddress(
+            Address.forAccountId(serverKeyPair.accountId),
+            BigInt.one,
+            0,
+            XdrSCVal.forVoid(),
+          ),
+          webAuthContractId: _webAuthContractId,
+          argsMap: argsMap,
+          network: network,
+          signatureExpirationLedger: serverLedger,
+        ),
+        _buildWebAuthEntry(
+          credentials: SorobanCredentials.forAddress(
+            _contractAddress(_clientAccountId),
+            BigInt.two,
+            clientEntryLedger,
+            XdrSCVal.forVoid(),
+          ),
+          webAuthContractId: _webAuthContractId,
+          argsMap: argsMap,
+        ),
+      ];
+      final challenge = XdrDataOutputStream()..writeInt(entries.length);
+      for (final entry in entries) {
+        XdrSorobanAuthorizationEntry.encode(challenge, entry.toXdr());
+      }
+
+      late final WebAuthForContracts auth;
+      auth = WebAuthForContracts(
+        _authEndpoint,
+        _webAuthContractId,
+        serverKeyPair.accountId,
+        _homeDomain,
+        network,
+        sorobanServer: sorobanServer,
+        httpClient: MockClient((request) async {
+          httpRequests.add(request.method);
+          if (request.method == 'GET') {
+            return http.Response(
+              json.encode({
+                'authorization_entries': base64Encode(challenge.bytes),
+              }),
+              200,
+            );
+          }
+          submittedClientEntry = auth.decodeAuthorizationEntries(
+            request.bodyFields['authorization_entries']!,
+          )[1];
+          return http.Response(json.encode({'token': 'jwt'}), 200);
+        }),
+      );
+      return auth;
+    }
+
+    /// Checks the submitted client entry and the number of RPC requests.
+    void expectSubmitted({
+      required Network network,
+      required int ledger,
+      required List<KeyPair> signers,
+      required int rpcRequestCount,
+    }) {
+      final credentials =
+          submittedClientEntry.credentials.innerAddressCredentials!;
+      expect(credentials.signatureExpirationLedger, ledger);
+      expect(
+        signersOf(
+          credentials.signature,
+          signaturePayload(submittedClientEntry, network),
+        ),
+        [for (final keyPair in signers) keyPair.accountId],
+      );
+      expect(httpRequests, ['GET', 'POST']);
+      expect(rpcRequests, rpcRequestCount);
+    }
+
+    group('with signers on the public network', () {
+      final throwsMissingSource = throwsA(
+        isA<ArgumentError>().having(
+          (e) => e.message,
+          'message',
+          allOf(
+            contains(Network.PUBLIC.networkPassphrase),
+            contains('sorobanRpcUrl'),
+            contains('sorobanServer'),
+            contains('signatureExpirationLedger'),
+          ),
+        ),
+      );
+
+      test('asks the server at sorobanRpcUrl', () async {
+        final auth = webAuth(network: Network.PUBLIC)..sorobanRpcUrl = rpcUrl;
+
+        expect(await auth.jwtToken(_clientAccountId, [signer]), 'jwt');
+        expectSubmitted(
+          network: Network.PUBLIC,
+          ledger: latestLedger + 10,
+          signers: [signer],
+          rpcRequestCount: 1,
+        );
+      });
+
+      test('asks sorobanServer', () async {
+        final auth = webAuth(
+          network: Network.PUBLIC,
+          sorobanServer: SorobanServer(rpcUrl),
+        );
+
+        expect(await auth.jwtToken(_clientAccountId, [signer]), 'jwt');
+        expectSubmitted(
+          network: Network.PUBLIC,
+          ledger: latestLedger + 10,
+          signers: [signer],
+          rpcRequestCount: 1,
+        );
+      });
+
+      test('takes signatureExpirationLedger without an RPC request', () async {
+        final auth = webAuth(network: Network.PUBLIC)..sorobanRpcUrl = rpcUrl;
+
+        expect(
+          await auth.jwtToken(_clientAccountId, [
+            signer,
+          ], signatureExpirationLedger: appLedger),
+          'jwt',
+        );
+        expectSubmitted(
+          network: Network.PUBLIC,
+          ledger: appLedger,
+          signers: [signer],
+          rpcRequestCount: 0,
+        );
+      });
+
+      test('needs only signatureExpirationLedger', () async {
+        final auth = webAuth(network: Network.PUBLIC);
+
+        expect(
+          await auth.jwtToken(_clientAccountId, [
+            signer,
+          ], signatureExpirationLedger: appLedger),
+          'jwt',
+        );
+        expectSubmitted(
+          network: Network.PUBLIC,
+          ledger: appLedger,
+          signers: [signer],
+          rpcRequestCount: 0,
+        );
+      });
+
+      test('throws before the first request without a source', () async {
+        final auth = webAuth(network: Network.PUBLIC);
+
+        await expectLater(
+          auth.jwtToken(_clientAccountId, [signer]),
+          throwsMissingSource,
+        );
+        expect(httpRequests, isEmpty);
+        expect(rpcRequests, 0);
+      });
+
+      test('throws before the stellar.toml of the client domain', () async {
+        final auth = webAuth(network: Network.PUBLIC);
+
+        await expectLater(
+          auth.jwtToken(
+            _clientAccountId,
+            [signer],
+            clientDomain: 'wallet.example.com',
+            clientDomainSigningCallback: (entry) async => entry,
+          ),
+          throwsMissingSource,
+        );
+        expect(httpRequests, isEmpty);
+        expect(rpcRequests, 0);
+      });
+    });
+
+    group('without signers', () {
+      test('asks the server at sorobanRpcUrl for an entry with 0', () async {
+        final auth = webAuth(network: Network.TESTNET)..sorobanRpcUrl = rpcUrl;
+
+        expect(await auth.jwtToken(_clientAccountId, []), 'jwt');
+        expectSubmitted(
+          network: Network.TESTNET,
+          ledger: latestLedger + 10,
+          signers: [],
+          rpcRequestCount: 1,
+        );
+      });
+
+      test('asks sorobanServer for an entry with 0', () async {
+        final auth = webAuth(
+          network: Network.PUBLIC,
+          sorobanServer: SorobanServer(rpcUrl),
+        );
+
+        expect(await auth.jwtToken(_clientAccountId, []), 'jwt');
+        expectSubmitted(
+          network: Network.PUBLIC,
+          ledger: latestLedger + 10,
+          signers: [],
+          rpcRequestCount: 1,
+        );
+      });
+
+      test('takes signatureExpirationLedger for an entry with 0', () async {
+        final auth = webAuth(network: Network.TESTNET)..sorobanRpcUrl = rpcUrl;
+
+        expect(
+          await auth.jwtToken(
+            _clientAccountId,
+            [],
+            signatureExpirationLedger: appLedger,
+          ),
+          'jwt',
+        );
+        expectSubmitted(
+          network: Network.TESTNET,
+          ledger: appLedger,
+          signers: [],
+          rpcRequestCount: 0,
+        );
+      });
+
+      test('keeps the ledger of the server', () async {
+        final auth = webAuth(
+          network: Network.TESTNET,
+          clientEntryLedger: serverLedger,
+        )..sorobanRpcUrl = rpcUrl;
+
+        expect(await auth.jwtToken(_clientAccountId, []), 'jwt');
+        expectSubmitted(
+          network: Network.TESTNET,
+          ledger: serverLedger,
+          signers: [],
+          rpcRequestCount: 0,
+        );
+      });
+
+      test('takes signatureExpirationLedger over the server ledger', () async {
+        final auth = webAuth(
+          network: Network.TESTNET,
+          clientEntryLedger: serverLedger,
+        )..sorobanRpcUrl = rpcUrl;
+
+        expect(
+          await auth.jwtToken(
+            _clientAccountId,
+            [],
+            signatureExpirationLedger: appLedger,
+          ),
+          'jwt',
+        );
+        expectSubmitted(
+          network: Network.TESTNET,
+          ledger: appLedger,
+          signers: [],
+          rpcRequestCount: 0,
+        );
+      });
+
+      test('submits an entry with 0 unchanged without a source', () async {
+        final auth = webAuth(network: Network.PUBLIC);
+
+        expect(await auth.jwtToken(_clientAccountId, []), 'jwt');
+        expectSubmitted(
+          network: Network.PUBLIC,
+          ledger: 0,
+          signers: [],
+          rpcRequestCount: 0,
+        );
+      });
     });
   });
 }
