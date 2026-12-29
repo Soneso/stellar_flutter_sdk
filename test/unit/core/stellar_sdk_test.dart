@@ -1048,6 +1048,120 @@ void main() {
       });
     });
 
+    group('Horizon URL', () {
+      late Transaction transaction;
+      late FeeBumpTransaction feeBump;
+
+      setUp(() {
+        final keyPair = KeyPair.random();
+        transaction = TransactionBuilder(
+          Account(keyPair.accountId, BigInt.one),
+        ).addOperation(BumpSequenceOperation(BigInt.from(5))).build();
+        transaction.sign(keyPair, Network.TESTNET);
+        feeBump = FeeBumpTransactionBuilder(
+          transaction,
+        ).setBaseFee(200).setFeeAccount(keyPair.accountId).build();
+        feeBump.sign(keyPair, Network.TESTNET);
+      });
+
+      for (final (base, transactions, query) in [
+        ('https://host.example', 'https://host.example/transactions', ''),
+        ('https://host.example/', 'https://host.example/transactions', ''),
+        (
+          'https://host.example?apikey=1',
+          'https://host.example/transactions',
+          'apikey=1',
+        ),
+        (
+          'https://host.example/v1/key',
+          'https://host.example/v1/key/transactions',
+          '',
+        ),
+        (
+          'https://host.example/v1/key/',
+          'https://host.example/v1/key/transactions',
+          '',
+        ),
+        (
+          'https://host.example/v1/key/?apikey=1',
+          'https://host.example/v1/key/transactions',
+          'apikey=1',
+        ),
+        (
+          'https://host.example/a%40b/c%2Fd%20e',
+          'https://host.example/a%40b/c%2Fd%20e/transactions',
+          '',
+        ),
+      ]) {
+        test('reads and submissions go below $base', () async {
+          final requests = <String>[];
+          final sdk = StellarSDK(base)
+            ..httpClient = MockClient((request) async {
+              requests.add('${request.method} ${request.url}');
+              if (request.method == 'GET') {
+                return http.Response('{"_embedded": {"records": []}}', 200);
+              }
+              return request.url.path.endsWith('_async')
+                  ? http.Response('{"tx_status": "PENDING", "hash": "a"}', 201)
+                  : http.Response('{"title": "Transaction Failed"}', 400);
+            });
+
+          await sdk.transactions.execute();
+          await sdk.transactions.limit(2).execute();
+          await sdk.submitTransaction(transaction);
+          await sdk.submitFeeBumpTransaction(feeBump);
+          await sdk.submitAsyncTransaction(transaction);
+          await sdk.submitAsyncFeeBumpTransaction(feeBump);
+
+          final end = query.isEmpty ? '' : '?$query';
+          expect(requests, [
+            'GET $transactions$end',
+            'GET $transactions?${query.isEmpty ? '' : '$query&'}limit=2',
+            'POST $transactions$end',
+            'POST $transactions$end',
+            'POST ${transactions}_async$end',
+            'POST ${transactions}_async$end',
+          ]);
+        });
+      }
+    });
+
+    group('rate limit of a submission', () {
+      for (final status in [200, 400]) {
+        for (final (name, headers, limits) in [
+          (
+            'the headers of the answer',
+            {
+              'x-ratelimit-limit': '3600',
+              'x-ratelimit-remaining': '3599',
+              'x-ratelimit-reset': '42',
+            },
+            (3600, 3599, 42),
+          ),
+          ('null without the headers', <String, String>{}, (null, null, null)),
+        ]) {
+          test('status $status: $name', () async {
+            final sdk = StellarSDK('https://horizon-testnet.stellar.org')
+              ..httpClient = MockClient(
+                (request) async =>
+                    http.Response('{"hash": "a"}', status, headers: headers),
+              );
+
+            final response = await sdk.submitTransactionEnvelopeXdrBase64(
+              'AAAA',
+              skipMemoRequiredCheck: true,
+            );
+
+            expect((
+              response.rateLimitLimit,
+              response.rateLimitRemaining,
+              response.rateLimitReset,
+            ), limits);
+          });
+        }
+      }
+    });
+
     group('version', () {
       test('versionNumber constant is defined', () {
         expect(StellarSDK.versionNumber, isNotNull);

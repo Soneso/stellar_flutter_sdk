@@ -251,6 +251,30 @@ void main() {
       app.cancel();
     });
 
+    testWidgets('stays below the path of the Horizon URL', (tester) async {
+      final horizon = _Horizon(tester, [
+        (connection) => connection.accept(_open + _ledger(1) + _close),
+        (connection) => connection
+          ..accept(_open + _ledger(2))
+          ..end(),
+        (connection) => connection.accept(_open + _ledger(3)),
+      ]);
+      final builder = LedgersRequestBuilder(
+        horizon.client,
+        Uri.parse('https://horizon.example.com/v1/k%40y/?apikey=1'),
+      );
+      final app = _App(builder.cursor('0').stream());
+      await tester.pump(_longTime);
+
+      expect(app.arrived, ['1', '2', isA<http.ClientException>(), '3']);
+      expect(horizon.requests, [(0, null), (0, '1'), (3, '2')]);
+      expect(
+        horizon.connections.map((connection) => '${connection.url}').toSet(),
+        {'https://horizon.example.com/v1/k%40y/ledgers?apikey=1&cursor=0'},
+      );
+      app.cancel();
+    });
+
     testWidgets('asks again for a record that arrived in part', (tester) async {
       final secondLedger = _ledger(2);
       final horizon = _Horizon(tester, [

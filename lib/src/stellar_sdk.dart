@@ -666,7 +666,7 @@ class StellarSDK {
     if (!skipMemoRequiredCheck) {
       await _checkMemoRequiredForEnvelope(transactionEnvelopeXdrBase64);
     }
-    Uri callURI = _serverURI.replace(pathSegments: ["transactions"]);
+    Uri callURI = transactions.buildUri();
 
     //print("Envelope XDR: " + transaction.toEnvelopeXdrBase64());
     SubmitTransactionResponse result = await _httpClient
@@ -692,6 +692,7 @@ class StellarSDK {
             default:
               throw UnknownResponse(response.statusCode, response.body);
           }
+          submitTransactionResponse.setHeaders(response.headers);
           return submitTransactionResponse;
         })
         .catchError((onError) {
@@ -726,7 +727,7 @@ class StellarSDK {
     if (!skipMemoRequiredCheck) {
       await _checkMemoRequiredForEnvelope(transactionEnvelopeXdrBase64);
     }
-    Uri callURI = _serverURI.replace(pathSegments: ["transactions_async"]);
+    Uri callURI = transactions.setSegments(["transactions_async"]).buildUri();
 
     SubmitAsyncTransactionResponse result = await _httpClient
         .post(
