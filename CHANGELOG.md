@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- SEP-10: `WebAuth.jwtToken` logs in at the domain you passed to `WebAuth.fromDomain`, also when the server serves several domains. In 3.15.0, the request named this domain only if you passed it a second time, as `homeDomain`. Without it, such a login could fail with `ChallengeValidationErrorInvalidHomeDomain`.
 - Horizon streams continue after the last record they delivered when the SDK reconnects. In 3.15.0, every new connection started at the cursor the app had passed, so an app received the same records again, or could miss some with `cursor('now')`. The stream of the offers of an account delivers each offer once; in 3.15.0, the open offers came again with each reconnect.
 - Horizon streams report each failed connection through `onError` and then reconnect: `TooManyRequestsException` for the status 429, `ErrorResponse` for another status, and an exception of the HTTP client, such as `ClientException`, for a broken connection. In 3.15.0, the stream stopped after a failed connection without a call of `onError` or `onDone`.
 - Canceling the subscription of a Horizon stream closes its connection. In 3.15.0, the connection stayed open until Horizon ended it.
