@@ -2,7 +2,11 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
+import 'dart:js_interop';
+
+import 'package:http/browser_client.dart';
 import 'package:http/http.dart' as http;
+import 'package:web/web.dart' as web;
 
 /// Creates an HTTP client for web platform.
 ///
@@ -24,6 +28,47 @@ http.Client createHttpClient(Object? httpClient) {
     );
   }
   return http.Client();
+}
+
+/// The global `fetch`, which exists in a page and in a web worker.
+@JS('fetch')
+external JSPromise<web.Response> _fetch(String url, web.RequestInit init);
+
+/// Requests [url] and makes the browser ask the server whether its cached copy
+/// is still current.
+///
+/// [BrowserClient] cannot set the cache mode of a request, so a `fetch` takes
+/// its place. The response holds the status and the body. Another client, set
+/// with [http.runWithClient], sends the request itself.
+///
+/// Throws [http.ClientException] with [url] when the request fails, as
+/// [BrowserClient] does.
+Future<http.Response> getRevalidated(
+  Uri url, {
+  Map<String, String>? headers,
+}) async {
+  final client = http.Client();
+  if (client.runtimeType != BrowserClient) {
+    return client.get(url, headers: headers);
+  }
+  // The header map of a request treats names that differ in letter case as one.
+  final request = http.Request('GET', url)..headers.addAll(headers ?? const {});
+  try {
+    final response = await _fetch(
+      url.toString(),
+      web.RequestInit(
+        // A Cache-Control request header would need a CORS preflight.
+        cache: 'no-cache',
+        credentials: 'same-origin',
+        headers: request.headers.jsify()! as web.HeadersInit,
+      ),
+    ).toDart;
+    final body = await response.arrayBuffer().toDart;
+    return http.Response.bytes(body.toDart.asUint8List(), response.status);
+  } catch (e, stackTrace) {
+    final message = e.toString().replaceFirst(RegExp('^TypeError: '), '');
+    Error.throwWithStackTrace(http.ClientException(message, url), stackTrace);
+  }
 }
 
 /// HTTP overrides are not supported on web platform.
