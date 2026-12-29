@@ -3,10 +3,14 @@
 // found in the LICENSE file.
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:developer';
 
 import 'package:http/http.dart' as http;
 import 'package:toml/toml.dart';
+
+import '../../http_client_stub.dart'
+    if (dart.library.io) '../../http_client_io.dart';
 
 /// Parses and provides access to stellar.toml files as defined in SEP-0001.
 ///
@@ -343,6 +347,10 @@ class StellarToml {
   /// location to allow wallets, anchors, and other services to discover their
   /// capabilities and configuration.
   ///
+  /// The content is read as UTF-8, whatever charset the response header names.
+  /// In a web app, a call without [httpClient] makes the browser ask the server
+  /// whether its cached copy is still current.
+  ///
   /// Parameters:
   /// - [domain] The domain name (without protocol). E.g., "example.com"
   /// - [httpClient] Optional custom HTTP client for testing or proxy configuration
@@ -387,14 +395,13 @@ class StellarToml {
     Map<String, String>? httpRequestHeaders,
   }) async {
     Uri uri = Uri.parse("https://" + domain + "/.well-known/stellar.toml");
-    http.Client client = httpClient == null ? http.Client() : httpClient;
-    return await client.get(uri, headers: httpRequestHeaders).then((response) {
+    return await _get(uri, httpClient, httpRequestHeaders).then((response) {
       if (response.statusCode != 200) {
         throw Exception(
           "Stellar toml not found, response status code ${response.statusCode}",
         );
       }
-      return new StellarToml(response.body);
+      return new StellarToml(_decodeBody(response));
     });
   }
 
@@ -408,6 +415,10 @@ class StellarToml {
   /// When a currency entry in stellar.toml contains only a `toml` field pointing to
   /// an external URL (e.g., `toml="https://DOMAIN/.well-known/USDC.toml"`), use this
   /// method to fetch and parse the complete currency information.
+  ///
+  /// The content is read as UTF-8, whatever charset the response header names.
+  /// In a web app, a call without [httpClient] makes the browser ask the server
+  /// whether its cached copy is still current.
   ///
   /// Parameters:
   /// - [toml] The full URL to the currency TOML file
@@ -446,20 +457,32 @@ class StellarToml {
   }) async {
     Uri uri = Uri.parse(toml);
 
-    http.Client client = httpClient == null ? http.Client() : httpClient;
-
-    return await client.get(uri, headers: httpRequestHeaders).then((response) {
+    return await _get(uri, httpClient, httpRequestHeaders).then((response) {
       if (response.statusCode != 200) {
         throw Exception(
           "Currency toml not found, response status code ${response.statusCode}",
         );
       }
-      // var parser = new TomlParser();
-      // var document = parser.parse(response.body).value;
-      var document = TomlDocument.parse(response.body).toMap();
+      var document = TomlDocument.parse(_decodeBody(response)).toMap();
       return _currencyFromItem(document);
     });
   }
+
+  static Future<http.Response> _get(
+    Uri uri,
+    http.Client? httpClient,
+    Map<String, String>? headers,
+  ) => httpClient == null
+      ? getRevalidated(uri, headers: headers)
+      : httpClient.get(uri, headers: headers);
+
+  /// Decodes the body of [response] as UTF-8, the only encoding TOML allows.
+  ///
+  /// [http.Response.body] reads `text/plain` without a charset, the content type
+  /// SEP-0001 asks for, as Latin-1. A leading byte order mark is dropped, and an
+  /// invalid byte becomes U+FFFD.
+  static String _decodeBody(http.Response response) =>
+      utf8.decode(response.bodyBytes, allowMalformed: true);
 
   /// Converts a TOML map item into a Currency object.
   ///

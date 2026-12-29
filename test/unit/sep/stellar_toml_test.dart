@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -132,6 +134,29 @@ void main() {
         badField('field display_decimals:', 'String'),
       );
     });
+    test('fetch methods without a client use the default client', () async {
+      final requested = <String>[];
+      await http.runWithClient(
+        () async {
+          await StellarToml.fromDomain(
+            'example.com',
+            httpRequestHeaders: {'x-test': 'toml'},
+          );
+          await StellarToml.currencyFromUrl(
+            'https://example.com/USD.toml',
+            httpRequestHeaders: {'x-test': 'currency'},
+          );
+        },
+        () => MockClient((request) async {
+          requested.add('${request.url} ${request.headers['x-test']}');
+          return http.Response('', 200);
+        }),
+      );
+      expect(requested, [
+        'https://example.com/.well-known/stellar.toml toml',
+        'https://example.com/USD.toml currency',
+      ]);
+    });
     test('fetch methods preserve empty files and status checks', () async {
       for (final body in ['', '# comment']) {
         final client = MockClient((_) async => http.Response(body, 200));
@@ -168,6 +193,53 @@ void main() {
         missing,
       );
     });
+  });
+
+  group('text encoding', () {
+    final text = utf8.encode('Zürich €');
+    const byteOrderMark = [0xEF, 0xBB, 0xBF];
+    final cases = <(String, String, List<int>, List<int>, String)>[
+      ('without a charset', 'text/plain', [], text, 'Zürich €'),
+      ('with charset=utf-8', 'text/plain; charset=utf-8', [], text, 'Zürich €'),
+      (
+        'with a charset other than UTF-8',
+        'text/plain; charset=iso-8859-1',
+        [],
+        text,
+        'Zürich €',
+      ),
+      ('with a byte order mark', 'text/plain', byteOrderMark, text, 'Zürich €'),
+      (
+        'with an invalid byte',
+        'text/plain; charset=utf-8',
+        [],
+        [0x5A, 0xFC, 0x72],
+        'Z\u{FFFD}r',
+      ),
+    ];
+    for (final (name, contentType, prefix, value, expected) in cases) {
+      http.Client serving(String key) => MockClient(
+        (_) async => http.Response.bytes(
+          [...prefix, ...ascii.encode('$key = "'), ...value, 0x22],
+          200,
+          headers: {'content-type': contentType},
+        ),
+      );
+      test('fromDomain reads UTF-8 $name', () async {
+        final toml = await StellarToml.fromDomain(
+          'example.com',
+          httpClient: serving('VERSION'),
+        );
+        expect(toml.generalInformation.version, expected);
+      });
+      test('currencyFromUrl reads UTF-8 $name', () async {
+        final currency = await StellarToml.currencyFromUrl(
+          'https://example.com/USD.toml',
+          httpClient: serving('name'),
+        );
+        expect(currency.name, expected);
+      });
+    }
   });
 
   group('StellarToml', () {
