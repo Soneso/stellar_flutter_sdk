@@ -4,6 +4,9 @@ import 'package:http/http.dart' as http;
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 import 'dart:convert';
 
+import '../mock_horizon.dart';
+import '../recording_client.dart';
+
 void main() {
   group('RegulatedAssetsService - fromDomain', () {
     test('creates instance from stellar.toml with regulated assets', () async {
@@ -306,42 +309,62 @@ approval_server="https://api.example.com/approve"
   });
 
   group('RegulatedAssetsService - authorizationRequired', () {
-    // Note: authorizationRequired makes HTTP calls to the Horizon server using
-    // the StellarSDK's internal HTTP client. These tests verify the method
-    // signature and exception handling behavior without making actual network calls.
+    const issuer = 'GDIROJW2YHMSFZJJ4R5XWWNUVND5I45YEWS5DSFKXCHMADZ5V374U2LM';
+    late RecordingClient client;
 
-    test('throws IssuerAccountNotFound when account lookup fails', () async {
-      final testIssuer =
-          'GDIROJW2YHMSFZJJ4R5XWWNUVND5I45YEWS5DSFKXCHMADZ5V374U2LM';
+    setUp(() => client = RecordingClient());
 
-      final mockClient = MockClient((request) async {
-        if (request.url.path.contains('.well-known/stellar.toml')) {
-          return http.Response('''
+    Future<bool> authorizationRequired() {
+      final service = RegulatedAssetsService(
+        StellarToml('''
 NETWORK_PASSPHRASE="Test SDF Network ; September 2015"
-HORIZON_URL="https://horizon-testnet.stellar.org"
+HORIZON_URL="$horizonUrl"
 [[CURRENCIES]]
 code="USDC"
-issuer="$testIssuer"
+issuer="$issuer"
 regulated=true
 approval_server="https://api.example.com/approve"
-          ''', 200);
-        }
-        return http.Response('Not found', 404);
-      });
-
-      final service = await RegulatedAssetsService.fromDomain(
-        'example.com',
-        httpClient: mockClient,
+'''),
       );
+      service.sdk.httpClient = client;
+      return service.authorizationRequired(service.regulatedAssets.single);
+    }
 
-      final asset = service.regulatedAssets[0];
+    test('is true only for an issuer with both flags', () async {
+      for (final (required, revocable) in [
+        (true, true),
+        (true, false),
+        (false, true),
+        (false, false),
+      ]) {
+        client.answerAccount(
+          issuer,
+          authRequired: required,
+          authRevocable: revocable,
+        );
+        expect(await authorizationRequired(), required && revocable);
+      }
+      expect(client.endpoints, List.filled(4, getAccount(issuer)));
+      expect(
+        client.requests.map((request) => request.url.query),
+        everyElement(isEmpty),
+      );
+    });
 
-      // The method will throw IssuerAccountNotFound because the SDK's
-      // internal HTTP client cannot reach the Horizon server in tests
+    test('throws IssuerAccountNotFound for a missing issuer', () async {
+      client.answer(getAccount(issuer), '{"status": 404}', status: 404);
       await expectLater(
-        service.authorizationRequired(asset),
-        throwsA(isA<IssuerAccountNotFound>()),
+        authorizationRequired(),
+        throwsA(
+          isA<IssuerAccountNotFound>().having(
+            (e) => e.toString(),
+            'text',
+            contains(issuer),
+          ),
+        ),
       );
+      expect(client.endpoints, [getAccount(issuer)]);
+      expect(client.requests.single.url.query, isEmpty);
     });
 
     test(

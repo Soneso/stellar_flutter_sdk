@@ -5,6 +5,9 @@ import 'package:http/testing.dart';
 import 'package:http/http.dart' as http;
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
+import '../expectations.dart';
+import '../recording_client.dart';
+
 void main() {
   group('KYCService GET Customer Info', () {
     test('get customer info with ACCEPTED status', () async {
@@ -50,6 +53,13 @@ void main() {
             'id': 'customer-456',
             'status': 'PROCESSING',
             'message': 'Your information is being reviewed',
+            'provided_fields': {
+              'photo_id_front': {
+                'type': 'binary',
+                'description': 'Front of photo ID',
+                'status': 'PROCESSING',
+              },
+            },
           }),
           200,
         );
@@ -69,6 +79,11 @@ void main() {
       expect(response.id, 'customer-456');
       expect(response.status, 'PROCESSING');
       expect(response.message, 'Your information is being reviewed');
+      expect(response.providedFields!.keys, ['photo_id_front']);
+      final photoId = response.providedFields!['photo_id_front']!;
+      expect(photoId.type, 'binary');
+      expect(photoId.description, 'Front of photo ID');
+      expect(photoId.status, 'PROCESSING');
     });
 
     test(
@@ -206,18 +221,32 @@ void main() {
         expect(response.id, 'customer-789');
         expect(response.status, 'NEEDS_INFO');
         expect(response.fields!.length, 1);
-        expect(response.providedFields, isNotNull);
-        expect(response.providedFields!.length, 4);
-
-        final firstName = response.providedFields!['first_name']!;
-        expect(firstName.status, 'ACCEPTED');
-
-        final email = response.providedFields!['email_address']!;
-        expect(email.status, 'VERIFICATION_REQUIRED');
-
-        final mobile = response.providedFields!['mobile_number']!;
-        expect(mobile.status, 'REJECTED');
-        expect(mobile.error, 'Invalid phone number format');
+        expect(
+          response.providedFields!.map(
+            (name, field) => MapEntry(name, (
+              field.type,
+              field.description,
+              field.status,
+              field.error,
+            )),
+          ),
+          {
+            'first_name': ('string', 'First name', 'ACCEPTED', null),
+            'last_name': ('string', 'Last name', 'ACCEPTED', null),
+            'email_address': (
+              'string',
+              'Email address',
+              'VERIFICATION_REQUIRED',
+              null,
+            ),
+            'mobile_number': (
+              'string',
+              'Phone number',
+              'REJECTED',
+              'Invalid phone number format',
+            ),
+          },
+        );
       },
     );
 
@@ -483,6 +512,38 @@ void main() {
       final response = await service.putCustomerInfo(request);
 
       expect(response.id, 'org-customer-123');
+    });
+
+    test('submit a person and an organization in one request', () async {
+      const putCustomer = 'PUT https://api.example.com/customer';
+      final client = RecordingClient();
+      client.answer(putCustomer, '{"id": "customer-123"}');
+      final service = KYCService('https://api.example.com', httpClient: client);
+
+      final request = PutCustomerInfoRequest()
+        ..kycFields = (StandardKYCFields()
+          ..naturalPersonKYCFields = (NaturalPersonKYCFields()
+            ..firstName = 'George'
+            ..financialAccountKYCFields = (FinancialAccountKYCFields()
+              ..bankAccountNumber = 'XX18981288373773'))
+          ..organizationKYCFields = (OrganizationKYCFields()
+            ..name = 'George Ltd.'
+            ..financialAccountKYCFields = (FinancialAccountKYCFields()
+              ..bankAccountNumber = 'YY76253437289616234')))
+        ..jwt = 'test-jwt';
+
+      final response = await service.putCustomerInfo(request);
+
+      expect(response.id, 'customer-123');
+      expectAuthorizedRequests(client, 'test-jwt', [putCustomer]);
+      final sent = client.requests.single;
+      expect(sent.headers['Content-Type'], startsWith('multipart/form-data'));
+      expect(sent.multipartFields, {
+        'first_name': 'George',
+        'bank_account_number': 'XX18981288373773',
+        'organization.name': 'George Ltd.',
+        'organization.bank_account_number': 'YY76253437289616234',
+      });
     });
 
     test('submit customer with custom fields', () async {
@@ -826,6 +887,19 @@ void main() {
       expect(response.files[0].customerId, 'customer-456');
     });
 
+    test('get no customer files', () async {
+      const getFiles = 'GET https://api.example.com/customer/files';
+      final client = RecordingClient();
+      client.answer(getFiles, '{"files": []}');
+      final service = KYCService('https://api.example.com', httpClient: client);
+
+      final response = await service.getCustomerFiles('test-jwt');
+
+      expect(response.files, isEmpty);
+      expectAuthorizedRequests(client, 'test-jwt', [getFiles]);
+      expect(client.requests.single.url.queryParameters, isEmpty);
+    });
+
     test('get customer files by customer id', () async {
       final mockClient = MockClient((request) async {
         expect(request.url.path, endsWith('/customer/files'));
@@ -872,6 +946,35 @@ void main() {
   });
 
   group('KYCService Error Handling', () {
+    test('handle rejected file uploads', () async {
+      const postFile = 'POST https://api.example.com/customer/files';
+      final fileBytes = Uint8List.fromList([1, 2, 3]);
+      for (final (code, body) in [
+        (413, ''),
+        (400, '{"error":"file cannot be decoded. Must be jpg or png."}'),
+      ]) {
+        final client = RecordingClient();
+        client.answer(postFile, body, status: code);
+        final service = KYCService(
+          'https://api.example.com',
+          httpClient: client,
+        );
+
+        await expectLater(
+          service.postCustomerFile(fileBytes, 'test-jwt'),
+          throwsA(
+            isA<ErrorResponse>()
+                .having((e) => e.code, 'code', code)
+                .having((e) => e.body, 'body', body),
+          ),
+        );
+        expectAuthorizedRequests(client, 'test-jwt', [postFile]);
+        final sent = client.requests.single;
+        expect(sent.headers['Content-Type'], startsWith('multipart/form-data'));
+        expect(sent.multipartFields, {'file': fileBytes});
+      }
+    });
+
     test('handle 400 bad request error', () async {
       final mockClient = MockClient((request) async {
         return http.Response(

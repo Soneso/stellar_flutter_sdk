@@ -1244,6 +1244,20 @@ void main() {
       expect(result.reason, contains('base64'));
     });
 
+    test('rejects URI with MEMO_HASH or MEMO_RETURN that is too long', () {
+      final longHash = base64Encode(List<int>.filled(33, 1));
+      for (final memoType in ['MEMO_HASH', 'MEMO_RETURN']) {
+        final result = uriScheme.isValidSep7Url(
+          'web+stellar:pay?destination=${destinationKeyPair.accountId}&memo=$longHash&memo_type=$memoType',
+        );
+        expect(result.result, isFalse);
+        expect(
+          result.reason,
+          "Parameter 'memo' of type '$memoType' has an invalid value",
+        );
+      }
+    });
+
     test('accepts URI with MEMO_HASH with shorter hash (auto-padded)', () {
       final shortHash = base64Encode(
         Uint8List.fromList(List<int>.filled(16, 1)),

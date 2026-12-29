@@ -523,6 +523,7 @@ contract="CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
 display_decimals=7
 name="USD Coin"
 desc="USDC on Stellar Soroban"
+is_unlimited=true
 ''';
 
         final stellarToml = StellarToml(toml);
@@ -536,6 +537,7 @@ desc="USDC on Stellar Soroban"
           ),
         );
         expect(currency.issuer, isNull);
+        expect(currency.isUnlimited, isTrue);
       });
 
       test('parses currency with code template', () {
@@ -661,11 +663,34 @@ ORG_NAME="Example"
         expect(stellarToml.documentation!.orgName, equals('Example'));
       });
 
-      test('handles malformed but correctable TOML structures', () {
-        // Test that safeguardTomlContent method exists and processes content
-        final toml = StellarToml('VERSION="2.7.0"');
+      test('corrects single brackets of table arrays', () {
+        final toml = '''
+VERSION="2.7.0"
 
-        expect(toml.generalInformation.version, equals('2.7.0'));
+[PRINCIPALS]
+name="Jane"
+
+[CURRENCIES]
+code="USD"
+
+[CURRENCIES]
+code="EUR"
+
+[VALIDATORS]
+ALIAS="domain-au"
+
+[VALIDATORS]
+ALIAS="domain-sg"
+''';
+
+        final stellarToml = StellarToml(toml);
+
+        expect(stellarToml.pointsOfContact!.map((p) => p.name), ['Jane']);
+        expect(stellarToml.currencies!.map((c) => c.code), ['USD', 'EUR']);
+        expect(stellarToml.validators!.map((v) => v.alias), [
+          'domain-au',
+          'domain-sg',
+        ]);
       });
 
       test('parses TOML with correct array syntax', () {

@@ -1069,41 +1069,9 @@ void main() {
   });
 
   // -------------------------------------------------------------------------
-  // GROUP: SorobanAuthorizationEntry TxRep round-trip with non-empty
-  // delegates (entries, not just XDR round-trip).
-  // Section 8.2: Entry-level TxRep round-trip for V2 and non-empty/nested
-  // WITH_DELEGATES trees.
+  // GROUP: SorobanAuthorizationEntry XDR round-trip with nested delegates
   // -------------------------------------------------------------------------
-  group('Entry-level TxRep round-trip (section 8.2)', () {
-    test('ADDRESS_V2 entry survives toBase64/fromBase64 XDR round-trip', () {
-      final kp = KeyPair.fromSecretSeed(_kSeed);
-      final accountAddr = Address.forAccountId(kp.accountId);
-      final inner = SorobanAddressCredentials(
-        accountAddr,
-        _kNonce,
-        _kExpiration,
-        XdrSCVal.forVoid(),
-      );
-      final entry = SorobanAuthorizationEntry(
-        SorobanCredentials.forAddressV2(inner),
-        _buildHelloInvocation(),
-      );
-
-      final b64 = entry.toBase64EncodedXdrString();
-      final restored = SorobanAuthorizationEntry.fromBase64EncodedXdr(b64);
-
-      expect(
-        restored.credentials.arm,
-        equals(XdrSorobanCredentialsType.SOROBAN_CREDENTIALS_ADDRESS_V2),
-        reason: 'V2 arm must survive entry-level XDR round-trip',
-      );
-      expect(restored.credentials.addressV2Credentials, isNotNull);
-      expect(
-        restored.credentials.addressV2Credentials!.signatureExpirationLedger,
-        equals(_kExpiration),
-      );
-    });
-
+  group('Entry-level XDR round-trip', () {
     test(
       'WITH_DELEGATES entry with 2-level nested delegates survives XDR round-trip',
       () {

@@ -1,885 +1,469 @@
+@Timeout(Duration(minutes: 5))
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
-import '../contract_bindings/hello_contract_client.dart';
-import '../contract_bindings/auth_contract_client.dart';
-import '../contract_bindings/atomic_swap_contract_client.dart';
-import '../contract_bindings/token_contract_client.dart';
-import '../tests_util.dart';
+
+import 'soroban_test_support.dart';
+
+final _server = SorobanServer(testnetRpcUrl);
+
+/// The hello contract has no state, so the tests that only call it share one
+/// instance.
+final _helloContract = deploySharedContract(
+  _server,
+  'soroban_hello_world_contract',
+);
+
+/// A client that reads the specification from the deployed contract.
+Future<SorobanClient> _openClient(
+  String contractId, {
+  required KeyPair source,
+}) => SorobanClient.forClientOptions(
+  options: testnetClientOptions(
+    _server,
+    contractId: contractId,
+    source: source,
+  ),
+);
+
+/// The number of transactions of [source] since [start], as of the ledger
+/// [asOf] or else the latest ledger.
+Future<int> _transactionCount(
+  KeyPair source, {
+  required AccountState start,
+  int? asOf,
+}) async {
+  final state = asOf == null
+      ? await latestAccountState(_server, source)
+      : await accountState(_server, source, asOf: asOf);
+  return _countBetween(start, state);
+}
+
+int _countBetween(AccountState start, AccountState end) =>
+    (end.sequenceNumber - start.sequenceNumber).toInt();
+
+/// The authorization entries that the operation of a simulated transaction
+/// holds.
+List<SorobanAuthorizationEntry> _authorizationEntries(
+  AssembledTransaction transaction,
+) => (transaction.tx!.operations.single as InvokeHostFunctionOperation).auth;
+
+/// Arguments that add [value] to the counter of [user] in the auth contract.
+List<XdrSCVal> _incrementArgs(
+  SorobanClient client, {
+  required KeyPair user,
+  required int value,
+}) => client.funcArgsToXdrSCValues('increment', {
+  'user': user.accountId,
+  'value': value,
+});
+
+/// Mints [amount] of a token to [holder] and waits until the RPC serves the
+/// ledger. The source account of [token] has to be the admin of the token.
+Future<void> _mint(SorobanClient token, KeyPair holder, BigInt amount) async {
+  final transaction = await token.buildInvokeMethodTx(
+    name: 'mint',
+    args: token.funcArgsToXdrSCValues('mint', {
+      'to': holder.accountId,
+      'amount': amount,
+    }),
+  );
+  await awaitSuccess(_server, await transaction.signAndSend());
+}
+
+/// The balance of [holder] in the smallest unit of the token.
+Future<BigInt> _balance(SorobanClient token, KeyPair holder) async {
+  final balance = await token.invokeMethod(
+    name: 'balance',
+    args: token.funcArgsToXdrSCValues('balance', {'id': holder.accountId}),
+  );
+  return balance.toBigInt()!;
+}
+
+Iterable<String> _base64(List<XdrSCVal> values) =>
+    values.map((value) => value.toBase64EncodedXdrString());
+
+Matcher _isGreeting(String name) => isA<XdrSCVal>().having(
+  (value) => value.vec?.map((element) => element.sym),
+  'symbols',
+  ['Hello', name],
+);
+
+Matcher _throwsMessage(String text) => throwsA(
+  isA<Exception>().having(
+    (error) => error.toString(),
+    'message',
+    contains(text),
+  ),
+);
 
 void main() {
-  String testOn = 'testnet'; //'futurenet';
-  Network network = testOn == 'testnet' ? Network.TESTNET : Network.FUTURENET;
-
-  final TESTNET_SERVER_URL = testOn == 'testnet'
-      ? "https://soroban-testnet.stellar.org"
-      : "https://rpc-futurenet.stellar.org";
-  final sorobanServer = SorobanServer(TESTNET_SERVER_URL);
-  sorobanServer.enableLogging = true;
-  final HELLO_CONTRACT_PATH = 'test/wasm/soroban_hello_world_contract.wasm';
-  final AUTH_CONTRACT_PATH = 'test/wasm/soroban_auth_contract.wasm';
-  final SWAP_CONTRACT_PATH = 'test/wasm/soroban_atomic_swap_contract.wasm';
-  final TOKEN_CONTRACT_PATH = 'test/wasm/soroban_token_contract.wasm';
-
-  final sourceAccountKeyPair = KeyPair.random();
-
-  setUp(() async {
-    await fundTestAccountAndAwaitVisibility(
-      sourceAccountKeyPair.accountId,
-      rpc: sorobanServer,
-      useFuturenet: testOn != 'testnet',
-    );
-  });
-
-  Future<String> installContract(String path) async {
-    final contractCode = await loadContractCode(path);
+  test('code is installed once and deployed with a salt', () async {
+    final source = await fundedKeyPair(_server);
+    final start = await latestAccountState(_server, source);
+    final wasm = await newContractWasm('soroban_hello_world_contract');
+    final wasmHash = Util.bytesToHex(Util.hash(wasm));
     final installRequest = InstallRequest(
-      wasmBytes: contractCode,
-      sourceAccountKeyPair: sourceAccountKeyPair,
-      network: network,
-      rpcUrl: TESTNET_SERVER_URL,
-      server: sorobanServer,
-      enableSorobanServerLogging: true,
-    );
-    return await SorobanClient.install(installRequest: installRequest);
-  }
-
-  Future<SorobanClient> deployContract(
-    String wasmHash, {
-    List<XdrSCVal>? constructorArgs,
-  }) async {
-    final deployRequest = DeployRequest(
-      sourceAccountKeyPair: sourceAccountKeyPair,
-      network: network,
-      rpcUrl: TESTNET_SERVER_URL,
-      wasmHash: wasmHash,
-      constructorArgs: constructorArgs,
-      server: sorobanServer,
-      enableSorobanServerLogging: true,
-    );
-    return await SorobanClient.deploy(deployRequest: deployRequest);
-  }
-
-  Future<void> mint(
-    SorobanClient tokenClient,
-    KeyPair adminKp,
-    String toAccountId,
-    int amount,
-  ) async {
-    // see https://soroban.stellar.org/docs/reference/interfaces/token-interface
-
-    final methodName = "mint";
-    final toAddress = Address.forAccountId(toAccountId).toXdrSCVal();
-    final amountValue = XdrSCVal.forI128Parts(BigInt.zero, BigInt.from(amount));
-
-    List<XdrSCVal> args = [toAddress, amountValue];
-
-    final tx = await tokenClient.buildInvokeMethodTx(
-      name: methodName,
-      args: args,
-    );
-    await tx.signAuthEntries(signerKeyPair: adminKp);
-    await tx.signAndSend();
-  }
-
-  Future<BigInt> readBalance(
-    String forAccountId,
-    SorobanClient tokenClient,
-  ) async {
-    // see https://soroban.stellar.org/docs/reference/interfaces/token-interface
-
-    final address = Address.forAccountId(forAccountId).toXdrSCVal();
-    final methodName = "balance";
-    List<XdrSCVal> args = [address];
-    final resultValue = await tokenClient.invokeMethod(
-      name: methodName,
-      args: args,
-    );
-    assert(resultValue.i128 != null);
-    return resultValue.i128!.lo.uint64;
-  }
-
-  Future<void> mintWithSpec(
-    SorobanClient tokenClient,
-    KeyPair adminKp,
-    String toAccountId,
-    int amount,
-  ) async {
-    // Using ContractSpec - automatic type conversion!
-    final args = tokenClient.funcArgsToXdrSCValues("mint", {
-      "to": toAccountId, // String -> Address automatic conversion
-      "amount": amount, // int -> i128 automatic conversion
-    });
-
-    final tx = await tokenClient.buildInvokeMethodTx(name: "mint", args: args);
-    await tx.signAuthEntries(signerKeyPair: adminKp);
-    await tx.signAndSend();
-  }
-
-  Future<BigInt> readBalanceWithSpec(
-    String forAccountId,
-    SorobanClient tokenClient,
-  ) async {
-    // Using ContractSpec - cleaner argument passing!
-    final args = tokenClient.funcArgsToXdrSCValues("balance", {
-      "id": forAccountId, // String -> Address automatic conversion
-    });
-
-    final resultValue = await tokenClient.invokeMethod(
-      name: "balance",
-      args: args,
-    );
-    assert(resultValue.i128 != null);
-    return resultValue.i128!.lo.uint64;
-  }
-
-  test('test hello contract', () async {
-    final helloContractWasmHash = await installContract(HELLO_CONTRACT_PATH);
-    print("Installed hello contract wasm hash: $helloContractWasmHash");
-
-    final client = await deployContract(helloContractWasmHash);
-    print("Deployed hello contract contract id: ${client.getContractId()}");
-
-    final methodNames = client.getMethodNames();
-    assert(methodNames.length == 1);
-    assert(methodNames.first == "hello");
-
-    // Manual XdrSCVal creation (original approach)
-    final result = await client.invokeMethod(
-      name: "hello",
-      args: [XdrSCVal.forSymbol("John")],
-    );
-    assert(result.vec != null);
-    assert(result.vec!.length == 2);
-    assert(result.vec![0].sym != null);
-    assert(result.vec![1].sym != null);
-    final resultValue = result.vec![0].sym! + ", " + result.vec![1].sym!;
-    assert(resultValue == "Hello, John");
-  });
-
-  test('test hello contract with ContractSpec', () async {
-    final helloContractWasmHash = await installContract(HELLO_CONTRACT_PATH);
-    print("Installed hello contract wasm hash: $helloContractWasmHash");
-
-    final client = await deployContract(helloContractWasmHash);
-    print("Deployed hello contract contract id: ${client.getContractId()}");
-
-    final methodNames = client.getMethodNames();
-    assert(methodNames.length == 1);
-    assert(methodNames.first == "hello");
-
-    // Using ContractSpec for automatic type conversion (new approach)
-    try {
-      final contractSpec = client.getContractSpec();
-
-      // Demonstrate ContractSpec capabilities
-      final functions = contractSpec.funcs();
-      print("Contract functions: ${functions.map((f) => f.name).toList()}");
-
-      final helloFunc = contractSpec.getFunc("hello");
-      assert(helloFunc != null);
-      assert(helloFunc!.name == "hello");
-      print("Found hello function with ${helloFunc!.inputs.length} inputs");
-
-      // Convert arguments using ContractSpec - this is the key improvement!
-      // Instead of: [XdrSCVal.forSymbol("Maria")]
-      // We can use: {"to": "Maria"}
-      final args = contractSpec.funcArgsToXdrSCValues("hello", {"to": "Maria"});
-
-      final result = await client.invokeMethod(name: "hello", args: args);
-      assert(result.vec != null);
-      assert(result.vec!.length == 2);
-      assert(result.vec![0].sym != null);
-      assert(result.vec![1].sym != null);
-      final resultValue = result.vec![0].sym! + ", " + result.vec![1].sym!;
-      assert(resultValue == "Hello, Maria");
-
-      print("✓ ContractSpec successfully converted hello function arguments");
-      print("✓ Result: $resultValue");
-
-      // Test convenience method on SorobanClient
-      final args2 = client.funcArgsToXdrSCValues("hello", {"to": "World"});
-      final result2 = await client.invokeMethod(name: "hello", args: args2);
-      final resultValue2 = result2.vec![0].sym! + ", " + result2.vec![1].sym!;
-      assert(resultValue2 == "Hello, World");
-      print("✓ SorobanClient convenience method works: $resultValue2");
-    } catch (e) {
-      print("ContractSpec failed: $e");
-      rethrow; // Let the test fail if ContractSpec doesn't work
-    }
-  });
-
-  test('test auth', () async {
-    final authContractWasmHash = await installContract(AUTH_CONTRACT_PATH);
-    print("Installed auth contract wasm hash: $authContractWasmHash");
-
-    final deployedClient = await deployContract(authContractWasmHash);
-    print(
-      "Deployed auth contract contract id: ${deployedClient.getContractId()}",
+      wasmBytes: wasm,
+      sourceAccountKeyPair: source,
+      network: Network.TESTNET,
+      rpcUrl: testnetRpcUrl,
+      server: _server,
     );
 
-    // just a small test to check if it can load by contract id
-    final client = await SorobanClient.forClientOptions(
-      options: ClientOptions(
-        sourceAccountKeyPair: sourceAccountKeyPair,
-        contractId: deployedClient.getContractId(),
-        network: network,
-        rpcUrl: TESTNET_SERVER_URL,
-        server: sorobanServer,
-        enableServerLogging: true,
+    expect(
+      await SorobanClient.install(installRequest: installRequest),
+      wasmHash,
+    );
+    final installed = await awaitTransaction(_server, source, after: start);
+    expect(_countBetween(start, installed), 1);
+
+    expect(
+      await SorobanClient.install(installRequest: installRequest),
+      wasmHash,
+    );
+    expect(await _transactionCount(source, start: start), 1);
+
+    expect(
+      await SorobanClient.install(installRequest: installRequest, force: true),
+      wasmHash,
+    );
+    final forced = await awaitTransaction(_server, source, after: installed);
+    expect(_countBetween(start, forced), 2);
+
+    final salt = randomBytes32();
+    final client = await SorobanClient.deploy(
+      deployRequest: DeployRequest(
+        sourceAccountKeyPair: source,
+        network: Network.TESTNET,
+        rpcUrl: testnetRpcUrl,
+        wasmHash: wasmHash,
+        salt: XdrUint256(salt),
+        server: _server,
       ),
     );
-
-    assert(client.getContractId() == deployedClient.getContractId());
-
-    final methodName = "increment";
-
-    final methodNames = client.getMethodNames();
-    assert(methodNames.length == 1);
-    assert(methodNames.first == methodName);
-
-    // submitter and invoker use are the same
-    // no need to sign auth
-
-    var invokerAddress = Address.forAccountId(sourceAccountKeyPair.accountId);
-    List<XdrSCVal> args = [invokerAddress.toXdrSCVal(), XdrSCVal.forU32(3)];
-    final result = await client.invokeMethod(name: methodName, args: args);
-    assert(result.u32 != null);
-    assert(result.u32!.uint32 == 3);
-
-    // submitter and invoker use are NOT the same
-    // we need to sign the auth entry
-
-    final invokerKeyPair = KeyPair.random();
-    await fundTestAccountAndAwaitVisibility(
-      invokerKeyPair.accountId,
-      rpc: sorobanServer,
-      useFuturenet: testOn != 'testnet',
+    expect(
+      client.getContractId(),
+      Address.deriveContractId(
+        deployer: Address.forAccountId(source.accountId),
+        salt: salt,
+        network: Network.TESTNET,
+      ),
     );
-
-    invokerAddress = Address.forAccountId(invokerKeyPair.accountId);
-    args = [invokerAddress.toXdrSCVal(), XdrSCVal.forU32(4)];
-    var thrown = false;
-    try {
-      await client.invokeMethod(name: methodName, args: args);
-      // should not reach here because of missing signature of invoker
-    } catch (e) {
-      thrown = true;
-      print(e.toString());
-    }
-    assert(thrown);
-
-    final tx = await client.buildInvokeMethodTx(name: methodName, args: args);
-    await tx.signAuthEntries(signerKeyPair: invokerKeyPair);
-    final response = await tx.signAndSend();
-    final resultVal = response.getResultValue();
-    assert(resultVal?.u32 != null);
-    assert(resultVal!.u32!.uint32 == 4);
+    final deployed = await awaitTransaction(_server, source, after: forced);
+    expect(_countBetween(start, deployed), 3);
   });
 
-  test('test auth with ContractSpec', () async {
-    final authContractWasmHash = await installContract(AUTH_CONTRACT_PATH);
-    print("Installed auth contract wasm hash: $authContractWasmHash");
+  test('a method is called with arguments of the specification', () async {
+    final hello = await _helloContract;
+    final client = await _openClient(hello.contractId, source: hello.deployer);
+    expect(client.getMethodNames(), ['hello']);
 
-    final client = await deployContract(authContractWasmHash);
-    print("Deployed auth contract contract id: ${client.getContractId()}");
+    final spec = client.getContractSpec();
+    expect(spec.funcs().map((function) => function.name), ['hello']);
+    final function = spec.getFunc('hello')!;
+    expect(function.name, 'hello');
+    expect(function.inputs.map((input) => input.name), ['to']);
 
-    final methodNames = client.getMethodNames();
-    assert(methodNames.length == 1);
-    assert(methodNames.first == "increment");
-
-    // Demonstrate ContractSpec usage with auth contract
-    final contractSpec = client.getContractSpec();
-
-    // Show the difference between manual and ContractSpec approach
-    print("=== Manual XdrSCVal Creation (Original) ===");
-    var invokerAddress = Address.forAccountId(sourceAccountKeyPair.accountId);
-    List<XdrSCVal> manualArgs = [
-      invokerAddress.toXdrSCVal(),
-      XdrSCVal.forU32(5),
-    ];
-    final manualResult = await client.invokeMethod(
-      name: "increment",
-      args: manualArgs,
+    final john = [XdrSCVal.forSymbol('John')];
+    expect(
+      await client.invokeMethod(name: 'hello', args: john),
+      _isGreeting('John'),
     );
-    assert(manualResult.u32 != null);
-    assert(manualResult.u32!.uint32 == 5);
-    print("Manual result: ${manualResult.u32!.uint32}");
-
-    print("=== ContractSpec Approach (New) ===");
-    // Much simpler and more readable!
-    final specArgs = contractSpec.funcArgsToXdrSCValues("increment", {
-      "user": sourceAccountKeyPair
-          .accountId, // String account ID -> automatically converts to Address
-      "value": 7, // int -> automatically converts to u32
-    });
-    final specResult = await client.invokeMethod(
-      name: "increment",
-      args: specArgs,
+    final maria = spec.funcArgsToXdrSCValues('hello', {'to': 'Maria'});
+    expect(_base64(maria), _base64([XdrSCVal.forSymbol('Maria')]));
+    expect(
+      await client.invokeMethod(name: 'hello', args: maria),
+      _isGreeting('Maria'),
     );
-    assert(specResult.u32 != null);
-    assert(specResult.u32!.uint32 == 12); // 5 + 7
-    print("ContractSpec result: ${specResult.u32!.uint32}");
-
-    // Test convenience method
-    final args3 = client.funcArgsToXdrSCValues("increment", {
-      "user": sourceAccountKeyPair.accountId,
-      "value": 9,
-    });
-    final result3 = await client.invokeMethod(name: "increment", args: args3);
-    assert(result3.u32!.uint32 == 21); // 5 + 7 + 9
-    print("✓ SorobanClient convenience method: ${result3.u32!.uint32}");
-
-    print("✓ ContractSpec successfully simplified auth contract invocation");
   });
 
-  test('test atomic swap', timeout: Timeout(Duration(minutes: 2)), () async {
-    final swapContractWasmHash = await installContract(SWAP_CONTRACT_PATH);
-    print("Installed swap contract wasm hash: $swapContractWasmHash");
-
-    final tokenContractWasmHash = await installContract(TOKEN_CONTRACT_PATH);
-    print("Installed token contract wasm hash: $tokenContractWasmHash");
-
-    final adminKeyPair = KeyPair.random();
-    final aliceKeyPair = KeyPair.random();
-    final aliceId = aliceKeyPair.accountId;
-    final bobKeyPair = KeyPair.random();
-    final bobId = bobKeyPair.accountId;
-
-    await fundTestAccountAndAwaitVisibility(
-      adminKeyPair.accountId,
-      rpc: sorobanServer,
-      useFuturenet: testOn != 'testnet',
+  test('another user authorizes a call', () async {
+    final [source, user] = await Future.wait([
+      fundedKeyPair(_server),
+      fundedKeyPair(_server),
+    ]);
+    final deployed = await deployContract(
+      _server,
+      'soroban_auth_contract',
+      source: source,
     );
-    await fundTestAccountAndAwaitVisibility(
-      aliceId,
-      rpc: sorobanServer,
-      useFuturenet: testOn != 'testnet',
-    );
-    await fundTestAccountAndAwaitVisibility(
-      bobId,
-      rpc: sorobanServer,
-      useFuturenet: testOn != 'testnet',
-    );
+    final contractId = deployed.getContractId();
+    final client = await _openClient(contractId, source: source);
+    expect(client.getContractId(), contractId);
+    expect(client.getMethodNames(), ['increment']);
+    final start = await latestAccountState(_server, source);
 
-    final atomicSwapClient = await deployContract(swapContractWasmHash);
-    print(
-      "Deployed atomic swap contract contract id: ${atomicSwapClient.getContractId()}",
+    // The signature of the source account on the transaction covers its own
+    // authorization.
+    final ownTransaction = await client.buildInvokeMethodTx(
+      name: 'increment',
+      args: _incrementArgs(client, user: source, value: 3),
+    );
+    expect(ownTransaction.needsNonInvokerSigningBy(), isEmpty);
+    final ownCall = await ownTransaction.signAndSend();
+    final ownCallLedger = await awaitSuccess(_server, ownCall);
+    expect(ownCall.getResultValue()!.u32!.uint32, 3);
+    expect(
+      await _transactionCount(source, start: start, asOf: ownCallLedger),
+      1,
     );
 
-    final adminAddress = Address.forAccountId(
-      adminKeyPair.accountId,
-    ).toXdrSCVal();
-    var tokenName = XdrSCVal.forString("TokenA");
-    var tokenSymbol = XdrSCVal.forString("TokenA");
-    final decimal = XdrSCVal.forU32(8);
-
-    final tokenAClient = await deployContract(
-      tokenContractWasmHash,
-      constructorArgs: [adminAddress, decimal, tokenName, tokenSymbol],
+    // Another account has to sign its authorization entry.
+    final userArgs = _incrementArgs(client, user: user, value: 4);
+    await expectLater(
+      client.invokeMethod(name: 'increment', args: userArgs),
+      _throwsMessage('needsNonInvokerSigningBy'),
     );
-    final tokenAContractId = tokenAClient.getContractId();
-    print("Deployed token A contract contract id: $tokenAContractId");
+    expect(await _transactionCount(source, start: start), 1);
 
-    tokenName = XdrSCVal.forString("TokenB");
-    tokenSymbol = XdrSCVal.forString("TokenB");
-    final tokenBClient = await deployContract(
-      tokenContractWasmHash,
-      constructorArgs: [adminAddress, decimal, tokenName, tokenSymbol],
+    final transaction = await client.buildInvokeMethodTx(
+      name: 'increment',
+      args: userArgs,
     );
-    final tokenBContractId = tokenBClient.getContractId();
-    print("Deployed token B contract contract id: $tokenBContractId");
+    expect(transaction.needsNonInvokerSigningBy(), [user.accountId]);
+    await transaction.signAuthEntries(signerKeyPair: user);
+    expect(transaction.needsNonInvokerSigningBy(), isEmpty);
+    final entry = _authorizationEntries(transaction).single;
+    expect(
+      entry.credentials.arm,
+      XdrSorobanCredentialsType.SOROBAN_CREDENTIALS_ADDRESS_V2,
+    );
+    final credentials = entry.credentials.innerAddressCredentials!;
+    expect(credentials.address.accountId, user.accountId);
+    expectSignature(credentials.signature, signer: user, entry: entry);
 
-    await mint(tokenAClient, adminKeyPair, aliceId, 10000000000000);
-    await mint(tokenBClient, adminKeyPair, bobId, 10000000000000);
-    print("Alice and Bob funded");
+    final userCall = await transaction.signAndSend();
+    final userCallLedger = await awaitSuccess(_server, userCall);
+    expect(userCall.getResultValue()!.u32!.uint32, 4);
+    // By default a signature expires 100 ledgers after the latest one. That
+    // one lay between the two calls.
+    expect(
+      credentials.signatureExpirationLedger,
+      inInclusiveRange(ownCallLedger + 100, userCallLedger + 99),
+    );
+    final afterUserCall = await accountState(
+      _server,
+      source,
+      asOf: userCallLedger,
+    );
+    expect(_countBetween(start, afterUserCall), 2);
 
-    final aliceTokenABalance = await readBalance(aliceId, tokenAClient);
-    assert(aliceTokenABalance == BigInt.from(10000000000000));
+    // The contract keeps one counter per user and adds each value to it.
+    final sum = await client.invokeMethod(
+      name: 'increment',
+      args: _incrementArgs(client, user: source, value: 5),
+    );
+    expect(sum.u32!.uint32, 8);
+    final end = await awaitTransaction(_server, source, after: afterUserCall);
+    expect(_countBetween(start, end), 3);
+  });
 
-    final bobTokenBBalance = await readBalance(bobId, tokenBClient);
-    assert(bobTokenBBalance == BigInt.from(10000000000000));
+  test('two users swap tokens in a transaction of a third account', () async {
+    final [source, alice, bob] = await Future.wait([
+      fundedKeyPair(_server),
+      fundedKeyPair(_server),
+      fundedKeyPair(_server),
+    ]);
+    final swap = await deployContract(
+      _server,
+      'soroban_atomic_swap_contract',
+      source: source,
+    );
+    final deployedA = await deployToken(_server, 'TokenA', admin: source);
+    final deployedB = await deployToken(_server, 'TokenB', admin: source);
+    final tokenAId = deployedA.getContractId();
+    final tokenBId = deployedB.getContractId();
+    final tokenA = await _openClient(tokenAId, source: source);
+    final tokenB = await _openClient(tokenBId, source: source);
+    expect(
+      tokenA.getContractSpec().funcs().map((function) => function.name),
+      unorderedEquals([
+        '__constructor',
+        'allowance',
+        'approve',
+        'balance',
+        'burn',
+        'burn_from',
+        'decimals',
+        'mint',
+        'name',
+        'set_admin',
+        'symbol',
+        'transfer',
+        'transfer_from',
+      ]),
+    );
 
-    final amountA = XdrSCVal.forI128Parts(BigInt.zero, BigInt.from(1000));
-    final minBForA = XdrSCVal.forI128Parts(BigInt.zero, BigInt.from(4500));
+    final mintedAmount = BigInt.from(10000000000000);
+    await _mint(tokenA, alice, mintedAmount);
+    await _mint(tokenB, bob, mintedAmount);
+    expect(await _balance(tokenA, alice), mintedAmount);
+    expect(await _balance(tokenB, bob), mintedAmount);
 
-    final amountB = XdrSCVal.forI128Parts(BigInt.zero, BigInt.from(5000));
-    final minAForB = XdrSCVal.forI128Parts(BigInt.zero, BigInt.from(950));
+    final args = swap.funcArgsToXdrSCValues('swap', {
+      'a': alice.accountId,
+      'b': bob.accountId,
+      'token_a': tokenAId,
+      'token_b': tokenBId,
+      'amount_a': 1000,
+      'min_b_for_a': 4500,
+      'amount_b': 5000,
+      'min_a_for_b': 950,
+    });
+    expect(
+      _base64(args),
+      _base64([
+        XdrSCVal.forAccountAddress(alice.accountId),
+        XdrSCVal.forAccountAddress(bob.accountId),
+        XdrSCVal.forContractAddress(tokenAId),
+        XdrSCVal.forContractAddress(tokenBId),
+        for (final amount in [1000, 4500, 5000, 950])
+          XdrSCVal.forI128BigInt(BigInt.from(amount)),
+      ]),
+    );
 
-    final swapMethodName = "swap";
-
-    List<XdrSCVal> args = [
-      Address.forAccountId(aliceId).toXdrSCVal(),
-      Address.forAccountId(bobId).toXdrSCVal(),
-      Address.forContractId(tokenAContractId).toXdrSCVal(),
-      Address.forContractId(tokenBContractId).toXdrSCVal(),
-      amountA,
-      minBForA,
-      amountB,
-      minAForB,
-    ];
-
-    final tx = await atomicSwapClient.buildInvokeMethodTx(
-      name: swapMethodName,
+    final transaction = await swap.buildInvokeMethodTx(
+      name: 'swap',
       args: args,
     );
+    expect(transaction.getSimulationData().auth, hasLength(2));
+    expect(
+      transaction.needsNonInvokerSigningBy(),
+      unorderedEquals([alice.accountId, bob.accountId]),
+    );
 
-    final whoElseNeedsToSign = tx.needsNonInvokerSigningBy();
-    assert(whoElseNeedsToSign.length == 2);
-    assert(whoElseNeedsToSign.contains(aliceId));
-    assert(whoElseNeedsToSign.contains(bobId));
-
-    await tx.signAuthEntries(signerKeyPair: aliceKeyPair);
-    print("Signed by Alice");
-
-    // test signing via delegate
-    final bobPublicKeyKeyPair = KeyPair.fromAccountId(bobId);
-    await tx.signAuthEntries(
-      signerKeyPair: bobPublicKeyKeyPair,
+    final expirationLedger = await latestLedgerSequence(_server) + 50;
+    await transaction.signAuthEntries(
+      signerKeyPair: alice,
+      validUntilLedgerSeq: expirationLedger,
+    );
+    // Bob signs elsewhere: the entry travels to the signer and back as base64
+    // XDR.
+    await transaction.signAuthEntries(
+      signerKeyPair: KeyPair.fromAccountId(bob.accountId),
+      validUntilLedgerSeq: expirationLedger,
       authorizeEntryDelegate: (entry, network) async {
-        print("Bob is signing");
-        // You can send it to some other server for signing by encoding it as a base64xdr string
-        final base64Entry = entry.toBase64EncodedXdrString();
-        // send for signing ...
-        // and on the other server you can decode it:
-        final entryToSign = SorobanAuthorizationEntry.fromBase64EncodedXdr(
-          base64Entry,
+        final received = SorobanAuthorizationEntry.fromBase64EncodedXdr(
+          entry.toBase64EncodedXdrString(),
         );
-        // sign it
-        entryToSign.sign(bobKeyPair, network);
-        // encode as a base64xdr string and send it back
-        final signedBase64Entry = entryToSign.toBase64EncodedXdrString();
-        print("Bob signed");
-        // here you can now decode it and return it
+        received.sign(bob, network);
         return SorobanAuthorizationEntry.fromBase64EncodedXdr(
-          signedBase64Entry,
+          received.toBase64EncodedXdrString(),
         );
       },
     );
-
-    print("Signed by Bob");
-
-    final response = await tx.signAndSend();
-    final result = response.getResultValue();
-    assert(result != null);
-    assert(result!.discriminant == XdrSCValType.SCV_VOID);
-  });
-
-  test(
-    'test atomic swap with ContractSpec',
-    timeout: Timeout(Duration(minutes: 2)),
-    () async {
-      final swapContractWasmHash = await installContract(SWAP_CONTRACT_PATH);
-      print("Installed swap contract wasm hash: $swapContractWasmHash");
-
-      final tokenContractWasmHash = await installContract(TOKEN_CONTRACT_PATH);
-      print("Installed token contract wasm hash: $tokenContractWasmHash");
-
-      final adminKeyPair = KeyPair.random();
-      final aliceKeyPair = KeyPair.random();
-      final aliceId = aliceKeyPair.accountId;
-      final bobKeyPair = KeyPair.random();
-      final bobId = bobKeyPair.accountId;
-
-      await fundTestAccountAndAwaitVisibility(
-        adminKeyPair.accountId,
-        rpc: sorobanServer,
-        useFuturenet: testOn != 'testnet',
+    for (final signer in [alice, bob]) {
+      final entry = _authorizationEntries(transaction).singleWhere(
+        (entry) =>
+            entry.credentials.innerAddressCredentials!.address.accountId ==
+            signer.accountId,
       );
-      await fundTestAccountAndAwaitVisibility(
-        aliceId,
-        rpc: sorobanServer,
-        useFuturenet: testOn != 'testnet',
-      );
-      await fundTestAccountAndAwaitVisibility(
-        bobId,
-        rpc: sorobanServer,
-        useFuturenet: testOn != 'testnet',
-      );
-
-      final atomicSwapClient = await deployContract(swapContractWasmHash);
-      print(
-        "Deployed atomic swap contract contract id: ${atomicSwapClient.getContractId()}",
-      );
-
-      final adminAddress = Address.forAccountId(
-        adminKeyPair.accountId,
-      ).toXdrSCVal();
-      var tokenName = XdrSCVal.forString("TokenA");
-      var tokenSymbol = XdrSCVal.forString("TokenA");
-      final decimal = XdrSCVal.forU32(0);
-
-      final tokenAClient = await deployContract(
-        tokenContractWasmHash,
-        constructorArgs: [adminAddress, decimal, tokenName, tokenSymbol],
-      );
-      final tokenAContractId = tokenAClient.getContractId();
-      print("Deployed token A contract contract id: $tokenAContractId");
-
-      tokenName = XdrSCVal.forString("TokenB");
-      tokenSymbol = XdrSCVal.forString("TokenB");
-      final tokenBClient = await deployContract(
-        tokenContractWasmHash,
-        constructorArgs: [adminAddress, decimal, tokenName, tokenSymbol],
-      );
-      final tokenBContractId = tokenBClient.getContractId();
-      print("Deployed token B contract contract id: $tokenBContractId");
-
-      // Use ContractSpec for token operations
-      print("=== Minting tokens with ContractSpec ===");
-      await mintWithSpec(tokenAClient, adminKeyPair, aliceId, 10000000000000);
-      await mintWithSpec(tokenBClient, adminKeyPair, bobId, 10000000000000);
-      print("✓ Alice and Bob funded using ContractSpec");
-
-      final aliceTokenABalance = await readBalanceWithSpec(
-        aliceId,
-        tokenAClient,
-      );
-      assert(aliceTokenABalance == BigInt.from(10000000000000));
-
-      final bobTokenBBalance = await readBalanceWithSpec(bobId, tokenBClient);
-      assert(bobTokenBBalance == BigInt.from(10000000000000));
-      print("✓ Balances verified using ContractSpec");
-
-      print("=== Demonstrating ContractSpec for complex atomic swap ===");
-      print("--- Manual XdrSCVal creation (original approach) ---");
-      final manualAmountA = XdrSCVal.forI128Parts(
-        BigInt.zero,
-        BigInt.from(1000),
-      );
-      final manualMinBForA = XdrSCVal.forI128Parts(
-        BigInt.zero,
-        BigInt.from(4500),
-      );
-      final manualAmountB = XdrSCVal.forI128Parts(
-        BigInt.zero,
-        BigInt.from(5000),
-      );
-      final manualMinAForB = XdrSCVal.forI128Parts(
-        BigInt.zero,
-        BigInt.from(950),
-      );
-
-      List<XdrSCVal> manualArgs = [
-        Address.forAccountId(aliceId).toXdrSCVal(),
-        Address.forAccountId(bobId).toXdrSCVal(),
-        Address.forContractId(tokenAContractId).toXdrSCVal(),
-        Address.forContractId(tokenBContractId).toXdrSCVal(),
-        manualAmountA,
-        manualMinBForA,
-        manualAmountB,
-        manualMinAForB,
-      ];
-      print("Manual args count: ${manualArgs.length}");
-
-      print("--- ContractSpec approach (new approach) ---");
-      // This is MUCH cleaner and more readable!
-      final contractSpec = atomicSwapClient.getContractSpec();
-      final specArgs = contractSpec.funcArgsToXdrSCValues("swap", {
-        "a": aliceId, // String -> Address (automatic)
-        "b": bobId, // String -> Address (automatic)
-        "token_a": tokenAContractId, // String -> Address (automatic)
-        "token_b": tokenBContractId, // String -> Address (automatic)
-        "amount_a": 1000, // int -> i128 (automatic)
-        "min_b_for_a": 4500, // int -> i128 (automatic)
-        "amount_b": 5000, // int -> i128 (automatic)
-        "min_a_for_b": 950, // int -> i128 (automatic)
-      });
-      print("ContractSpec args count: ${specArgs.length}");
-      print(
-        "✓ ContractSpec automatically converted 8 parameters with correct types",
-      );
-
-      // Build and execute the transaction using ContractSpec args
-      final tx = await atomicSwapClient.buildInvokeMethodTx(
-        name: "swap",
-        args: specArgs,
-      );
-
-      final whoElseNeedsToSign = tx.needsNonInvokerSigningBy();
-      assert(whoElseNeedsToSign.length == 2);
-      assert(whoElseNeedsToSign.contains(aliceId));
-      assert(whoElseNeedsToSign.contains(bobId));
-
-      await tx.signAuthEntries(signerKeyPair: aliceKeyPair);
-      print("✓ Signed by Alice");
-
-      await tx.signAuthEntries(signerKeyPair: bobKeyPair);
-      print("✓ Signed by Bob");
-
-      final response = await tx.signAndSend();
-      final result = response.getResultValue();
-      assert(result != null);
-      assert(result!.discriminant == XdrSCValType.SCV_VOID);
-
-      print("✓ Atomic swap completed successfully using ContractSpec!");
-      print(
-        "✓ ContractSpec made complex contract invocation much simpler and more readable",
-      );
-    },
-  );
-
-  test('test hello contract with contract binding', () async {
-    final helloContractWasmHash = await installContract(HELLO_CONTRACT_PATH);
-    print("Installed hello contract wasm hash: $helloContractWasmHash");
-
-    final deployedClient = await deployContract(helloContractWasmHash);
-    print(
-      "Deployed hello contract contract id: ${deployedClient.getContractId()}",
-    );
-
-    // Create HelloContract instance using the contract binding
-    final helloContract = await HelloContract.forContractId(
-      sourceAccountKeyPair: sourceAccountKeyPair,
-      contractId: deployedClient.getContractId(),
-      network: network,
-      rpcUrl: TESTNET_SERVER_URL,
-      enableServerLogging: true,
-    );
-
-    // Verify contract ID matches
-    assert(helloContract.getContractId() == deployedClient.getContractId());
-
-    // Call hello method using the contract binding
-    final result = await helloContract.hello(to: "ContractBinding");
-
-    // Verify the result
-    assert(result.length == 2);
-    final resultValue = result[0] + ", " + result[1];
-    assert(resultValue == "Hello, ContractBinding");
-
-    print("✓ HelloContract binding successfully invoked hello method");
-    print("✓ Result: $resultValue");
-  });
-
-  test('test auth contract with contract binding', () async {
-    final authContractWasmHash = await installContract(AUTH_CONTRACT_PATH);
-    print("Installed auth contract wasm hash: $authContractWasmHash");
-
-    final deployedClient = await deployContract(authContractWasmHash);
-    print(
-      "Deployed auth contract contract id: ${deployedClient.getContractId()}",
-    );
-
-    // Create AuthContract instance using the contract binding
-    final authContract = await AuthContract.forContractId(
-      sourceAccountKeyPair: sourceAccountKeyPair,
-      contractId: deployedClient.getContractId(),
-      network: network,
-      rpcUrl: TESTNET_SERVER_URL,
-      enableServerLogging: true,
-    );
-
-    // Verify contract ID matches
-    assert(authContract.getContractId() == deployedClient.getContractId());
-
-    // Test 1: submitter and invoker are the same (no need to sign auth)
-    var invokerAddress = Address.forAccountId(sourceAccountKeyPair.accountId);
-    final result1 = await authContract.increment(
-      user: invokerAddress,
-      value: 3,
-    );
-    assert(result1 == 3);
-    print(
-      "✓ AuthContract binding: increment without auth succeeded, result: $result1",
-    );
-
-    // Test 2: submitter and invoker are NOT the same (need to sign auth entry)
-    final invokerKeyPair = KeyPair.random();
-    await fundTestAccountAndAwaitVisibility(
-      invokerKeyPair.accountId,
-      rpc: sorobanServer,
-      useFuturenet: testOn != 'testnet',
-    );
-
-    invokerAddress = Address.forAccountId(invokerKeyPair.accountId);
-
-    // First attempt without signing should fail
-    var thrown = false;
-    try {
-      await authContract.increment(user: invokerAddress, value: 4);
-      // should not reach here because of missing signature of invoker
-    } catch (e) {
-      thrown = true;
-      print("Expected error (no auth): ${e.toString()}");
+      final credentials = entry.credentials.innerAddressCredentials!;
+      expect(credentials.signatureExpirationLedger, expirationLedger);
+      expectSignature(credentials.signature, signer: signer, entry: entry);
     }
-    assert(thrown);
 
-    // Now build transaction and sign auth entries
-    final tx = await authContract.buildIncrementTx(
-      user: invokerAddress,
-      value: 4,
+    transaction.sign();
+    final envelope = transaction.signed!.toEnvelopeXdrBase64();
+    expect(
+      AbstractTransaction.fromEnvelopeXdrString(envelope).toEnvelopeXdrBase64(),
+      envelope,
     );
-    await tx.signAuthEntries(signerKeyPair: invokerKeyPair);
-    final response = await tx.signAndSend();
-    final resultVal = response.getResultValue();
-    assert(resultVal?.u32 != null);
-    assert(resultVal!.u32!.uint32 == 4);
-    print(
-      "✓ AuthContract binding: increment with auth succeeded, result: ${resultVal!.u32!.uint32}",
+    final response = await transaction.send();
+    await awaitSuccess(_server, response);
+    expect(response.getResultValue()!.discriminant, XdrSCValType.SCV_VOID);
+
+    // The contract transfers the minimum amounts: 950 of token A and 4500 of
+    // token B.
+    expect(await _balance(tokenA, alice), BigInt.from(9999999999050));
+    expect(await _balance(tokenB, alice), BigInt.from(4500));
+    expect(await _balance(tokenA, bob), BigInt.from(950));
+    expect(await _balance(tokenB, bob), BigInt.from(9999999995500));
+  });
+
+  test('a transaction is built first and simulated later', () async {
+    final source = await fundedKeyPair(_server);
+    final client = await deployContract(
+      _server,
+      'soroban_auth_contract',
+      source: source,
+    );
+    const fee = 2500;
+    const value = 6;
+
+    final transaction = await client.buildInvokeMethodTx(
+      name: 'increment',
+      args: _incrementArgs(client, user: source, value: value),
+      methodOptions: MethodOptions(fee: fee, simulate: false),
+    );
+    expect(transaction.raw, isNotNull);
+    expect(transaction.tx, isNull);
+    expect(transaction.simulationResponse, isNull);
+
+    await transaction.simulate();
+    transaction.sign();
+    final response = await transaction.send();
+    await awaitSuccess(_server, response);
+    expect(response.getResultValue()!.u32!.uint32, value);
+    final resourceFee = transaction.simulationResponse!.minResourceFee!;
+    expect(
+      response.xdrTransactionEnvelope!.v1!.tx.fee.uint32,
+      fee + resourceFee,
     );
   });
 
-  test(
-    'test atomic swap with contract binding',
-    timeout: Timeout(Duration(minutes: 2)),
-    () async {
-      final swapContractWasmHash = await installContract(SWAP_CONTRACT_PATH);
-      print("Installed swap contract wasm hash: $swapContractWasmHash");
+  test('a read call is sent only by force', () async {
+    final hello = await _helloContract;
+    final source = await fundedKeyPair(_server);
+    final client = await _openClient(hello.contractId, source: source);
+    final start = await latestAccountState(_server, source);
+    final args = [XdrSCVal.forSymbol('Maria')];
 
-      final tokenContractWasmHash = await installContract(TOKEN_CONTRACT_PATH);
-      print("Installed token contract wasm hash: $tokenContractWasmHash");
+    final transaction = await client.buildInvokeMethodTx(
+      name: 'hello',
+      args: args,
+    );
+    expect(transaction.isReadCall(), isTrue);
+    expect(transaction.sign, _throwsMessage('This is a read call'));
+    expect(
+      await client.invokeMethod(name: 'hello', args: args),
+      _isGreeting('Maria'),
+    );
+    expect(await _transactionCount(source, start: start), 0);
 
-      final adminKeyPair = KeyPair.random();
-      final aliceKeyPair = KeyPair.random();
-      final aliceId = aliceKeyPair.accountId;
-      final bobKeyPair = KeyPair.random();
-      final bobId = bobKeyPair.accountId;
+    expect(
+      await client.invokeMethod(name: 'hello', args: args, force: true),
+      _isGreeting('Maria'),
+    );
+    final end = await awaitTransaction(_server, source, after: start);
+    expect(_countBetween(start, end), 1);
+  });
 
-      await fundTestAccountAndAwaitVisibility(
-        adminKeyPair.accountId,
-        rpc: sorobanServer,
-        useFuturenet: testOn != 'testnet',
-      );
-      await fundTestAccountAndAwaitVisibility(
-        aliceId,
-        rpc: sorobanServer,
-        useFuturenet: testOn != 'testnet',
-      );
-      await fundTestAccountAndAwaitVisibility(
-        bobId,
-        rpc: sorobanServer,
-        useFuturenet: testOn != 'testnet',
-      );
+  test('the error of a contract is reported with its code', () async {
+    final source = await fundedKeyPair(_server);
+    final client = await deployContract(
+      _server,
+      'soroban_bindings_spec_test_contract',
+      source: source,
+    );
+    final start = await latestAccountState(_server, source);
+    const numberMustBeOdd = 1;
 
-      // Deploy atomic swap contract
-      final atomicSwapDeployedClient = await deployContract(
-        swapContractWasmHash,
-      );
-      print(
-        "Deployed atomic swap contract contract id: ${atomicSwapDeployedClient.getContractId()}",
-      );
+    await expectLater(
+      client.invokeMethod(name: 'u32_fail_on_even', args: [XdrSCVal.forU32(2)]),
+      throwsContractError(numberMustBeOdd),
+    );
+    final result = await client.invokeMethod(
+      name: 'u32_fail_on_even',
+      args: [XdrSCVal.forU32(3)],
+    );
+    expect(result.u32!.uint32, 3);
 
-      // Create AtomicSwapContract instance using the contract binding
-      final atomicSwapContract = await AtomicSwapContract.forContractId(
-        sourceAccountKeyPair: sourceAccountKeyPair,
-        contractId: atomicSwapDeployedClient.getContractId(),
-        network: network,
-        rpcUrl: TESTNET_SERVER_URL,
-        enableServerLogging: true,
-      );
-
-      final adminAddress = Address.forAccountId(
-        adminKeyPair.accountId,
-      ).toXdrSCVal();
-      var tokenName = XdrSCVal.forString("TokenA");
-      var tokenSymbol = XdrSCVal.forString("TokenA");
-      final decimal = XdrSCVal.forU32(0);
-
-      // Deploy and create token A
-      final tokenADeployedClient = await deployContract(
-        tokenContractWasmHash,
-        constructorArgs: [adminAddress, decimal, tokenName, tokenSymbol],
-      );
-      final tokenAContractId = tokenADeployedClient.getContractId();
-      print("Deployed token A contract contract id: $tokenAContractId");
-
-      final tokenAContract = await TokenContract.forContractId(
-        sourceAccountKeyPair: adminKeyPair,
-        contractId: tokenAContractId,
-        network: network,
-        rpcUrl: TESTNET_SERVER_URL,
-        enableServerLogging: true,
-      );
-
-      tokenName = XdrSCVal.forString("TokenB");
-      tokenSymbol = XdrSCVal.forString("TokenB");
-      // Deploy and create token B
-      final tokenBDeployedClient = await deployContract(
-        tokenContractWasmHash,
-        constructorArgs: [adminAddress, decimal, tokenName, tokenSymbol],
-      );
-      final tokenBContractId = tokenBDeployedClient.getContractId();
-      print("Deployed token B contract contract id: $tokenBContractId");
-
-      final tokenBContract = await TokenContract.forContractId(
-        sourceAccountKeyPair: adminKeyPair,
-        contractId: tokenBContractId,
-        network: network,
-        rpcUrl: TESTNET_SERVER_URL,
-        enableServerLogging: true,
-      );
-
-      // Mint tokens using contract bindings
-      final mintAmountAlice = BigInt.from(10000000000000);
-      final mintAmountBob = BigInt.from(10000000000000);
-
-      // Mint Alice's tokens
-      // Note: Since admin is the source account, we don't need to sign auth entries separately
-      await tokenAContract.mint(
-        to: Address.forAccountId(aliceId),
-        amount: mintAmountAlice,
-      );
-
-      // Mint Bob's tokens
-      await tokenBContract.mint(
-        to: Address.forAccountId(bobId),
-        amount: mintAmountBob,
-      );
-      print("Alice and Bob funded using contract bindings");
-
-      // Check balances using contract bindings
-      final aliceTokenABalance = await tokenAContract.balance(
-        id: Address.forAccountId(aliceId),
-      );
-      assert(aliceTokenABalance == mintAmountAlice);
-
-      final bobTokenBBalance = await tokenBContract.balance(
-        id: Address.forAccountId(bobId),
-      );
-      assert(bobTokenBBalance == mintAmountBob);
-      print("✓ Balances verified using contract bindings");
-
-      // Prepare swap amounts
-      final amountA = BigInt.from(1000);
-      final minBForA = BigInt.from(4500);
-      final amountB = BigInt.from(5000);
-      final minAForB = BigInt.from(950);
-
-      // Build swap transaction using contract binding
-      final swapTx = await atomicSwapContract.buildSwapTx(
-        a: Address.forAccountId(aliceId),
-        b: Address.forAccountId(bobId),
-        tokenA: Address.forContractId(tokenAContractId),
-        tokenB: Address.forContractId(tokenBContractId),
-        amountA: amountA,
-        minBForA: minBForA,
-        amountB: amountB,
-        minAForB: minAForB,
-      );
-
-      // Check who needs to sign
-      final whoElseNeedsToSign = swapTx.needsNonInvokerSigningBy();
-      assert(whoElseNeedsToSign.length == 2);
-      assert(whoElseNeedsToSign.contains(aliceId));
-      assert(whoElseNeedsToSign.contains(bobId));
-
-      // Sign auth entries
-      await swapTx.signAuthEntries(signerKeyPair: aliceKeyPair);
-      print("✓ Signed by Alice");
-
-      await swapTx.signAuthEntries(signerKeyPair: bobKeyPair);
-      print("✓ Signed by Bob");
-
-      // Execute swap
-      final response = await swapTx.signAndSend();
-      final result = response.getResultValue();
-      assert(result != null);
-      assert(result!.discriminant == XdrSCValType.SCV_VOID);
-
-      print("✓ Atomic swap completed successfully using contract bindings!");
-      print(
-        "✓ Contract bindings provided type-safe method calls and simplified the interaction",
-      );
-    },
-  );
+    // A transaction that a call sent would be in one of the next two ledgers.
+    final secondLedger = await latestLedgerSequence(_server) + 2;
+    expect(
+      await _transactionCount(source, start: start, asOf: secondLedger),
+      0,
+    );
+  });
 }

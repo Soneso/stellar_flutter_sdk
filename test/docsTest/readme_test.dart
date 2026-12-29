@@ -1,165 +1,108 @@
-@Timeout(const Duration(seconds: 600))
+@Timeout(Duration(minutes: 5))
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+
+import '../integration/horizon_test_support.dart';
 import '../tests_util.dart';
 
+final _sdk = StellarSDK.TESTNET;
+
 void main() {
-  StellarSDK sdk = StellarSDK.TESTNET;
-  final String rpcUrl = 'https://soroban-testnet.stellar.org:443';
-  final Network network = Network.TESTNET;
-  final String helloContractPath =
-      'test/wasm/soroban_hello_world_contract.wasm';
+  // README.md, "Send a payment"
+  test('sends a payment', () async {
+    final (senderKeyPair, receiverKeyPair) = await twoFundedKeyPairs(_sdk);
+    final receiverId = receiverKeyPair.accountId;
+    final senderAccount = await _sdk.accounts.account(senderKeyPair.accountId);
 
-  group('README: Send a payment', () {
-    late KeyPair senderKeyPair;
-    late KeyPair receiverKeyPair;
+    final transaction = TransactionBuilder(senderAccount)
+        .addOperation(
+          PaymentOperationBuilder(receiverId, Asset.NATIVE, '100').build(),
+        )
+        .build();
+    transaction.sign(senderKeyPair, Network.TESTNET);
+    final response = await _sdk.submitTransaction(transaction);
 
-    setUpAll(() async {
-      senderKeyPair = KeyPair.random();
-      receiverKeyPair = KeyPair.random();
-      await FriendBot.fundTestAccount(senderKeyPair.accountId);
-      await FriendBot.fundTestAccount(receiverKeyPair.accountId);
-    });
-
-    test('send XLM payment', () async {
-      // Snippet from README.md "Send a payment"
-      AccountResponse senderAccount = await sdk.accounts.account(
-        senderKeyPair.accountId,
-      );
-      String receiverId = receiverKeyPair.accountId;
-
-      Transaction transaction = TransactionBuilder(senderAccount)
-          .addOperation(
-            PaymentOperationBuilder(receiverId, Asset.NATIVE, '100').build(),
-          )
-          .build();
-      transaction.sign(senderKeyPair, Network.TESTNET);
-      SubmitTransactionResponse response = await sdk.submitTransaction(
-        transaction,
-      );
-
-      expect(response.success, true);
-
-      // Verify receiver got the payment
-      AccountResponse receiverAccount = await sdk.accounts.account(
-        receiverKeyPair.accountId,
-      );
-      for (Balance balance in receiverAccount.balances) {
-        if (balance.assetType == Asset.TYPE_NATIVE) {
-          expect(double.parse(balance.balance), greaterThanOrEqualTo(10100.0));
-        }
-      }
-    });
+    expect(response.success, isTrue);
+    final receiver = await readIngested(
+      () => _sdk.accounts.account(receiverId),
+      ledgerOf: (account) => account.lastModifiedLedger,
+      atLeast: response.ledger!,
+    );
+    expect(balanceOf(receiver, Asset.NATIVE)!.balance, '10100.0000000');
   });
 
-  group('README: Trust an asset', () {
-    late KeyPair issuerKeyPair;
-    late KeyPair accountKeyPair;
+  // README.md, "Trust an asset"
+  test('trusts an asset without a limit', () async {
+    final (accountKeyPair, issuerKeyPair) = await twoFundedKeyPairs(_sdk);
+    final accountId = accountKeyPair.accountId;
+    final account = await _sdk.accounts.account(accountId);
 
-    setUpAll(() async {
-      issuerKeyPair = KeyPair.random();
-      accountKeyPair = KeyPair.random();
-      await FriendBot.fundTestAccount(issuerKeyPair.accountId);
-      await FriendBot.fundTestAccount(accountKeyPair.accountId);
-    });
+    final usdc = Asset.createNonNativeAsset('USDC', issuerKeyPair.accountId);
+    final transaction = TransactionBuilder(account)
+        .addOperation(
+          ChangeTrustOperationBuilder(
+            usdc,
+            ChangeTrustOperationBuilder.MAX_LIMIT,
+          ).build(),
+        )
+        .build();
+    transaction.sign(accountKeyPair, Network.TESTNET);
+    final response = await _sdk.submitTransaction(transaction);
 
-    test('create trustline for USDC', () async {
-      // Snippet from README.md "Trust an asset"
-      String issuerAccountId = issuerKeyPair.accountId;
-      AccountResponse account = await sdk.accounts.account(
-        accountKeyPair.accountId,
-      );
-
-      Asset usdc = Asset.createNonNativeAsset('USDC', issuerAccountId);
-      Transaction transaction = TransactionBuilder(account)
-          .addOperation(
-            ChangeTrustOperationBuilder(
-              usdc,
-              ChangeTrustOperationBuilder.MAX_LIMIT,
-            ).build(),
-          )
-          .build();
-      transaction.sign(accountKeyPair, Network.TESTNET);
-      SubmitTransactionResponse response = await sdk.submitTransaction(
-        transaction,
-      );
-
-      expect(response.success, true);
-
-      // Verify trustline was created
-      AccountResponse updatedAccount = await sdk.accounts.account(
-        accountKeyPair.accountId,
-      );
-      bool foundUsdcTrustline = false;
-      for (Balance balance in updatedAccount.balances) {
-        if (balance.assetCode == 'USDC' &&
-            balance.assetIssuer == issuerAccountId) {
-          foundUsdcTrustline = true;
-        }
-      }
-      expect(foundUsdcTrustline, true);
-    });
+    expect(response.success, isTrue);
+    final trustingAccount = await readIngested(
+      () => _sdk.accounts.account(accountId),
+      ledgerOf: (account) => account.lastModifiedLedger,
+      atLeast: response.ledger!,
+    );
+    final trustline = balanceOf(trustingAccount, usdc)!;
+    expect(trustline.balance, '0.0000000');
+    // The largest amount of the network, 2^63 - 1 stroops.
+    expect(trustline.limit, '922337203685.4775807');
   });
 
-  group('README: Call a smart contract', () {
-    late KeyPair keyPair;
-    late SorobanClient helloClient;
+  // README.md, "Call a smart contract"
+  // documentation/sdk-usage.md, "Quick Example"
+  test('deploys a contract and calls its method', () async {
+    const rpcUrl = 'https://soroban-testnet.stellar.org';
+    final server = SorobanServer(rpcUrl);
+    final keyPair = KeyPair.random();
+    await fundTestAccountAndAwaitVisibility(keyPair.accountId, rpc: server);
 
-    setUpAll(() async {
-      keyPair = KeyPair.random();
-      await FriendBot.fundTestAccount(keyPair.accountId);
-
-      // Install hello contract
-      final contractCode = await loadContractCode(helloContractPath);
-      String wasmHash = await SorobanClient.install(
-        installRequest: InstallRequest(
-          wasmBytes: contractCode,
-          rpcUrl: rpcUrl,
-          network: network,
-          sourceAccountKeyPair: keyPair,
+    final wasmHash = await SorobanClient.install(
+      installRequest: InstallRequest(
+        wasmBytes: await loadContractCode(
+          'test/wasm/soroban_hello_world_contract.wasm',
         ),
-      );
+        rpcUrl: rpcUrl,
+        network: Network.TESTNET,
+        sourceAccountKeyPair: keyPair,
+        server: server,
+      ),
+    );
+    final deployed = await SorobanClient.deploy(
+      deployRequest: DeployRequest(
+        rpcUrl: rpcUrl,
+        network: Network.TESTNET,
+        sourceAccountKeyPair: keyPair,
+        wasmHash: wasmHash,
+        server: server,
+      ),
+    );
+    final client = await SorobanClient.forClientOptions(
+      options: ClientOptions(
+        sourceAccountKeyPair: keyPair,
+        contractId: deployed.getContractId(),
+        network: Network.TESTNET,
+        rpcUrl: rpcUrl,
+        server: server,
+      ),
+    );
+    final result = await client.invokeMethod(
+      name: 'hello',
+      args: [XdrSCVal.forSymbol('World')],
+    );
 
-      // Deploy hello contract
-      helloClient = await SorobanClient.deploy(
-        deployRequest: DeployRequest(
-          rpcUrl: rpcUrl,
-          network: network,
-          sourceAccountKeyPair: keyPair,
-          wasmHash: wasmHash,
-        ),
-      );
-    });
-
-    test('invoke contract method', () async {
-      // Snippet from README.md "Call a smart contract"
-      // SorobanClient.forClientOptions is the alternative way to create a client
-      // for an already-deployed contract. Here we use the deployed client directly.
-      XdrSCVal result = await helloClient.invokeMethod(
-        name: 'hello',
-        args: [XdrSCVal.forSymbol('World')],
-      );
-
-      expect(result, isNotNull);
-    });
-
-    test('forClientOptions constructor', () async {
-      // Verify the forClientOptions factory works as shown in README
-      SorobanClient client = await SorobanClient.forClientOptions(
-        options: ClientOptions(
-          sourceAccountKeyPair: keyPair,
-          contractId: helloClient.getContractId(),
-          network: Network.TESTNET,
-          rpcUrl: rpcUrl,
-        ),
-      );
-
-      XdrSCVal result = await client.invokeMethod(
-        name: 'hello',
-        args: [XdrSCVal.forSymbol('World')],
-      );
-
-      expect(result, isNotNull);
-    });
+    expect(result.vec?.map((value) => value.sym), ['Hello', 'World']);
   });
 }

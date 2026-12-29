@@ -1,330 +1,184 @@
-@Timeout(const Duration(seconds: 400))
+@Timeout(Duration(minutes: 5))
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
-import '../tests_util.dart';
+import 'horizon_test_support.dart';
+
+final _sdk = StellarSDK.TESTNET;
+
+/// An issuer that can claw back [iom] and a holder of 122.5 IOM.
+typedef _Issuance = ({
+  KeyPair issuer,
+  KeyPair holder,
+  AccountResponse issuerAccount,
+  Asset iom,
+  TransactionResponse transaction,
+});
+
+/// Issues IOM in one transaction. The issuer sets its flags before the
+/// trustline exists, because a trustline takes over the clawback flag of the
+/// issuer when it is created. The network accepts the clawback flag only
+/// together with the revocable flag.
+Future<_Issuance> _issueWithClawback() async {
+  final (issuer, holder) = await twoFundedKeyPairs(_sdk);
+  final iom = AssetTypeCreditAlphaNum4('IOM', issuer.accountId);
+  final issuerAccount = await _sdk.accounts.account(issuer.accountId);
+  final transaction = await submit(
+    _sdk,
+    [
+      SetOptionsOperationBuilder()
+          .setSetFlags(
+            AccountFlag.AUTH_REVOCABLE_FLAG.value |
+                AccountFlag.AUTH_CLAWBACK_ENABLED_FLAG.value,
+          )
+          .build(),
+      ChangeTrustOperationBuilder(
+        iom,
+        '1000',
+      ).setSourceAccount(holder.accountId).build(),
+      PaymentOperationBuilder(holder.accountId, iom, '122.5').build(),
+    ],
+    source: issuerAccount,
+    signers: [issuer, holder],
+  );
+  return (
+    issuer: issuer,
+    holder: holder,
+    issuerAccount: issuerAccount,
+    iom: iom,
+    transaction: transaction,
+  );
+}
 
 void main() {
-  String testOn = 'testnet'; //'futurenet';
-  StellarSDK sdk = testOn == 'testnet'
-      ? StellarSDK.TESTNET
-      : StellarSDK.FUTURENET;
-  Network network = testOn == 'testnet' ? Network.TESTNET : Network.FUTURENET;
+  test('the issuer claws back until it clears the trustline flag', () async {
+    final issuance = await _issueWithClawback();
+    final issuer = issuance.issuer;
+    final issuerAccount = issuance.issuerAccount;
+    final iom = issuance.iom;
+    final holderId = issuance.holder.accountId;
 
-  test('clawback and claimabale balance clawback', () async {
-    KeyPair masterAccountKeyPair = KeyPair.random();
-    String masterAccountId = masterAccountKeyPair.accountId;
-    await fundTestAccountAndAwaitVisibility(
-      masterAccountId,
-      horizon: sdk,
-      useFuturenet: testOn != 'testnet',
-    );
-
-    KeyPair destinationAccountKeyPair = KeyPair.random();
-    String destinationAccountId = destinationAccountKeyPair.accountId;
-
-    AccountResponse masterAccount = await sdk.accounts.account(masterAccountId);
-
-    Transaction transaction = new TransactionBuilder(masterAccount)
-        .addOperation(
-          new CreateAccountOperationBuilder(destinationAccountId, "10").build(),
-        )
-        .build();
-
-    transaction.sign(masterAccountKeyPair, network);
-    SubmitTransactionResponse response = await sdk.submitTransaction(
-      transaction,
-    );
-    assert(response.success);
-    TestUtils.resultDeAndEncodingTest(transaction, response);
-    print("destination account created:" + destinationAccountId);
-    print(
-      "destination account created:" + destinationAccountKeyPair.secretSeed,
-    );
-
-    KeyPair skyIssuerAccountKeyPair = KeyPair.random();
-    String skyIssuerAccountId = skyIssuerAccountKeyPair.accountId;
-
-    masterAccount = await sdk.accounts.account(masterAccountId);
-
-    transaction = new TransactionBuilder(masterAccount)
-        .addOperation(
-          new CreateAccountOperationBuilder(skyIssuerAccountId, "10").build(),
-        )
-        .build();
-
-    transaction.sign(masterAccountKeyPair, network);
-    response = await sdk.submitTransaction(transaction);
-    assert(response.success);
-    TestUtils.resultDeAndEncodingTest(transaction, response);
-    print("sky issuer account created:" + skyIssuerAccountId);
-    print("sky issuer account created:" + skyIssuerAccountKeyPair.secretSeed);
-
-    AccountResponse skyIssuerAccount = await sdk.accounts.account(
-      skyIssuerAccountId,
-    );
-
-    // enable clawback
-    SetOptionsOperationBuilder setOp = SetOptionsOperationBuilder();
-
-    transaction = new TransactionBuilder(skyIssuerAccount)
-        .addOperation(
-          setOp
-              .setSetFlags(
-                AccountFlag.AUTH_CLAWBACK_ENABLED_FLAG.value |
-                    AccountFlag.AUTH_REVOCABLE_FLAG.value,
-              )
-              .build(),
-        )
-        .addMemo(Memo.text("Test enable clawback"))
-        .build();
-
-    transaction.sign(skyIssuerAccountKeyPair, network);
-    response = await sdk.submitTransaction(transaction);
-    assert(response.success);
-    TestUtils.resultDeAndEncodingTest(transaction, response);
-    print("clawback enabled");
-
-    String assetCode = "SKY";
-    Asset sky = AssetTypeCreditAlphaNum4(assetCode, skyIssuerAccount.accountId);
-
-    String limit = "10000";
-
-    AccountResponse destinationAccount = await sdk.accounts.account(
-      destinationAccountId,
-    );
-    ChangeTrustOperationBuilder ctob = ChangeTrustOperationBuilder(sky, limit);
-    transaction = TransactionBuilder(
-      destinationAccount,
-    ).addOperation(ctob.build()).build();
-    transaction.sign(destinationAccountKeyPair, network);
-
-    response = await sdk.submitTransaction(transaction);
-    assert(response.success);
-    TestUtils.resultDeAndEncodingTest(transaction, response);
-    print("destination account is trusting");
-
-    skyIssuerAccount = await sdk.accounts.account(skyIssuerAccountId);
-    // send 100 SKY
-    transaction = new TransactionBuilder(skyIssuerAccount)
-        .addOperation(
-          PaymentOperationBuilder(destinationAccountId, sky, "100").build(),
-        )
-        .build();
-    transaction.sign(skyIssuerAccountKeyPair, network);
-
-    response = await sdk.submitTransaction(transaction);
-    assert(response.success);
-    TestUtils.resultDeAndEncodingTest(transaction, response);
-
-    bool found = false;
-    destinationAccount = await sdk.accounts.account(destinationAccountId);
-    for (Balance balance in destinationAccount.balances) {
-      if (balance.assetType != Asset.TYPE_NATIVE &&
-          balance.assetCode == assetCode) {
-        assert(double.parse(balance.balance) > 90);
-        found = true;
-        break;
-      }
+    Future<Balance> trustlineAfter(TransactionResponse transaction) async {
+      final account = await readIngested(
+        () => _sdk.accounts.account(holderId),
+        ledgerOf: (account) => balanceOf(account, iom)?.lastModifiedLedger ?? 0,
+        atLeast: transaction.ledger,
+      );
+      return balanceOf(account, iom)!;
     }
-    assert(found);
 
-    print("destination account received sky");
-
-    skyIssuerAccount = await sdk.accounts.account(skyIssuerAccountId);
-
-    // clawback
-    transaction = new TransactionBuilder(skyIssuerAccount)
-        .addOperation(
-          ClawbackOperationBuilder(sky, destinationAccountId, "80").build(),
-        )
-        .build();
-    transaction.sign(skyIssuerAccountKeyPair, network);
-
-    response = await sdk.submitTransaction(transaction);
-    assert(response.success);
-    TestUtils.resultDeAndEncodingTest(transaction, response);
-
-    found = false;
-    destinationAccount = await sdk.accounts.account(destinationAccountId);
-    for (Balance balance in destinationAccount.balances) {
-      if (balance.assetType != Asset.TYPE_NATIVE &&
-          balance.assetCode == assetCode) {
-        assert(double.parse(balance.balance) < 30);
-        found = true;
-        break;
-      }
-    }
-    assert(found);
-
-    print("clawback success");
-
-    KeyPair claimantAccountKeyPair = KeyPair.random();
-    String claimantAccountId = claimantAccountKeyPair.accountId;
-
-    masterAccount = await sdk.accounts.account(masterAccountId);
-
-    transaction = new TransactionBuilder(masterAccount)
-        .addOperation(
-          new CreateAccountOperationBuilder(claimantAccountId, "10").build(),
-        )
-        .build();
-
-    transaction.sign(masterAccountKeyPair, network);
-    response = await sdk.submitTransaction(transaction);
-    assert(response.success);
-    TestUtils.resultDeAndEncodingTest(transaction, response);
-    print("claimant account created:" + claimantAccountId);
-    print("claimant account created:" + claimantAccountKeyPair.secretSeed);
-
-    AccountResponse claimantAccount = await sdk.accounts.account(
-      claimantAccountId,
+    const holderMuxedId = '9919191919';
+    final muxedHolder = MuxedAccount(holderId, BigInt.parse(holderMuxedId));
+    final clawback = ClawbackOperationBuilder.forMuxedFromAccount(
+      iom,
+      muxedHolder,
+      '2.5',
+    ).build();
+    final clawbackTransaction = await submit(
+      _sdk,
+      [clawback],
+      source: issuerAccount,
+      signers: [issuer],
     );
-    transaction = TransactionBuilder(
-      claimantAccount,
-    ).addOperation(ctob.build()).build();
-    transaction.sign(claimantAccountKeyPair, network);
+    final clawedBack = await trustlineAfter(clawbackTransaction);
+    expect(clawedBack.balance, '120.0000000');
+    expect(clawedBack.isClawbackEnabled, isTrue);
 
-    response = await sdk.submitTransaction(transaction);
-    assert(response.success);
-    TestUtils.resultDeAndEncodingTest(transaction, response);
-    print("claimant account account is trusting");
-
-    claimantAccount = await sdk.accounts.account(claimantAccountId);
-
-    bool cenabled = false;
-    for (Balance balance in claimantAccount.balances) {
-      if (balance.assetCode == assetCode && balance.isClawbackEnabled!) {
-        cenabled = true;
-        break;
-      }
-    }
-    assert(cenabled);
-
-    destinationAccount = await sdk.accounts.account(destinationAccountId);
-    Claimant claimant = Claimant(
-      claimantAccountId,
-      Claimant.predicateUnconditional(),
-    );
-    CreateClaimableBalanceOperationBuilder opb =
-        CreateClaimableBalanceOperationBuilder([claimant], sky, "10.00");
-
-    transaction = new TransactionBuilder(destinationAccount)
-        .addOperation(opb.build())
-        .addMemo(Memo.text("create claimable balance"))
-        .build();
-
-    transaction.sign(destinationAccountKeyPair, network);
-
-    response = await sdk.submitTransaction(transaction);
-    assert(response.success);
-    TestUtils.resultDeAndEncodingTest(transaction, response);
-
-    Page<ClaimableBalanceResponse> claimableBalances = await sdk
-        .claimableBalances
-        .forClaimant(claimantAccountId)
+    final issuanceOperations = await _sdk.operations
+        .forTransaction(issuance.transaction.hash)
         .execute();
-    assert(claimableBalances.records.length == 1);
-    ClaimableBalanceResponse cb = claimableBalances.records[0];
-
-    String balanceId = cb.balanceId;
-    print("claimable balance created: " + balanceId);
-
-    // clawback claimable balance
-    skyIssuerAccount = await sdk.accounts.account(skyIssuerAccountId);
-
-    // clawback claimable balance
-    transaction = new TransactionBuilder(skyIssuerAccount)
-        .addOperation(
-          ClawbackClaimableBalanceOperationBuilder(balanceId).build(),
-        )
-        .build();
-    transaction.sign(skyIssuerAccountKeyPair, network);
-
-    response = await sdk.submitTransaction(transaction);
-    assert(response.success);
-    TestUtils.resultDeAndEncodingTest(transaction, response);
-    print("claimable balance clawed back");
-
-    claimableBalances = await sdk.claimableBalances
-        .forClaimant(claimantAccountId)
+    final options = issuanceOperations.records
+        .whereType<SetOptionsOperationResponse>()
+        .single;
+    expect(
+      options.setFlags,
+      unorderedEquals(['auth_revocable', 'auth_clawback_enabled']),
+    );
+    final clawbackOperations = await _sdk.operations
+        .forTransaction(clawbackTransaction.hash)
         .execute();
-    assert(claimableBalances.records.length == 0);
-    print("clawback claimable balance success");
+    final operation =
+        clawbackOperations.records.single as ClawbackOperationResponse;
+    expect(operation.assetType, 'credit_alphanum4');
+    expect(operation.assetCode, 'IOM');
+    expect(operation.assetIssuer, issuer.accountId);
+    expect(operation.amount, '2.5000000');
+    expect(operation.from, holderId);
+    expect(operation.fromMuxed, muxedHolder.accountId);
+    expect(operation.fromMuxedId, holderMuxedId);
 
-    var effectsPage = await sdk.effects
-        .forAccount(skyIssuerAccountId)
-        .limit(5)
-        .order(RequestBuilderOrder.DESC)
+    final clearing = await submit(
+      _sdk,
+      [
+        SetTrustLineFlagsOperationBuilder(
+          holderId,
+          iom,
+          XdrTrustLineFlags.TRUSTLINE_CLAWBACK_ENABLED_FLAG.value,
+          0,
+        ).build(),
+      ],
+      source: issuerAccount,
+      signers: [issuer],
+    );
+    // Horizon leaves the flag out when it is false.
+    expect((await trustlineAfter(clearing)).isClawbackEnabled, isNull);
+    final effects = await _sdk.effects.forTransaction(clearing.hash).execute();
+    final flagsUpdated = effects.records
+        .whereType<TrustLineFlagsUpdatedEffectResponse>()
+        .single;
+    expect(flagsUpdated.trustor, holderId);
+    expect(flagsUpdated.clawbackEnabledFlag, isFalse);
+
+    final codes = await submitRefused(
+      _sdk,
+      [clawback],
+      source: issuerAccount,
+      signers: [issuer],
+    );
+    expect(codes.transactionResultCode, 'tx_failed');
+    expect(codes.operationsResultCodes, ['op_not_clawback_enabled']);
+  });
+
+  test('the issuer claws back a claimable balance', () async {
+    final issuance = await _issueWithClawback();
+    final holder = issuance.holder;
+    final claimantId = KeyPair.random().accountId;
+    final creation = await submit(
+      _sdk,
+      [
+        CreateClaimableBalanceOperationBuilder(
+          [Claimant(claimantId, Claimant.predicateUnconditional())],
+          issuance.iom,
+          '1',
+        ).build(),
+      ],
+      source: await _sdk.accounts.account(holder.accountId),
+      signers: [holder],
+    );
+    await readIngested(() => _sdk.transactions.transaction(creation.hash));
+    final balances = await _sdk.claimableBalances
+        .forClaimant(claimantId)
         .execute();
-    var effects = effectsPage.records;
-    assert(effects.isNotEmpty);
-    String? bid;
-    for (EffectResponse res in effects) {
-      if (res is ClaimableBalanceClawedBackEffectResponse) {
-        ClaimableBalanceClawedBackEffectResponse effect = res;
-        bid = effect.balanceId;
-        break;
-      }
-    }
-    assert(bid != null);
-    print("clawed back bid: " + bid!);
+    final balance = balances.records.single;
+    expect(balance.asset, issuance.iom);
+    expect(balance.amount, '1.0000000');
+    expect(balance.flags.clawbackEnabled, isTrue);
 
-    // clear trustline clawback enabled flag
-    skyIssuerAccount = await sdk.accounts.account(skyIssuerAccountId);
-
-    transaction = new TransactionBuilder(skyIssuerAccount)
-        .addOperation(
-          SetTrustLineFlagsOperationBuilder(
-            claimantAccountId,
-            sky,
-            XdrTrustLineFlags.TRUSTLINE_CLAWBACK_ENABLED_FLAG.value,
-            0,
-          ).build(),
-        )
-        .build();
-    transaction.sign(skyIssuerAccountKeyPair, network);
-
-    response = await sdk.submitTransaction(transaction);
-    assert(response.success);
-    TestUtils.resultDeAndEncodingTest(transaction, response);
-
-    effectsPage = await sdk.effects
-        .forAccount(skyIssuerAccountId)
-        .limit(5)
-        .order(RequestBuilderOrder.DESC)
-        .execute();
-    effects = effectsPage.records;
-    assert(effects.length > 0);
-
-    bool ok = false;
-    for (EffectResponse res in effects) {
-      if (res is TrustLineFlagsUpdatedEffectResponse) {
-        TrustLineFlagsUpdatedEffectResponse effect = res;
-        if (effect.clawbackEnabledFlag != null &&
-            !effect.clawbackEnabledFlag!) {
-          ok = true;
-        }
-        break;
-      }
-    }
-    assert(ok);
-
-    claimantAccount = await sdk.accounts.account(claimantAccountId);
-
-    ok = false;
-    for (Balance balance in claimantAccount.balances) {
-      if (balance.assetCode == assetCode && balance.isClawbackEnabled == null) {
-        ok = true;
-        break;
-      }
-    }
-    assert(ok);
-    print("cleared trustline flag");
-
-    var operationsPage = await sdk.operations
-        .forAccount(skyIssuerAccountKeyPair.accountId)
-        .execute();
-    assert(operationsPage.records.isNotEmpty);
+    final clawback = await submit(
+      _sdk,
+      [ClawbackClaimableBalanceOperationBuilder(balance.balanceId).build()],
+      source: issuance.issuerAccount,
+      signers: [issuance.issuer],
+    );
+    await readIngested(() => _sdk.transactions.transaction(clawback.hash));
+    await expectLater(
+      _sdk.claimableBalances.forBalanceId(balance.balanceId),
+      throwsNotFound,
+    );
+    final effects = await _sdk.effects.forTransaction(clawback.hash).execute();
+    final clawedBack = effects.records
+        .whereType<ClaimableBalanceClawedBackEffectResponse>()
+        .single;
+    expect(clawedBack.balanceId, balance.balanceId);
   });
 }

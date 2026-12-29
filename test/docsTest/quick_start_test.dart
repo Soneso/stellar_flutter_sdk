@@ -1,114 +1,66 @@
-@Timeout(const Duration(seconds: 300))
+@Timeout(Duration(minutes: 3))
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
+import '../integration/horizon_test_support.dart';
+
+final _sdk = StellarSDK.TESTNET;
+
 void main() {
-  StellarSDK sdk = StellarSDK.TESTNET;
+  // documentation/quick-start.md, "Creating Accounts"
+  test('creates and funds an account', () async {
+    final keyPair = KeyPair.random();
 
-  test('quick-start: Your First KeyPair', () {
-    // Snippet from quick-start.md "Your First KeyPair"
-    KeyPair keyPair = KeyPair.random();
+    final funded = await FriendBot.fundTestAccount(keyPair.accountId);
 
-    expect(keyPair.accountId, startsWith('G'));
-    expect(keyPair.accountId.length, 56);
-    expect(keyPair.secretSeed, startsWith('S'));
-    expect(keyPair.secretSeed.length, 56);
+    expect(funded, isTrue);
+    final account = await readIngested(
+      () => _sdk.accounts.account(keyPair.accountId),
+    );
+    expect(balanceOf(account, Asset.NATIVE)!.balance, '10000.0000000');
   });
 
-  test('quick-start: Creating Accounts', () async {
-    // Snippet from quick-start.md "Creating Accounts"
-    KeyPair keyPair = KeyPair.random();
+  // documentation/quick-start.md, "Your First Transaction", "Complete Example"
+  test('sends payments and shows the new balances', () async {
+    final alice = KeyPair.random();
+    final bob = KeyPair.random();
+    final destination = KeyPair.random();
+    await fundAll(_sdk, [alice, bob, destination]);
+    final senderAccount = await _sdk.accounts.account(alice.accountId);
 
-    bool funded = await FriendBot.fundTestAccount(keyPair.accountId);
+    for (final (receiver, amount, newBalance) in [
+      (destination, '10', '10010.0000000'),
+      (bob, '100', '10100.0000000'),
+    ]) {
+      final paymentOp = PaymentOperationBuilder(
+        receiver.accountId,
+        Asset.NATIVE,
+        amount,
+      ).build();
+      final transaction = TransactionBuilder(
+        senderAccount,
+      ).addOperation(paymentOp).build();
+      transaction.sign(alice, Network.TESTNET);
+      final response = await _sdk.submitTransaction(transaction);
 
-    expect(funded, true);
-  });
-
-  test('quick-start: Your First Transaction', () async {
-    // Snippet from quick-start.md "Your First Transaction"
-    // Setup: create and fund sender + destination
-    KeyPair senderKeyPair = KeyPair.random();
-    KeyPair destinationKeyPair = KeyPair.random();
-    await FriendBot.fundTestAccount(senderKeyPair.accountId);
-    await FriendBot.fundTestAccount(destinationKeyPair.accountId);
-    String destinationId = destinationKeyPair.accountId;
-
-    // Code from the snippet (with real keys instead of placeholders)
-    AccountResponse senderAccount = await sdk.accounts.account(
-      senderKeyPair.accountId,
-    );
-
-    PaymentOperation paymentOp = PaymentOperationBuilder(
-      destinationId,
-      Asset.NATIVE,
-      "10",
-    ).build();
-
-    Transaction transaction = TransactionBuilder(
-      senderAccount,
-    ).addOperation(paymentOp).build();
-
-    transaction.sign(senderKeyPair, Network.TESTNET);
-
-    SubmitTransactionResponse response = await sdk.submitTransaction(
-      transaction,
-    );
-
-    expect(response.success, true);
-    expect(response.hash, isNotNull);
-  });
-
-  test('quick-start: Complete Example', () async {
-    // Snippet from quick-start.md "Complete Example"
-    // 1. Generate two keypairs
-    KeyPair alice = KeyPair.random();
-    KeyPair bob = KeyPair.random();
-
-    expect(alice.accountId, startsWith('G'));
-    expect(bob.accountId, startsWith('G'));
-
-    // 2. Fund both accounts on testnet
-    await FriendBot.fundTestAccount(alice.accountId);
-    await FriendBot.fundTestAccount(bob.accountId);
-
-    // 3. Connect to testnet
-    StellarSDK sdk = StellarSDK.TESTNET;
-
-    // 4. Load Alice's account
-    AccountResponse aliceAccount = await sdk.accounts.account(alice.accountId);
-
-    // 5. Build payment: Alice sends 100 XLM to Bob
-    PaymentOperation paymentOp = PaymentOperationBuilder(
-      bob.accountId,
-      Asset.NATIVE,
-      "100",
-    ).build();
-
-    Transaction transaction = TransactionBuilder(
-      aliceAccount,
-    ).addOperation(paymentOp).build();
-
-    // 6. Sign with Alice's key
-    transaction.sign(alice, Network.TESTNET);
-
-    // 7. Submit to network
-    SubmitTransactionResponse response = await sdk.submitTransaction(
-      transaction,
-    );
-
-    expect(response.success, true);
-    expect(response.hash, isNotNull);
-
-    // 8. Check Bob's new balance
-    AccountResponse bobAccount = await sdk.accounts.account(bob.accountId);
-    bool foundNativeBalance = false;
-    for (Balance balance in bobAccount.balances) {
-      if (balance.assetType == Asset.TYPE_NATIVE) {
-        foundNativeBalance = true;
-        // Bob started with 10000 from FriendBot + 100 from Alice
-        expect(double.parse(balance.balance), greaterThanOrEqualTo(10100.0));
-      }
+      expect(response.success, isTrue);
+      final receiverAccount = await readIngested(
+        () => _sdk.accounts.account(receiver.accountId),
+        ledgerOf: (account) => account.lastModifiedLedger,
+        atLeast: response.ledger!,
+      );
+      expect(
+        receiverAccount.balances.map(
+          (balance) => (balance.assetType, balance.balance),
+        ),
+        [(Asset.TYPE_NATIVE, newBalance)],
+      );
+      final newest = await _sdk.transactions
+          .forAccount(receiver.accountId)
+          .order(RequestBuilderOrder.DESC)
+          .limit(1)
+          .execute();
+      expect(newest.records.single.hash, response.hash);
     }
-    expect(foundNativeBalance, true);
   });
 }

@@ -2,1006 +2,373 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
-// Live gate for signing on OpenZeppelin stellar-accounts wallets on testnet.
-//
-// Signing cases deploy a wallet of their own from a Friendbot-funded deployer,
-// with one signer on the Default rule, and funds it with native asset through
-// the asset contract before it signs. A case passes only when the network
-// accepts the signatures the SDK produced, so a passing transfer proves that
-// the signer signed the digest the wallet's code checks.
-//
-// - Case A: passkey signer created through `createWallet`, one transfer
-//   through `transfer`.
-// - Case B: Ed25519 External signer set by the constructor, one transfer
-//   through the multi-signer path. On a 0.8.0 wallet, case F follows on the
-//   entry B signed: the wallet's `auth_digest` view is simulated for that
-//   entry and compared with the local digest.
-// - Case C: Delegated signer (a Friendbot-funded account) set by the
-//   constructor, one transfer through the multi-signer path.
-// - Case D: as B; the signer adds a `CallContract` rule for the native asset
-//   contract with a second Ed25519 signer and a spending-limit policy, the
-//   second signer transfers under the limit with that rule selected
-//   explicitly, and a transfer over the limit is rejected.
-// - Case E (0.8.0 only): as B; the signer adds a `CreateContractExternalRef`
-//   rule with a second Ed25519 signer, and the second signer deploys a
-//   contract by that external reference with the rule found by resolution.
-//
-// The 0.7 regression runs cases A to D on wallets of the stellar-accounts
-// 0.7.0 build. The smoke test runs a deployment and a transfer through the
-// Soneso relayer proxy and two lookups on the Mercury indexer.
-//
-// The software passkey (_SoftwareP256WebAuthnProvider) signs with
-// pointycastle. Every key is generated at run time and never printed; the
-// `RESULT` lines name the case, the wallet and the transaction hash or the
-// error. Run one case at a time from the repository root, for example:
-// flutter test test/integration/smartaccount/oz/oz_auth_digest_live_test.dart --plain-name 'v080 case A'
+/// Signing, deploying and connecting OpenZeppelin stellar-accounts wallets on
+/// testnet.
+///
+/// The signing cases deploy a wallet with one signer on the Default rule and
+/// fund it with the native asset. The network accepts a transfer only when the
+/// signer signed the digest that the code of the wallet checks.
+///
+/// - Case A: a passkey signer from `createWallet`, a transfer through
+///   `transfer`.
+/// - Case B: an Ed25519 External signer, a transfer through
+///   `multiSignerTransfer`.
+/// - Case C: a Delegated signer, a transfer through `multiSignerTransfer`.
+/// - Case D: as B. The signer adds a `CallContract` rule for the native asset
+///   contract with a second Ed25519 signer and a spending limit. The second
+///   signer transfers under the limit with this rule selected explicitly, and
+///   a transfer over the limit is refused.
+/// - Case E: as B. The signer adds a `CreateContractExternalRef` rule with a
+///   second Ed25519 signer, which deploys a contract by that reference. The
+///   kit resolves the rule.
+/// - Case F: the `auth_digest` view of the wallet returns the digest that the
+///   signer of case B signed.
+///
+/// Cases E and F need stellar-accounts 0.8.0. The other cases also run on
+/// wallets of 0.7.0.
+///
+/// Further tests cover the accepted account code, admin calls, deployments
+/// with the shared deployer and with a `deployerSigner`, the relayer, the
+/// indexer, the creation history, and passkeys on a device that holds no
+/// approval for them.
+@Timeout(Duration(minutes: 10))
+library;
 
 import 'dart:convert';
-import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pointycastle/export.dart' as pc;
-import 'package:dio/dio.dart' as dio;
 import 'package:stellar_flutter_sdk/src/smartaccount/oz/oz_wallet_provenance.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 import '../../../tests_util.dart';
-import '../../../unit/smartaccount/oz/mock_dio_adapter.dart';
 import '../../../unit/smartaccount/oz/oz_auth_digest_fixtures.dart';
 import '../../../unit/smartaccount/oz/oz_pipeline_fixtures.dart'
-    show
-        RecordingDeployerSigner,
-        inAscendingKeyOrder,
-        indexerAnswer,
-        indexerCandidate;
-import 'oz_indexer_probe.dart';
+    show RecordingDeployerSigner, inAscendingKeyOrder;
+import '../../horizon_test_support.dart';
+import '../../soroban_test_support.dart';
+import 'oz_testnet_support.dart';
 
-/// An account build with the spending-limit policy its rules use.
-class _AccountBuild {
-  const _AccountBuild(this.label, this.wasmHash, this.spendingLimitPolicy);
+final _server = SorobanServer(testnetRpcUrl);
 
-  final String label;
-  final String wasmHash;
-  final String spendingLimitPolicy;
-}
+final _nativeToken = Asset.NATIVE.contractId(Network.TESTNET);
 
-const String _rpcUrl = 'https://soroban-testnet.stellar.org';
-const String _webauthnVerifier =
-    'CB26VN37RCVNTHJZDEPK6IRO2MMTS3Z2IEO5JD5BINY2OOJ5KKJG7NKY';
-const String _ed25519Verifier =
-    'CAW2Z46INPO5VIJEILMYSSEOLBVJIIII5GOE3TN5EUURSRM2FJCF7AJ6';
-const String _relayerUrl =
-    'https://smart-account-relayer-proxy-next.soneso.workers.dev';
+final _stroopsPerXlm = BigInt.from(Util.stroopsPerXlm);
 
-const String _v080WasmHash =
-    'c514d35ea67eaea9bfc1fb3327854c0c06111bc1ddebd4fe217c504c1004b9e1';
-const String _v080SpendingLimit =
-    'CC3CEYQAP6NPNFIYSWL5MVZRCPJZGWX4XO7WDEJOUVGO2FZX5OONYPA5';
-const String _v080ThresholdPolicy =
-    'CAZ2WFUDXGX265LOEARFEOYYUL6F4BYWXZLGUAWZNJY3MRFPNLSZVS4S';
-const String _v070WasmHash =
-    '86b49fe03f7df0ad1c2a28bd8361b923ab57096e09f397f92f0c00ae3bd06d28';
-const String _v070SpendingLimit =
-    'CBQE7L3UNP5IR4I7IBKLS7NV256WHR5TTH26HTMUIK7WXJC6J64RSE2L';
-
-const _AccountBuild _v080 = _AccountBuild(
-  '0.8.0',
-  _v080WasmHash,
-  _v080SpendingLimit,
-);
-const _AccountBuild _v070 = _AccountBuild(
-  '0.7.0',
-  _v070WasmHash,
-  _v070SpendingLimit,
-);
-
-/// The 0.7.0 build with the 0.8.0 spending-limit policy on its rule.
-const _AccountBuild _v070WithV080Policy = _AccountBuild(
-  '0.7.0 with the 0.8.0 spending limit',
-  _v070WasmHash,
-  _v080SpendingLimit,
-);
-
-/// Spending limit of case D: 10 XLM in stroops per day.
-final BigInt _spendingLimitStroops = BigInt.from(100000000);
-const int _spendingPeriodLedgers = 17280;
-
-const Timeout _liveTimeout = Timeout(Duration(minutes: 9));
-const Timeout _indexerWaitTimeout = Timeout(Duration(minutes: 70));
-
-final Network _network = Network.TESTNET;
-final Random _random = Random.secure();
+/// The time limit of a test that waits for the indexer: the wait and the setup.
+const _indexerTimeout = Timeout(Duration(minutes: 90));
 
 void main() {
-  test(
-    'shared default deployer through v0.11.0 relayer',
-    timeout: _liveTimeout,
-    () async {
-      final kit = _kit(
-        _v080,
-        null,
-        webauthnProvider: _SoftwareP256WebAuthnProvider(),
-        relayerUrl: _relayerUrl,
+  group('wallet of stellar-accounts 0.8.0,', () {
+    test('case A: a passkey signs a transfer', () => _caseA(build080));
+
+    test('cases B and F: an Ed25519 signer signs a transfer, and the contract '
+        'returns the signed digest', () async {
+      await _caseF(await _caseB(build080));
+    });
+
+    test('case C: a delegated signer signs a transfer', () => _caseC(build080));
+
+    test(
+      'case D: the signer of an added rule transfers only within its spending '
+      'limit',
+      () => _caseD(build080, spendingLimitPolicy: build080.spendingLimitPolicy),
+    );
+
+    test(
+      'case E: the signer of an added rule deploys by its external reference',
+      _caseE,
+    );
+  });
+
+  group('wallet of stellar-accounts 0.7.0,', () {
+    test('case A: a passkey signs a transfer', () => _caseA(build070));
+
+    test('case B: an Ed25519 signer signs a transfer', () => _caseB(build070));
+
+    test('case C: a delegated signer signs a transfer', () => _caseC(build070));
+
+    test(
+      'case D: the signer of an added rule transfers only within its spending '
+      'limit',
+      () => _caseD(build070, spendingLimitPolicy: build070.spendingLimitPolicy),
+    );
+
+    test(
+      'case D with the spending limit policy of 0.8.0',
+      () => _caseD(build070, spendingLimitPolicy: build080.spendingLimitPolicy),
+    );
+  });
+
+  test('a kit refuses a build that is not accepted and connects to a listed '
+      'one', () async {
+    final deployer = await fundedKeyPair(_server);
+    final walletId = await deployWallet(
+      _server,
+      build070,
+      source: deployer,
+      signers: [OZExternalSigner(ed25519Verifier, KeyPair.random().publicKey)],
+    );
+
+    await withKit(testnetConfig(build080, deployer: deployer), (kit) async {
+      await expectLater(
+        kit.walletOperations.connectToContract(walletId),
+        throwsA(
+          isA<SmartAccountWalletCodeNotAccepted>()
+              .having((e) => e.contractId, 'contractId', walletId)
+              .having(
+                (e) => e.actualWasmHash,
+                'actualWasmHash',
+                build070.wasmHash,
+              ),
+        ),
       );
-      try {
-        final created = await kit.walletOperations.createWallet(
-          autoSubmit: true,
-        );
-        expect(created.transactionHash, isNotEmpty);
-        expect(created.signedTransactionXdr, isNull);
-        expect(created.relayerPayload, isNotNull);
-        final instance = await kit.walletOperations.waitForContractVisibleToRpc(
-          created.contractId,
-          null,
-        );
-        expect(
-          Util.bytesToHex(
-            instance
-                .ledgerEntryDataXdr
-                .contractData!
-                .val
-                .instance!
-                .executable
-                .wasmHash!
-                .hash,
-          ),
-          _v080WasmHash,
-        );
-        _result(
-          'shared-relayer-deploy',
-          _v080,
-          created.contractId,
-          hash: created.transactionHash,
-        );
-      } finally {
-        await kit.close();
-      }
-    },
-  );
-  test(
-    'deployerSigner deployer with two signers through v0.11.0 relayer',
-    timeout: _liveTimeout,
-    () async {
-      final deployer = _seededKey('soneso-smart-account-deployer-signer-test');
-      expect(
-        deployer.accountId,
-        'GDQPJLYUUOATPPYMSLTSTVVW4N3XV73CDY3YH4EPFC34I5EISQYWT5PS',
+      expect(kit.isConnected, isFalse);
+    });
+
+    final accepting = testnetConfig(
+      build080,
+      deployer: deployer,
+      acceptedWasmHashes: [build080.wasmHash, build070.wasmHash],
+    );
+    await withKit(accepting, (kit) async {
+      await kit.walletOperations.connectToContract(walletId);
+      expect(kit.isConnected, isTrue);
+      expect(kit.contractId, walletId);
+    });
+  });
+
+  test('a rule is renamed by an admin call and not by a generic call', () async {
+    final deployer = await fundedKeyPair(_server);
+    await withKit(testnetConfig(build080, deployer: deployer), (kit) async {
+      final (:walletId, :publicKey) = await _connectEd25519Wallet(
+        kit,
+        build080,
+        deployer: deployer,
       );
-      final signers = inAscendingKeyOrder([
-        _seededKey('soneso-smart-account-deployer-signer-test-signer-1'),
-        _seededKey('soneso-smart-account-deployer-signer-test-signer-2'),
-      ]);
-      await _ensureTwoSignerDeployer(deployer, signers);
-      final signer = RecordingDeployerSigner(deployer, keys: [signers.first]);
-      final kit = _kit(
-        _v080,
-        null,
-        deployerSigner: signer,
-        webauthnProvider: _SoftwareP256WebAuthnProvider(),
-        relayerUrl: _relayerUrl,
+      final ruleId = (await kit.contextRuleManager.listContextRules()).first.id;
+      const function = 'update_context_rule_name';
+      final args = [XdrSCVal.forU32(ruleId), XdrSCVal.forString('Renamed')];
+      final signers = [_selectedEd25519(publicKey)];
+
+      await expectLater(
+        kit.multiSignerManager.multiSignerContractCall(
+          target: walletId,
+          targetFn: function,
+          targetArgs: args,
+          selectedSigners: signers,
+        ),
+        throwsA(
+          isA<SmartAccountInvalidInput>()
+              .having((e) => e.code.code, 'code', 7003)
+              .having(
+                (e) => e.message,
+                'message',
+                'Refusing a smart-account mutation on a generic signing path. '
+                    'Use the dedicated admin signing method.',
+              ),
+        ),
       );
-      try {
-        Object? refusal;
-        try {
-          await kit.walletOperations.createWallet(autoSubmit: true);
-        } catch (e) {
-          refusal = e;
-        }
-        expect(
-          refusal,
+
+      final renamed = await kit.multiSignerManager.multiSignerAdminContractCall(
+        target: walletId,
+        targetFn: function,
+        targetArgs: args,
+        selectedSigners: signers,
+      );
+      await confirmedCall(
+        _server,
+        renamed,
+        step: 'renaming the rule',
+        wallet: walletId,
+      );
+      final rules = await kit.contextRuleManager.listContextRules();
+      expect(rules.singleWhere((rule) => rule.id == ruleId).name, 'Renamed');
+    });
+  });
+
+  test('the shared deployer creates a wallet through the relayer', () async {
+    final config = testnetConfig(
+      build080,
+      webauthnProvider: SoftwareP256WebAuthnProvider(),
+      relayerUrl: relayerUrl,
+    );
+    await withKit(config, (kit) async {
+      final created = await kit.walletOperations.createWallet(autoSubmit: true);
+      expect(created.signedTransactionXdr, isNull);
+      expect(created.relayerPayload, isNotNull);
+      await confirmedTransaction(_server, created.transactionHash!);
+      // The kit connects only to a contract that runs the code of the build.
+      await kit.walletOperations.connectToContract(created.contractId);
+    });
+  });
+
+  test('a deployment needs both signatures of a deployerSigner deployer with '
+      'two signers', () async {
+    final (:deployer, :signers) = await _twoSignerDeployer();
+    final signer = RecordingDeployerSigner(deployer, keys: [signers.first]);
+    final config = testnetConfig(
+      build080,
+      deployerSigner: signer,
+      webauthnProvider: SoftwareP256WebAuthnProvider(),
+      relayerUrl: relayerUrl,
+    );
+    await withKit(config, (kit) async {
+      await expectLater(
+        kit.walletOperations.createWallet(autoSubmit: true),
+        throwsA(
           isA<SmartAccountTransactionSubmissionFailed>().having(
             (e) => e.message,
             'message',
             'Transaction submission failed: Deployment relayer error: '
                 'Submission simulation failed',
           ),
-        );
-        final record = (await kit.getStorage().getAll()).single;
-        expect(record.deploymentStatus, OZCredentialDeploymentStatus.failed);
+        ),
+      );
+      final record = (await kit.getStorage().getAll()).single;
+      expect(record.deploymentStatus, OZCredentialDeploymentStatus.failed);
 
-        signer.keys = signers;
-        final deployed = await kit.walletOperations.deployPendingCredential(
-          credentialId: record.credentialId,
-        );
-        expect(deployed.transactionHash, isNotEmpty);
-        expect(deployed.contractId, record.contractId);
-        final instance = await kit.walletOperations.waitForContractVisibleToRpc(
-          deployed.contractId,
-          null,
-        );
-        expect(
-          Util.bytesToHex(
-            instance
-                .ledgerEntryDataXdr
-                .contractData!
-                .val
-                .instance!
-                .executable
-                .wasmHash!
-                .hash,
-          ),
-          _v080WasmHash,
-        );
-        expect(kit.isConnected, isTrue);
-        expect(kit.contractId, deployed.contractId);
-        _result(
-          'deployer-signer-two-signers-relayer-deploy',
-          _v080,
-          deployed.contractId,
-          hash: deployed.transactionHash,
-        );
-      } finally {
-        await kit.close();
-      }
-    },
-  );
-
-  // 0.8.0 cases
-
-  test('v080 case A', timeout: _liveTimeout, () => _caseA(_v080));
-
-  test('v080 case B and case F', timeout: _liveTimeout, () async {
-    final signed = await _caseB(_v080);
-    await _caseF(signed);
+      signer.keys = signers;
+      final deployed = await kit.walletOperations.deployPendingCredential(
+        credentialId: record.credentialId,
+      );
+      expect(deployed.contractId, record.contractId);
+      expect(kit.isConnected, isTrue);
+      expect(kit.contractId, deployed.contractId);
+      await confirmedTransaction(_server, deployed.transactionHash!);
+      // The kit connects only to a contract that runs the code of the build.
+      await kit.walletOperations.connectToContract(deployed.contractId);
+    });
   });
 
-  test('v080 case C', timeout: _liveTimeout, () => _caseC(_v080));
-
-  test('v080 case D', timeout: _liveTimeout, () => _caseD(_v080));
-
-  test('v080 case E', timeout: _liveTimeout, () => _caseE(_v080));
-
-  // 0.7 regression
-
-  test('v070 case A', timeout: _liveTimeout, () => _caseA(_v070));
-
-  test('v070 case B', timeout: _liveTimeout, () async {
-    await _caseB(_v070);
-  });
-
-  test('v070 case C', timeout: _liveTimeout, () => _caseC(_v070));
-
-  test('v070 case D', timeout: _liveTimeout, () => _caseD(_v070));
-
-  test(
-    'v070 with the 0.8.0 spending limit case D',
-    timeout: _liveTimeout,
-    () => _caseD(_v070WithV080Policy),
-  );
-
-  // Relayer proxy and indexer
-
-  test('smoke relayer and indexer', timeout: _liveTimeout, _smoke);
-
-  test(
-    'verified passkey connect',
-    timeout: _indexerWaitTimeout,
-    _verifiedConnect,
-  );
-
-  test(
-    'passkey sync, addition and confirmation',
-    timeout: _indexerWaitTimeout,
-    _passkeyLifecycle,
-  );
-
-  test(
-    'code identity refuses an unaccepted build and accepts a listed build',
-    timeout: _liveTimeout,
-    _codeIdentity,
-  );
-
-  test(
-    'admin call renames a rule after the generic call is refused',
-    timeout: _liveTimeout,
-    _adminCallRenamesRule,
-  );
-}
-
-// Cases
-
-Future<void> _caseA(_AccountBuild build) async {
-  final deployer = await _fundedAccount();
-  final kit = _kit(
-    build,
-    deployer,
-    webauthnProvider: _SoftwareP256WebAuthnProvider(),
-  );
-  try {
-    final created = await kit.walletOperations.createWallet(
-      userName: 'Case A',
-      autoSubmit: true,
-      autoFund: true,
-      nativeTokenContract: _nativeAssetContract(),
+  // The kit sends the deployment of an own deployer as a signed transaction,
+  // which the relayer wraps in a fee bump. It sends a transfer as a host
+  // function with its authorization, and the relayer builds the transaction.
+  test('the relayer pays the deployment of a passkey wallet and sends its '
+      'transfer', () async {
+    final deployer = await fundedKeyPair(_server);
+    final config = testnetConfig(
+      build080,
+      deployer: deployer,
+      webauthnProvider: SoftwareP256WebAuthnProvider(),
+      relayerUrl: relayerUrl,
     );
-    final transfer = await kit.transactionOperations.transfer(
-      tokenContract: _nativeAssetContract(),
-      recipient: deployer.accountId,
-      amount: '1',
-    );
-    _requireSuccess('A', build, created.contractId, transfer);
-  } finally {
-    await kit.close();
-  }
-}
-
-/// Runs case B and returns the wallet with the auth entry its signer signed.
-Future<_SignedWalletEntry> _caseB(_AccountBuild build) async {
-  final deployer = await _fundedAccount();
-  final kit = _kit(build, deployer);
-  try {
-    final publicKey = kit.externalSigners.addEd25519FromRawKey(
-      secretKeyBytes: _randomBytes(32),
-      verifierAddress: _ed25519Verifier,
-    );
-    final walletId = await _deployWallet(
-      deployer,
-      build,
-      <OZSmartAccountSigner>[OZExternalSigner(_ed25519Verifier, publicKey)],
-    );
-    await kit.walletOperations.connectToContract(walletId);
-    await kit.transactionOperations.fundWallet(
-      nativeTokenContract: _nativeAssetContract(),
-    );
-    final transfer = await kit.multiSignerManager.multiSignerTransfer(
-      tokenContract: _nativeAssetContract(),
-      recipient: deployer.accountId,
-      amount: '1',
-      selectedSigners: <OZSelectedSigner>[
-        OZSelectedSignerEd25519(
-          verifierAddress: _ed25519Verifier,
-          publicKey: publicKey,
+    await withKit(config, (kit) async {
+      final created = await kit.walletOperations.createWallet(autoSubmit: true);
+      expect(created.signedTransactionXdr, isNotNull);
+      expect(created.relayerPayload, isNull);
+      final creation = await confirmedTransaction(
+        _server,
+        created.transactionHash!,
+      );
+      expect(_sourceOf(creation), deployer.accountId);
+      expect(
+        AbstractTransaction.fromEnvelopeXdrString(creation.envelopeXdr!),
+        isA<FeeBumpTransaction>().having(
+          (transaction) => transaction.feeAccount.accountId,
+          'fee account',
+          isNot(deployer.accountId),
         ),
-      ],
-    );
-    final hash = _requireSuccess('B', build, walletId, transfer);
-    return _SignedWalletEntry(
-      walletId: walletId,
-      source: deployer,
-      entry: await _walletEntryOf(hash, walletId),
-      ed25519PublicKey: publicKey,
-    );
-  } finally {
-    await kit.close();
-  }
-}
+      );
 
-Future<void> _caseC(_AccountBuild build) async {
-  final deployer = await _fundedAccount();
-  final delegate = await _fundedAccount();
-  final kit = _kit(build, deployer);
-  try {
-    // The in-memory registry signs for the Delegated account.
-    await kit.externalSigners.addFromSecret(delegate.secretSeed);
-    final walletId = await _deployWallet(
-      deployer,
-      build,
-      <OZSmartAccountSigner>[OZDelegatedSigner(delegate.accountId)],
-    );
-    await kit.walletOperations.connectToContract(walletId);
-    await kit.transactionOperations.fundWallet(
-      nativeTokenContract: _nativeAssetContract(),
-    );
-    final transfer = await kit.multiSignerManager.multiSignerTransfer(
-      tokenContract: _nativeAssetContract(),
-      recipient: deployer.accountId,
-      amount: '1',
-      selectedSigners: <OZSelectedSigner>[
-        OZSelectedSignerWallet(delegate.accountId),
-      ],
-    );
-    _requireSuccess('C', build, walletId, transfer);
-  } finally {
-    await kit.close();
-  }
-}
-
-Future<void> _caseD(_AccountBuild build) async {
-  final deployer = await _fundedAccount();
-  final kit = _kit(build, deployer);
-  try {
-    final firstKey = kit.externalSigners.addEd25519FromRawKey(
-      secretKeyBytes: _randomBytes(32),
-      verifierAddress: _ed25519Verifier,
-    );
-    final secondKey = kit.externalSigners.addEd25519FromRawKey(
-      secretKeyBytes: _randomBytes(32),
-      verifierAddress: _ed25519Verifier,
-    );
-    final walletId = await _deployWallet(
-      deployer,
-      build,
-      <OZSmartAccountSigner>[OZExternalSigner(_ed25519Verifier, firstKey)],
-    );
-    await kit.walletOperations.connectToContract(walletId);
-    await kit.transactionOperations.fundWallet(
-      nativeTokenContract: _nativeAssetContract(),
-    );
-
-    const ruleName = 'Case D spending';
-    final added = await kit.contextRuleManager.addContextRule(
-      contextType: OZContextRuleTypeCallContract(_nativeAssetContract()),
-      name: ruleName,
-      signers: <OZSmartAccountSigner>[
-        OZExternalSigner(_ed25519Verifier, secondKey),
-      ],
-      policies: <String, OZPolicyInstallParams>{
-        build.spendingLimitPolicy: OZSpendingLimitPolicyParams(
-          spendingLimit: _spendingLimitStroops,
-          periodLedgers: _spendingPeriodLedgers,
-        ),
-      },
-      selectedSigners: <OZSelectedSigner>[
-        OZSelectedSignerEd25519(
-          verifierAddress: _ed25519Verifier,
-          publicKey: firstKey,
-        ),
-      ],
-    );
-    _requireSuccess('D-add-rule', build, walletId, added);
-
-    final rule = (await kit.contextRuleManager.listContextRules()).singleWhere(
-      (candidate) => candidate.name == ruleName,
-    );
-    expect(rule.policies, <String>[
-      build.spendingLimitPolicy,
-    ], reason: 'the rule must carry the spending limit');
-    final secondSigner = <OZSelectedSigner>[
-      OZSelectedSignerEd25519(
-        verifierAddress: _ed25519Verifier,
-        publicKey: secondKey,
-      ),
-    ];
-
-    final underLimit = await kit.multiSignerManager.multiSignerTransfer(
-      tokenContract: _nativeAssetContract(),
-      recipient: deployer.accountId,
-      amount: '1',
-      selectedSigners: secondSigner,
-      resolveContextRuleIds: (_, _) async => <int>[rule.id],
-    );
-    _requireSuccess('D-under-limit', build, walletId, underLimit);
-
-    OZTransactionResult? overLimit;
-    String? failure;
-    try {
-      overLimit = await kit.multiSignerManager.multiSignerTransfer(
-        tokenContract: _nativeAssetContract(),
+      await _fundWallet(kit);
+      final transfer = await kit.transactionOperations.transfer(
+        tokenContract: _nativeToken,
         recipient: deployer.accountId,
-        amount: '20',
-        selectedSigners: secondSigner,
-        resolveContextRuleIds: (_, _) async => <int>[rule.id],
+        amount: '1',
       );
-      if (!overLimit.success) failure = overLimit.error;
-    } catch (e) {
-      failure = '$e';
-    }
-    _result(
-      'D-over-limit',
-      build,
-      walletId,
-      error: failure ?? 'accepted: $overLimit',
-    );
-    expect(
-      failure,
-      isNotNull,
-      reason: 'a transfer over the limit must be rejected, got: $overLimit',
-    );
-    final decoded = OZContractErrorCodes.decodeFromMessage(failure);
-    expect(
-      decoded,
-      isNotNull,
-      reason: 'the rejection must name a contract error, got: $failure',
-    );
-    expect(
-      decoded!.code,
-      3221,
-      reason: 'the rejection must be SpendingLimitExceeded, got: $failure',
-    );
-  } finally {
-    await kit.close();
-  }
-}
+      final confirmed = await confirmedCall(
+        _server,
+        transfer,
+        step: 'the passkey transfer',
+        wallet: created.contractId,
+      );
+      expect(_sourceOf(confirmed), isNot(deployer.accountId));
+    });
+  });
 
-Future<void> _caseE(_AccountBuild build) async {
-  final deployer = await _fundedAccount();
-  final kit = _kit(build, deployer);
-  final server = SorobanServer(_rpcUrl);
-  try {
-    final firstKey = kit.externalSigners.addEd25519FromRawKey(
-      secretKeyBytes: _randomBytes(32),
-      verifierAddress: _ed25519Verifier,
+  test('the indexer finds a wallet by both signers, and the relayer sends the '
+      'transfer of one of them', () async {
+    final deployer = await fundedKeyPair(_server);
+    final delegate = KeyPair.random().accountId;
+    final config = testnetConfig(
+      build080,
+      deployer: deployer,
+      relayerUrl: relayerUrl,
     );
-    final secondKey = kit.externalSigners.addEd25519FromRawKey(
-      secretKeyBytes: _randomBytes(32),
-      verifierAddress: _ed25519Verifier,
-    );
-    final walletId = await _deployWallet(
-      deployer,
-      build,
-      <OZSmartAccountSigner>[OZExternalSigner(_ed25519Verifier, firstKey)],
-    );
-    await kit.walletOperations.connectToContract(walletId);
-
-    // The owner fixture holds the tag for the hello world contract's code.
-    final ownerWasmHash = await SorobanClient.install(
-      installRequest: InstallRequest(
-        wasmBytes: await loadContractCode('test/wasm/p28_owner_fixture.wasm'),
-        sourceAccountKeyPair: deployer,
-        network: _network,
-        rpcUrl: _rpcUrl,
-        server: server,
-      ),
-    );
-    final owner = await SorobanClient.deploy(
-      deployRequest: DeployRequest(
-        sourceAccountKeyPair: deployer,
-        network: _network,
-        rpcUrl: _rpcUrl,
-        wasmHash: ownerWasmHash,
-        server: server,
-      ),
-    );
-    final helloWasmHash = await SorobanClient.install(
-      installRequest: InstallRequest(
-        wasmBytes: await loadContractCode(
-          'test/wasm/soroban_hello_world_contract.wasm',
-        ),
-        sourceAccountKeyPair: deployer,
-        network: _network,
-        rpcUrl: _rpcUrl,
-        server: server,
-      ),
-    );
-    final tag = 'sa08-live-${Util.bytesToHex(_randomBytes(4))}';
-    await owner.invokeMethod(
-      name: 'set_executable',
-      args: <XdrSCVal>[
-        XdrSCVal.forString(tag),
-        XdrSCVal.forBytes(Util.hexToBytes(helloWasmHash)),
-      ],
-    );
-    final ownerId = owner.getContractId();
-
-    const ruleName = 'Case E reference';
-    final added = await kit.contextRuleManager.addContextRule(
-      contextType: OZBuilders.createCreateContractExternalRefContextType(
-        ownerId,
-        tag,
-      ),
-      name: ruleName,
-      signers: <OZSmartAccountSigner>[
-        OZExternalSigner(_ed25519Verifier, secondKey),
-      ],
-      selectedSigners: <OZSelectedSigner>[
-        OZSelectedSignerEd25519(
-          verifierAddress: _ed25519Verifier,
-          publicKey: firstKey,
-        ),
-      ],
-    );
-    _requireSuccess('E-add-rule', build, walletId, added);
-
-    final rule = (await kit.contextRuleManager.listContextRules()).singleWhere(
-      (candidate) => candidate.name == ruleName,
-    );
-    final ruleType = rule.contextType;
-    expect(ruleType, isA<OZContextRuleTypeCreateContractExternalRef>());
-    ruleType as OZContextRuleTypeCreateContractExternalRef;
-    expect(
-      ruleType.owner,
-      ownerId,
-      reason: 'the listed rule must name the owner',
-    );
-    expect(ruleType.tag, tag, reason: 'the listed rule must name the tag');
-
-    final salt = _randomBytes(32);
-    final deployment = CreateContractFromExternalRefHostFunction.forTagString(
-      Address.forContractId(walletId),
-      Address.forContractId(ownerId),
-      tag,
-      salt: XdrUint256(salt),
-    );
-    final deployed = await kit.multiSignerManager.submitWithMultipleSigners(
-      hostFunction: deployment.toXdr(),
-      selectedSigners: <OZSelectedSigner>[
-        OZSelectedSignerEd25519(
-          verifierAddress: _ed25519Verifier,
-          publicKey: secondKey,
-        ),
-      ],
-    );
-    _requireSuccess('E-deploy-by-reference', build, walletId, deployed);
-
-    final createdId = Address.deriveContractId(
-      deployer: Address.forContractId(walletId),
-      salt: salt,
-      network: _network,
-    );
-    final hello = await SorobanClient.forClientOptions(
-      options: ClientOptions(
-        sourceAccountKeyPair: deployer,
-        contractId: createdId,
-        network: _network,
-        rpcUrl: _rpcUrl,
-      )..server = server,
-    );
-    final answer = await hello.invokeMethod(
-      name: 'hello',
-      args: <XdrSCVal>[XdrSCVal.forSymbol('friend')],
-    );
-    final words = <String?>[for (final word in answer.vec!) word.sym];
-    print(
-      'RESULT case=E-hello build=${build.label} contract=$createdId '
-      'answer=$words',
-    );
-    expect(words, <String>[
-      'Hello',
-      'friend',
-    ], reason: 'the contract deployed by reference must answer');
-  } finally {
-    server.close();
-    await kit.close();
-  }
-}
-
-/// Case F: the wallet's `auth_digest` view, simulated for the preimage of the
-/// entry case B signed, returns the digest the SDK computes for that entry,
-/// the digest built from the stellar-accounts definition, and the digest the
-/// entry's Ed25519 signature verifies over.
-Future<void> _caseF(_SignedWalletEntry signed) async {
-  final credentials = _addressCredentials(signed.entry);
-  expect(
-    credentials,
-    isNotNull,
-    reason: 'the wallet entry must carry address credentials',
-  );
-  final payload = OZSmartAccountAuthPayloadCodec.read(credentials!.signature);
-  final local = await OZSmartAccountAuth.computeEntryAuthDigest(
-    signed.entry,
-    credentials.signatureExpirationLedger.uint32,
-    _network.networkPassphrase,
-    payload.contextRuleIds,
-    OZAuthDigestScheme.preimageV1,
-  );
-  final preimage = IndependentAuthDigest.preimage(
-    signed.walletId,
-    local.signaturePayload,
-    payload.contextRuleIds,
-  );
-  final independent = IndependentAuthDigest.preimageDigest(
-    signed.walletId,
-    local.signaturePayload,
-    payload.contextRuleIds,
-  );
-
-  final view = await _simulateView(
-    signed.source,
-    signed.walletId,
-    'auth_digest',
-    <XdrSCVal>[preimage],
-  );
-  expect(
-    view.discriminant,
-    XdrSCValType.SCV_BYTES,
-    reason: 'auth_digest must return bytes',
-  );
-  final contractDigest = Uint8List.fromList(view.bytes!.sCBytes);
-
-  expect(payload.signers, hasLength(1));
-  final signature = payload.signers.values.single;
-  final signatureVerifies = KeyPair.fromPublicKey(
-    signed.ed25519PublicKey,
-  ).verify(contractDigest, signature);
-
-  print(
-    'RESULT case=F build=0.8.0 wallet=${signed.walletId} '
-    'ruleIds=${payload.contextRuleIds} '
-    'signaturePayload=${Util.bytesToHex(local.signaturePayload)} '
-    'contract=${Util.bytesToHex(contractDigest)} '
-    'local=${Util.bytesToHex(local.authDigest)} '
-    'independent=${Util.bytesToHex(independent)} '
-    'signatureVerifies=$signatureVerifies',
-  );
-  expect(
-    local.authDigest,
-    contractDigest,
-    reason: "the SDK digest must equal the contract's",
-  );
-  expect(
-    independent,
-    contractDigest,
-    reason: "the definition's digest must equal the contract's",
-  );
-  expect(local.delegatedAuthArgs.map(scValXdrBase64).toList(), <String>[
-    scValXdrBase64(preimage),
-  ], reason: 'a Delegated signer authorizes the preimage');
-  expect(
-    signatureVerifies,
-    isTrue,
-    reason: "the signer's signature must verify over the contract's digest",
-  );
-}
-
-Future<void> _smoke() async {
-  final deployer = await _fundedAccount();
-
-  // A passkey wallet deployed by createWallet through the relayer.
-  final passkeyKit = _kit(
-    _v080,
-    deployer,
-    webauthnProvider: _SoftwareP256WebAuthnProvider(),
-    relayerUrl: _relayerUrl,
-  );
-  final OZCreateWalletResult passkeyWallet;
-  try {
-    passkeyWallet = await passkeyKit.walletOperations.createWallet(
-      userName: 'Relayer smoke',
-      autoSubmit: true,
-    );
-    _result(
-      'smoke-relayer-deploy',
-      _v080,
-      passkeyWallet.contractId,
-      hash: passkeyWallet.transactionHash,
-    );
-    expect(
-      passkeyWallet.transactionHash,
-      isNotNull,
-      reason: 'the relayer deployment must report a transaction hash',
-    );
-  } finally {
-    await passkeyKit.close();
-  }
-
-  // The proxy sponsors only passkey wallet deployments, so this Ed25519 wallet
-  // deploys through the RPC and its transfer runs through the relayer.
-  final ed25519Kit = _kit(_v080, deployer, relayerUrl: _relayerUrl);
-  final String ed25519Wallet;
-  try {
-    final publicKey = ed25519Kit.externalSigners.addEd25519FromRawKey(
-      secretKeyBytes: _randomBytes(32),
-      verifierAddress: _ed25519Verifier,
-    );
-    ed25519Wallet = await _deployWallet(deployer, _v080, <OZSmartAccountSigner>[
-      OZExternalSigner(_ed25519Verifier, publicKey),
-    ]);
-    await ed25519Kit.walletOperations.connectToContract(ed25519Wallet);
-    await ed25519Kit.transactionOperations.fundWallet(
-      nativeTokenContract: _nativeAssetContract(),
-    );
-    final transfer = await ed25519Kit.multiSignerManager.multiSignerTransfer(
-      tokenContract: _nativeAssetContract(),
-      recipient: deployer.accountId,
-      amount: '1',
-      selectedSigners: <OZSelectedSigner>[
-        OZSelectedSignerEd25519(
-          verifierAddress: _ed25519Verifier,
-          publicKey: publicKey,
-        ),
-      ],
-    );
-    _requireSuccess('smoke-relayer-transfer', _v080, ed25519Wallet, transfer);
-  } finally {
-    await ed25519Kit.close();
-  }
-
-  // The indexer returns the Ed25519 wallet under its verifier and the passkey
-  // wallet under its credential.
-  final indexer = OZIndexerClient.forNetwork(_network.networkPassphrase);
-  expect(indexer, isNotNull, reason: 'testnet must have a default indexer');
-  try {
-    final skipReason = await probeTestnetIndexer();
-    if (skipReason != null) {
-      markTestSkipped(skipReason);
-      return;
-    }
-    await _awaitIndexed(
-      'smoke-indexer-address',
-      ed25519Wallet,
-      () async => (await indexer!.lookupByAddress(
-        _ed25519Verifier,
-      )).contracts.map((contract) => contract.contractId).toList(),
-    );
-    await _awaitIndexed(
-      'smoke-indexer-credential',
-      passkeyWallet.contractId,
-      () async => (await indexer!.lookupByCredentialId(
-        passkeyWallet.credentialId,
-      )).contracts.map((contract) => contract.contractId).toList(),
-    );
-  } finally {
-    await indexer!.close();
-  }
-}
-
-/// A wallet created through the relayer with an accepted policy set is
-/// approved on the creating device. A second device with empty storage
-/// connects by prompt, verifying the birth through the indexer and the
-/// history and the assertion through the verifier, and stores its approval.
-/// A restore there reads neither history nor an assertion. A tampered
-/// assertion is refused. The birth verifies by the inner and the outer hash
-/// of the relayer's fee bump, from RPC and from Horizon, and an unknown hash
-/// on Horizon reads as unavailable.
-Future<void> _verifiedConnect() async {
-  final skipReason = await probeTestnetIndexer();
-  if (skipReason != null) {
-    markTestSkipped(skipReason);
-    return;
-  }
-  final deployer = await _fundedAccount();
-  final provider = _SoftwareP256WebAuthnProvider();
-  // The spending limit is refused on the Default rule; the threshold policy
-  // of the 0.8.0 testnet deployment fits it.
-  const policies = <String, OZPolicyInstallParams>{
-    _v080ThresholdPolicy: OZSimpleThresholdPolicyParams(threshold: 1),
-  };
-  OZSmartAccountKit device({OZStorageAdapter? storage, SorobanServer? rpc}) =>
-      _kit(
-        _v080,
-        deployer,
-        webauthnProvider: provider,
-        relayerUrl: _relayerUrl,
-        acceptedPolicySets: [policies],
-        storage: storage,
-        sorobanServer: rpc,
+    await withKit(config, (kit) async {
+      final publicKey = _newEd25519Key(kit);
+      final walletId = await deployWallet(
+        _server,
+        build080,
+        source: deployer,
+        signers: [
+          OZExternalSigner(ed25519Verifier, publicKey),
+          OZDelegatedSigner(delegate),
+        ],
+        // A rule without a policy needs the signatures of all its signers.
+        policies: _oneSigner,
       );
 
-  final creating = device();
-  final OZCreateWalletResult created;
-  try {
-    created = await creating.walletOperations.createWallet(
-      userName: 'Verified connect',
-      autoSubmit: true,
-      policies: policies,
-    );
-    _result(
-      'verified-create',
-      _v080,
-      created.contractId,
-      hash: created.transactionHash,
-    );
-    _expectApproved(
-      await creating.credentialManager.getCredential(created.credentialId),
-      created.contractId,
-    );
-  } finally {
-    await creating.close();
-  }
+      final [_, ofDelegate] = await Future.wait([
+        awaitIndexedAddress(ed25519Verifier, wallet: walletId),
+        awaitIndexedAddress(delegate, wallet: walletId),
+      ], eagerError: true);
+      expect(ofDelegate.contracts.map((contract) => contract.contractId), [
+        walletId,
+      ]);
 
-  await _awaitCandidate(created);
+      await kit.walletOperations.connectToContract(walletId);
+      await _fundWallet(kit);
+      final confirmed = await _transferOneXlm(
+        kit,
+        recipient: deployer.accountId,
+        signer: _selectedEd25519(publicKey),
+      );
+      expect(_sourceOf(confirmed), isNot(deployer.accountId));
+    });
+  }, timeout: _indexerTimeout);
 
-  final storage = OZInMemoryStorageAdapter();
-  final connectRpc = _HistoryRpc();
-  final second = device(storage: storage, rpc: connectRpc);
-  try {
-    final connected = await second.walletOperations.connectWallet(
-      options: const OZConnectWalletOptions(prompt: true),
+  // The kit reads a creation from the RPC and falls back to Horizon without a
+  // word, so each source is read alone. The relayer wraps the creation in a fee
+  // bump, and a device can hold the hash of either transaction.
+  test('the creation of a wallet verifies from the RPC and from Horizon by its '
+      'inner and its outer hash', () async {
+    final wallet = await _createPasskeyWallet();
+    final created = wallet.created;
+    final outerHash = created.transactionHash!;
+    final innerHash = Util.bytesToHex(
+      AbstractTransaction.fromEnvelopeXdrString(
+        created.signedTransactionXdr!,
+      ).hash(Network.TESTNET),
     );
-    expect(
-      (connected! as OZConnectWalletConnected).contractId,
-      created.contractId,
+    expect(outerHash, isNot(innerHash));
+    await readIngested(
+      () => StellarSDK.TESTNET.transactions.transaction(outerHash),
     );
-    expect(connectRpc.getTransactionCalls, greaterThan(0));
-    _expectApproved(
-      await second.credentialManager.getCredential(created.credentialId),
-      created.contractId,
-    );
-    _result('verified-connect-prompt', _v080, created.contractId);
-  } finally {
-    await second.close();
-  }
 
-  final restoreRpc = _HistoryRpc();
-  final restoring = device(storage: storage, rpc: restoreRpc);
-  final promptsBefore = provider.authenticateCalls;
-  try {
-    final restored = await restoring.walletOperations.connectWallet();
-    expect((restored! as OZConnectWalletConnected).restoredFromSession, isTrue);
-    expect(provider.authenticateCalls, promptsBefore);
-    expect(restoreRpc.getTransactionCalls, 0);
-    _result('verified-restore', _v080, created.contractId);
-  } finally {
-    await restoring.close();
-  }
-
-  provider.tamperChallenge = true;
-  final third = device(storage: OZInMemoryStorageAdapter());
-  try {
-    await expectLater(
-      third.walletOperations.connectWallet(
-        options: const OZConnectWalletOptions(prompt: true),
-      ),
-      throwsA(isA<SmartAccountWalletOwnershipUnverified>()),
-    );
-    _result(
-      'verified-tampered-assertion',
-      _v080,
-      created.contractId,
-      error: 'refused as expected',
-    );
-  } finally {
-    provider.tamperChallenge = false;
-    await third.close();
-  }
-
-  final credentialId = base64Url.decode(
-    base64Url.normalize(created.credentialId),
-  );
-  final inner = Util.bytesToHex(
-    AbstractTransaction.fromEnvelopeXdrString(
-      created.signedTransactionXdr!,
-    ).hash(_network),
-  );
-  final outer = created.transactionHash!.toLowerCase();
-  expect(outer, isNot(inner), reason: 'a relayer creation is a fee bump');
-  var latest = 0;
-  for (final horizon in [false, true]) {
-    final kit = _provenanceKit(
-      deployer,
-      _HistoryRpc(forget: horizon),
-      policies,
-    );
-    try {
-      final provenance = OZWalletProvenance(kit);
-      latest = (await provenance.readInstances([
-        created.contractId,
-      ])).latestLedger;
-      for (final hash in [inner, outer]) {
-        final birth = await provenance.verifyBirth(
-          contractId: created.contractId,
-          credentialId: credentialId,
-          publicKey: null,
-          localHash: hash,
-          latestLedger: latest,
+    for (final hash in [innerHash, outerHash]) {
+      for (final (rpc, horizon) in [
+        (SorobanServer(testnetRpcUrl), null),
+        (_HistoryRpc(holdsHistory: false), _testnetHorizon()),
+      ]) {
+        final birth = await _verifyBirth(
+          wallet,
+          hash,
+          rpc: rpc,
+          horizon: horizon,
         );
-        expect(birth.birthWasmHash, _v080WasmHash);
-        print(
-          'RESULT case=verified-birth-${horizon ? 'horizon' : 'rpc'}-'
-          '${hash == inner ? 'inner' : 'outer'} wallet=${created.contractId} '
-          'tx=$hash',
-        );
+        expect(birth.birthWasmHash, build080.wasmHash);
+        expect(birth.birthSignerKey, created.publicKey);
       }
-    } finally {
-      await kit.close();
     }
-  }
 
-  final unknownHash = Util.bytesToHex(_randomBytes(32));
-  final indexer = OZIndexerClient.withDio(
-    'https://indexer.invalid',
-    dio.Dio()
-      ..httpClientAdapter = MockDioAdapter.json(
-        indexerAnswer(
-          credentialId,
-          indexedThroughLedger: latest,
-          contracts: [
-            indexerCandidate(
-              created.contractId,
-              creationHash: unknownHash,
-              creationLedger: latest - 1,
-              birthWasmHash: _v080WasmHash,
-            ),
-          ],
-        ),
-      ),
-  );
-  final unknownKit = _provenanceKit(
-    deployer,
-    _HistoryRpc(forget: true),
-    policies,
-    indexer: indexer,
-  );
-  try {
     await expectLater(
-      OZWalletProvenance(unknownKit).verifyBirth(
-        contractId: created.contractId,
-        credentialId: credentialId,
-        publicKey: null,
-        localHash: null,
-        latestLedger: latest,
+      _verifyBirth(
+        wallet,
+        Util.bytesToHex(randomBytes32()),
+        rpc: _HistoryRpc(holdsHistory: false),
+        horizon: _testnetHorizon(),
       ),
       throwsA(
         isA<SmartAccountWalletProvenanceUnverified>().having(
@@ -1011,825 +378,799 @@ Future<void> _verifiedConnect() async {
         ),
       ),
     );
-    print(
-      'RESULT case=verified-birth-horizon-unknown wallet=${created.contractId} '
-      'tx=$unknownHash unavailable',
-    );
-  } finally {
-    await unknownKit.close();
-  }
-}
+  });
 
-Future<void> _passkeyLifecycle() async {
-  final skipReason = await probeTestnetIndexer();
-  if (skipReason != null) {
-    markTestSkipped(skipReason);
-    return;
-  }
-  final deployer = await _fundedAccount();
-  final provider = _SoftwareP256WebAuthnProvider();
-  OZSmartAccountKit device(OZStorageAdapter storage) => _kit(
-    _v080,
-    deployer,
-    webauthnProvider: provider,
-    relayerUrl: _relayerUrl,
-    storage: storage,
-  );
-
-  final storage = OZInMemoryStorageAdapter();
-  final first = device(storage);
-  final OZCreateWalletResult created;
-  final OZAddPasskeySignerResult added;
-  try {
-    created = await first.walletOperations.createWallet(
-      userName: 'Passkey lifecycle',
-      autoSubmit: true,
-    );
-    _result(
-      'lifecycle-create',
-      _v080,
-      created.contractId,
-      hash: created.transactionHash,
+  test('a device without the approval connects by prompt, restores without one '
+      'and refuses a tampered assertion', () async {
+    final wallet = (await _indexedWallets).policySet;
+    final provider = wallet.provider;
+    final created = wallet.created;
+    expectApproved(
+      await wallet.storage.get(created.credentialId),
+      created,
+      build080,
     );
 
-    expect(await first.credentialManager.sync(created.credentialId), isTrue);
-    _result('lifecycle-sync-approved', _v080, created.contractId);
-
-    added = await first.signerManager.addNewPasskeySigner(
-      contextRuleId: 0,
-      userName: 'Added passkey',
+    const byPrompt = OZConnectWalletOptions(prompt: true);
+    final storage = OZInMemoryStorageAdapter();
+    final connectRpc = _HistoryRpc();
+    final connected = await _onDevice(
+      wallet,
+      storage: storage,
+      rpc: connectRpc,
+      (kit) => kit.walletOperations.connectWallet(options: byPrompt),
     );
-    expect(added.transactionResult.success, isTrue);
-    final addedRecord = await first.credentialManager.getCredential(
-      added.credentialId,
+    expect(
+      connected,
+      OZConnectWalletConnected(
+        credentialId: created.credentialId,
+        contractId: created.contractId,
+        restoredFromSession: false,
+      ),
     );
-    _expectApproved(addedRecord, created.contractId);
-    expect(addedRecord!.contextRuleId, 0);
-    _result(
-      'lifecycle-add',
-      _v080,
-      created.contractId,
-      hash: added.transactionResult.hash,
-    );
+    expect(connectRpc.transactionReads, isPositive);
+    expectApproved(await storage.get(created.credentialId), created, build080);
 
     final promptsBefore = provider.authenticateCalls;
-    final connected = await first.walletOperations.connectWallet(
-      options: OZConnectWalletOptions(credentialId: added.credentialId),
+    final restoreRpc = _HistoryRpc();
+    final restored = await _onDevice(
+      wallet,
+      storage: storage,
+      rpc: restoreRpc,
+      (kit) => kit.walletOperations.connectWallet(),
     );
     expect(
-      (connected! as OZConnectWalletConnected).contractId,
-      created.contractId,
+      restored,
+      OZConnectWalletConnected(
+        credentialId: created.credentialId,
+        contractId: created.contractId,
+        restoredFromSession: true,
+      ),
     );
     expect(provider.authenticateCalls, promptsBefore);
-    _result('lifecycle-connect-added', _v080, created.contractId);
-  } finally {
-    await first.close();
-  }
+    expect(restoreRpc.transactionReads, 0);
 
-  await _awaitCandidate(created);
-
-  final unapproved = device(OZInMemoryStorageAdapter());
-  try {
-    await unapproved.credentialManager.saveCredential(
-      credentialId: created.credentialId,
-      publicKey: created.publicKey,
-      contractId: created.contractId,
-    );
-    expect(
-      await unapproved.credentialManager.sync(created.credentialId),
-      isTrue,
-    );
-    final record = await unapproved.credentialManager.getCredential(
-      created.credentialId,
-    );
-    expect(record!.deploymentStatus, OZCredentialDeploymentStatus.pending);
-    _result('lifecycle-sync-unapproved', _v080, created.contractId);
-  } finally {
-    await unapproved.close();
-  }
-
-  final second = device(OZInMemoryStorageAdapter());
-  try {
-    await second.walletOperations.connectWallet(
-      options: const OZConnectWalletOptions(prompt: true),
-    );
-    final confirmed = await second.signerManager.confirmPasskeySigner(
-      credentialId: added.credentialId,
-    );
-    _expectApproved(confirmed, created.contractId);
-    expect(confirmed.contextRuleId, 0);
-    _result('lifecycle-confirm', _v080, created.contractId);
-
-    final promptsBefore = provider.authenticateCalls;
-    final connected = await second.walletOperations.connectWallet(
-      options: OZConnectWalletOptions(credentialId: added.credentialId),
-    );
-    expect(
-      (connected! as OZConnectWalletConnected).contractId,
-      created.contractId,
-    );
-    expect(provider.authenticateCalls, promptsBefore);
-    _result('lifecycle-connect-confirmed', _v080, created.contractId);
-  } finally {
-    await second.close();
-  }
-}
-
-void _expectApproved(OZStoredCredential? record, String contractId) {
-  expect(record!.deploymentStatus, OZCredentialDeploymentStatus.deployed);
-  expect(record.birthWasmHash, _v080WasmHash);
-  expect(record.contractId, contractId);
-}
-
-/// Polls the indexer until it holds the complete creation of the wallet of
-/// [created] in a ledger it has indexed, at most 60 minutes.
-Future<void> _awaitCandidate(OZCreateWalletResult created) async {
-  final indexer = OZIndexerClient.forNetwork(_network.networkPassphrase)!;
-  OZCredentialLookupResponse? last;
-  try {
-    // The testnet indexer has needed from under two minutes to over 30
-    // minutes to complete a birth; the SDK never retries.
-    final deadline = DateTime.now().add(const Duration(minutes: 60));
-    while (DateTime.now().isBefore(deadline)) {
-      last = await indexer.lookupByCredentialId(created.credentialId);
-      final candidate = last.contracts
-          .where((c) => c.contractId == created.contractId)
-          .firstOrNull;
-      final ledger = candidate?.creationLedger;
-      if (candidate?.incomplete == false &&
-          ledger != null &&
-          last.indexedThroughLedger >= ledger) {
-        print(
-          'RESULT case=verified-indexed wallet=${created.contractId} '
-          'ledger=$ledger indexedThrough=${last.indexedThroughLedger}',
-        );
-        return;
-      }
-      await Future<void>.delayed(const Duration(seconds: 15));
-    }
-  } finally {
-    await indexer.close();
-  }
-  fail(
-    'the indexer must hold the complete creation of ${created.contractId}, '
-    'last answer: ${last == null ? null : jsonEncode(last.toJson())}',
-  );
-}
-
-/// A kit for the birth verification routines of the wallets of [deployer].
-OZSmartAccountKit _provenanceKit(
-  KeyPair deployer,
-  SorobanServer rpc,
-  Map<String, OZPolicyInstallParams> policies, {
-  OZIndexerClient? indexer,
-}) => OZSmartAccountKit.forTesting(
-  config: OZSmartAccountConfig(
-    rpcUrl: _rpcUrl,
-    networkPassphrase: _network.networkPassphrase,
-    accountWasmHash: _v080WasmHash,
-    webauthnVerifierAddress: _webauthnVerifier,
-    deployerKeypair: deployer,
-    acceptedPolicySets: [policies],
-  ),
-  storage: OZInMemoryStorageAdapter(),
-  relayerClient: null,
-  indexerClient: indexer,
-  externalSigners: OZExternalSignerManager(
-    networkPassphrase: _network.networkPassphrase,
-  ),
-  sorobanServer: rpc,
-  horizon: StellarSDK('https://horizon-testnet.stellar.org'),
-);
-
-/// The testnet RPC, counting transaction reads; with [forget] it holds no
-/// transaction, so history reads go to Horizon.
-class _HistoryRpc extends SorobanServer {
-  _HistoryRpc({this.forget = false}) : super(_rpcUrl);
-
-  final bool forget;
-  int getTransactionCalls = 0;
-
-  @override
-  Future<GetTransactionResponse> getTransaction(String transactionHash) {
-    getTransactionCalls++;
-    if (forget) {
-      return Future.value(
-        GetTransactionResponse(<String, dynamic>{})
-          ..status = GetTransactionResponse.STATUS_NOT_FOUND,
-      );
-    }
-    return super.getTransaction(transactionHash);
-  }
-}
-
-Future<void> _codeIdentity() async {
-  final deployer = await _fundedAccount();
-  final ed25519Key = KeyPair.random();
-  final walletId = await _deployWallet(deployer, _v070, <OZSmartAccountSigner>[
-    OZExternalSigner(_ed25519Verifier, ed25519Key.publicKey),
-  ]);
-
-  final refusingKit = _kit(_v080, deployer);
-  try {
+    provider.tamperChallenge = true;
     await expectLater(
-      () => refusingKit.walletOperations.connectToContract(walletId),
-      throwsA(
-        isA<SmartAccountWalletCodeNotAccepted>()
-            .having((e) => e.contractId, 'contractId', walletId)
-            .having((e) => e.actualWasmHash, 'actualWasmHash', _v070WasmHash),
-      ),
-    );
-    expect(refusingKit.isConnected, isFalse);
-  } finally {
-    await refusingKit.close();
-  }
-
-  final acceptingKit = _kit(
-    _v080,
-    deployer,
-    acceptedWasmHashes: const <String>[_v080WasmHash, _v070WasmHash],
-    authDigestSchemes: const <String, OZAuthDigestScheme>{
-      _v070WasmHash: OZAuthDigestScheme.legacyConcat,
-    },
-  );
-  try {
-    await acceptingKit.walletOperations.connectToContract(walletId);
-    expect(acceptingKit.isConnected, isTrue);
-    expect(acceptingKit.contractId, equals(walletId));
-  } finally {
-    await acceptingKit.close();
-  }
-}
-
-Future<void> _adminCallRenamesRule() async {
-  final deployer = await _fundedAccount();
-  final kit = _kit(_v080, deployer);
-  try {
-    final publicKey = kit.externalSigners.addEd25519FromRawKey(
-      secretKeyBytes: _randomBytes(32),
-      verifierAddress: _ed25519Verifier,
-    );
-    final walletId = await _deployWallet(
-      deployer,
-      _v080,
-      <OZSmartAccountSigner>[OZExternalSigner(_ed25519Verifier, publicKey)],
-    );
-    await kit.walletOperations.connectToContract(walletId);
-
-    final rules = await kit.contextRuleManager.listContextRules();
-    expect(rules, isNotEmpty);
-    final ruleId = rules.first.id;
-    final args = <XdrSCVal>[
-      XdrSCVal.forU32(ruleId),
-      XdrSCVal.forString('Renamed'),
-    ];
-    final selectedSigners = <OZSelectedSigner>[
-      OZSelectedSignerEd25519(
-        verifierAddress: _ed25519Verifier,
-        publicKey: publicKey,
-      ),
-    ];
-
-    await expectLater(
-      () => kit.multiSignerManager.multiSignerContractCall(
-        target: walletId,
-        targetFn: 'update_context_rule_name',
-        targetArgs: args,
-        selectedSigners: selectedSigners,
+      _onDevice(
+        wallet,
+        storage: OZInMemoryStorageAdapter(),
+        (kit) => kit.walletOperations.connectWallet(options: byPrompt),
       ),
       throwsA(
-        isA<SmartAccountInvalidInput>()
-            .having((e) => e.code.code, 'code', 7003)
+        isA<SmartAccountWalletOwnershipUnverified>()
+            .having((e) => e.contractId, 'contractId', created.contractId)
+            .having((e) => e.credentialId, 'credentialId', created.credentialId)
+            // The type also stands for a passkey that is no signer.
             .having(
               (e) => e.message,
               'message',
-              'Refusing a smart-account mutation on a generic signing path. '
-                  'Use the dedicated admin signing method.',
+              contains('The WebAuthn verifier did not verify the assertion'),
             ),
       ),
     );
+  }, timeout: _indexerTimeout);
 
-    final renamed = await kit.multiSignerManager.multiSignerAdminContractCall(
-      target: walletId,
-      targetFn: 'update_context_rule_name',
-      targetArgs: args,
-      selectedSigners: selectedSigners,
+  test('an added passkey connects without a prompt on the adding device and, '
+      'once confirmed, on a second one', () async {
+    final (policySet: _, addedPasskey: wallet, :added) = await _indexedWallets;
+    final provider = wallet.provider;
+    final storage = wallet.storage;
+    final created = wallet.created;
+    final connectedWithAdded = OZConnectWalletConnected(
+      credentialId: added.credentialId,
+      contractId: created.contractId,
+      restoredFromSession: false,
     );
-    _requireSuccess('admin-rename', _v080, walletId, renamed);
+    final withAdded = OZConnectWalletOptions(credentialId: added.credentialId);
 
-    final updated = await kit.contextRuleManager.listContextRules();
-    final renamedRule = updated.singleWhere((rule) => rule.id == ruleId);
-    expect(renamedRule.name, equals('Renamed'));
+    final addedRecord = await storage.get(added.credentialId);
+    expect(addedRecord!.contextRuleId, 0);
+    expect(addedRecord.birthWasmHash, build080.wasmHash);
+    expect(addedRecord.contractId, created.contractId);
+    final promptsBefore = provider.authenticateCalls;
+    await _onDevice(wallet, storage: storage, (kit) async {
+      expect(await kit.credentialManager.sync(created.credentialId), isTrue);
+      expect(
+        await kit.walletOperations.connectWallet(options: withAdded),
+        connectedWithAdded,
+      );
+    });
+    expect(provider.authenticateCalls, promptsBefore);
+    // The addition leaves its record pending when the RPC does not serve the
+    // changed rule yet. The connect approves it.
+    expectApproved(await storage.get(added.credentialId), created, build080);
+
+    await _onDevice(wallet, storage: OZInMemoryStorageAdapter(), (kit) async {
+      final credentials = kit.credentialManager;
+      await credentials.saveCredential(
+        credentialId: created.credentialId,
+        publicKey: created.publicKey,
+        contractId: created.contractId,
+      );
+      expect(await credentials.sync(created.credentialId), isTrue);
+      final record = await credentials.getCredential(created.credentialId);
+      expect(record!.deploymentStatus, OZCredentialDeploymentStatus.pending);
+    });
+
+    await _onDevice(wallet, storage: OZInMemoryStorageAdapter(), (kit) async {
+      await kit.walletOperations.connectWallet(
+        options: const OZConnectWalletOptions(prompt: true),
+      );
+      final confirmed = await kit.signerManager.confirmPasskeySigner(
+        credentialId: added.credentialId,
+      );
+      expectApproved(confirmed, created, build080);
+      expect(confirmed.contextRuleId, 0);
+
+      final promptsBefore = provider.authenticateCalls;
+      expect(
+        await kit.walletOperations.connectWallet(options: withAdded),
+        connectedWithAdded,
+      );
+      expect(provider.authenticateCalls, promptsBefore);
+    });
+  }, timeout: _indexerTimeout);
+}
+
+// Cases
+
+Future<void> _caseA(OZAccountBuild build) async {
+  final deployer = await fundedKeyPair(_server);
+  final config = testnetConfig(
+    build,
+    deployer: deployer,
+    webauthnProvider: SoftwareP256WebAuthnProvider(),
+  );
+  await withKit(config, (kit) async {
+    final created = await kit.walletOperations.createWallet(
+      autoSubmit: true,
+      autoFund: true,
+      nativeTokenContract: _nativeToken,
+    );
+    final walletId = created.contractId;
+    await confirmedFunding(_server, created.fundResult!, wallet: walletId);
+    final transfer = await kit.transactionOperations.transfer(
+      tokenContract: _nativeToken,
+      recipient: deployer.accountId,
+      amount: '1',
+    );
+    final confirmed = await confirmedCall(
+      _server,
+      transfer,
+      step: 'the passkey transfer',
+      wallet: walletId,
+    );
+    _expectOneXlmTransfer(confirmed, from: walletId, to: deployer);
+  });
+}
+
+/// A wallet with the entry that its Ed25519 signer signed in a confirmed
+/// transaction.
+typedef _SignedWalletEntry = ({
+  String walletId,
+  KeyPair deployer,
+  Uint8List publicKey,
+  SorobanAuthorizationEntry entry,
+});
+
+Future<_SignedWalletEntry> _caseB(OZAccountBuild build) async {
+  final deployer = await fundedKeyPair(_server);
+  return withKit(testnetConfig(build, deployer: deployer), (kit) async {
+    final (:walletId, :publicKey) = await _connectEd25519Wallet(
+      kit,
+      build,
+      deployer: deployer,
+    );
+    await _fundWallet(kit);
+    final confirmed = await _transferOneXlm(
+      kit,
+      recipient: deployer.accountId,
+      signer: _selectedEd25519(publicKey),
+    );
+    _expectOneXlmTransfer(confirmed, from: walletId, to: deployer);
+
+    final operation =
+        _innerTransaction(confirmed).operations.single
+            as InvokeHostFunctionOperation;
+    return (
+      walletId: walletId,
+      deployer: deployer,
+      publicKey: publicKey,
+      entry: operation.auth.singleWhere(
+        (entry) =>
+            entry.credentials.innerAddressCredentials?.address
+                .toXdr()
+                .toStrKey() ==
+            walletId,
+      ),
+    );
+  });
+}
+
+Future<void> _caseC(OZAccountBuild build) async {
+  final deployer = await fundedKeyPair(_server);
+  final delegate = await fundedKeyPair(_server);
+  await withKit(testnetConfig(build, deployer: deployer), (kit) async {
+    await kit.externalSigners.addFromSecret(delegate.secretSeed);
+    final walletId = await deployWallet(
+      _server,
+      build,
+      source: deployer,
+      signers: [OZDelegatedSigner(delegate.accountId)],
+    );
+    await kit.walletOperations.connectToContract(walletId);
+    await _fundWallet(kit);
+    await _transferOneXlm(
+      kit,
+      recipient: deployer.accountId,
+      signer: OZSelectedSignerWallet(delegate.accountId),
+    );
+  });
+}
+
+Future<void> _caseD(
+  OZAccountBuild build, {
+  required String spendingLimitPolicy,
+}) async {
+  final deployer = await fundedKeyPair(_server);
+  await withKit(testnetConfig(build, deployer: deployer), (kit) async {
+    final (:walletId, publicKey: firstKey) = await _connectEd25519Wallet(
+      kit,
+      build,
+      deployer: deployer,
+    );
+    final secondKey = _newEd25519Key(kit);
+    await _fundWallet(kit);
+
+    final rule = await _addRule(
+      kit,
+      contextType: OZContextRuleTypeCallContract(_nativeToken),
+      ruleSigner: secondKey,
+      policies: {
+        spendingLimitPolicy: OZSpendingLimitPolicyParams(
+          spendingLimit: BigInt.from(10) * _stroopsPerXlm,
+          periodLedgers: Util.ledgersPerDay,
+        ),
+      },
+      signedBy: firstKey,
+    );
+    expect(rule.policies, [spendingLimitPolicy]);
+
+    Future<OZTransactionResult> transfer(String amount) =>
+        kit.multiSignerManager.multiSignerTransfer(
+          tokenContract: _nativeToken,
+          recipient: deployer.accountId,
+          amount: amount,
+          selectedSigners: [_selectedEd25519(secondKey)],
+          resolveContextRuleIds: (_, _) async => [rule.id],
+        );
+    await confirmedCall(
+      _server,
+      await transfer('1'),
+      step: 'the transfer under the limit',
+      wallet: walletId,
+    );
+    await expectLater(
+      transfer('20'),
+      throwsSimulationFailure(
+        const OZContractError(
+          3221,
+          'SpendingLimitError',
+          'SpendingLimitExceeded',
+        ),
+      ),
+    );
+  });
+}
+
+Future<void> _caseE() async {
+  final deployer = await fundedKeyPair(_server);
+  await withKit(testnetConfig(build080, deployer: deployer), (kit) async {
+    final (:walletId, publicKey: firstKey) = await _connectEd25519Wallet(
+      kit,
+      build080,
+      deployer: deployer,
+    );
+    final secondKey = _newEd25519Key(kit);
+
+    // The owner contract stores the hash of the code under the tag.
+    final owner = await deployContract(
+      _server,
+      'p28_owner_fixture',
+      source: deployer,
+    );
+    final ownerId = owner.getContractId();
+    final helloWasmHash = await installContract(
+      _server,
+      'soroban_hello_world_contract',
+      source: deployer,
+    );
+    const tag = 'sdk-wallet-v1';
+    final tagging = await owner.buildInvokeMethodTx(
+      name: 'set_executable',
+      args: [
+        XdrSCVal.forString(tag),
+        XdrSCVal.forBytes(Util.hexToBytes(helloWasmHash)),
+      ],
+    );
+    await awaitSuccess(_server, await tagging.signAndSend());
+
+    final rule = await _addRule(
+      kit,
+      contextType: OZBuilders.createCreateContractExternalRefContextType(
+        ownerId,
+        tag,
+      ),
+      ruleSigner: secondKey,
+      signedBy: firstKey,
+    );
+    expect(
+      rule.contextType,
+      isA<OZContextRuleTypeCreateContractExternalRef>()
+          .having((type) => type.owner, 'owner', ownerId)
+          .having((type) => type.tag, 'tag', tag),
+    );
+
+    final salt = randomBytes32();
+    final deployment = CreateContractFromExternalRefHostFunction.forTagString(
+      Address.forContractId(walletId),
+      Address.forContractId(ownerId),
+      tag,
+      salt: XdrUint256(salt),
+    );
+    final deployed = await kit.multiSignerManager.submitWithMultipleSigners(
+      hostFunction: deployment.toXdr(),
+      selectedSigners: [_selectedEd25519(secondKey)],
+    );
+    await confirmedCall(
+      _server,
+      deployed,
+      step: 'the deployment by reference',
+      wallet: walletId,
+    );
+
+    final hello = await SorobanClient.forClientOptions(
+      options: testnetClientOptions(
+        _server,
+        contractId: Address.deriveContractId(
+          deployer: Address.forContractId(walletId),
+          salt: salt,
+          network: Network.TESTNET,
+        ),
+        source: deployer,
+      ),
+    );
+    final answer = await hello.invokeMethod(
+      name: 'hello',
+      args: [XdrSCVal.forSymbol('friend')],
+    );
+    expect(answer.vec!.map((word) => word.sym), ['Hello', 'friend']);
+  });
+}
+
+/// The digest that the `auth_digest` view returns for the entry of case B is
+/// the one the SDK computes, the one built from the definition of
+/// stellar-accounts, and the one the signature of the entry verifies over.
+Future<void> _caseF(_SignedWalletEntry signed) async {
+  final credentials = signed.entry.credentials.innerAddressCredentials!;
+  final payload = OZSmartAccountAuthPayloadCodec.read(credentials.signature);
+  final local = await OZSmartAccountAuth.computeEntryAuthDigest(
+    signed.entry.toXdr(),
+    credentials.signatureExpirationLedger,
+    Network.TESTNET.networkPassphrase,
+    payload.contextRuleIds,
+    OZAuthDigestScheme.preimageV1,
+  );
+  final preimage = IndependentAuthDigest.preimage(
+    signed.walletId,
+    local.signaturePayload,
+    payload.contextRuleIds,
+  );
+
+  final transaction = await buildTransaction(
+    _server,
+    InvokeHostFuncOpBuilder(
+      InvokeContractHostFunction(
+        signed.walletId,
+        'auth_digest',
+        arguments: [preimage],
+      ),
+    ).build(),
+    source: signed.deployer,
+  );
+  final simulation = await simulate(
+    _server,
+    SimulateTransactionRequest(transaction),
+  );
+  final contractDigest = simulation.results!.single.resultValue!.bytes!.sCBytes;
+
+  expect(local.authDigest, contractDigest);
+  expect(
+    IndependentAuthDigest.preimageDigest(
+      signed.walletId,
+      local.signaturePayload,
+      payload.contextRuleIds,
+    ),
+    contractDigest,
+  );
+  // A delegated signer authorizes the preimage.
+  expect(local.delegatedAuthArgs.map(scValXdrBase64), [
+    scValXdrBase64(preimage),
+  ]);
+  expect(
+    KeyPair.fromPublicKey(
+      signed.publicKey,
+    ).verify(contractDigest, payload.signers.values.single),
+    isTrue,
+  );
+}
+
+// Signers and rules
+
+/// Gives [kit] a new Ed25519 key to sign with and returns the public key.
+Uint8List _newEd25519Key(OZSmartAccountKit kit) =>
+    kit.externalSigners.addEd25519FromRawKey(
+      secretKeyBytes: randomBytes32(),
+      verifierAddress: ed25519Verifier,
+    );
+
+OZSelectedSigner _selectedEd25519(Uint8List publicKey) =>
+    OZSelectedSignerEd25519(
+      verifierAddress: ed25519Verifier,
+      publicKey: publicKey,
+    );
+
+/// Deploys a wallet whose only signer is a new Ed25519 key that [kit] holds,
+/// and connects [kit] to it.
+Future<({String walletId, Uint8List publicKey})> _connectEd25519Wallet(
+  OZSmartAccountKit kit,
+  OZAccountBuild build, {
+  required KeyPair deployer,
+}) async {
+  final publicKey = _newEd25519Key(kit);
+  final walletId = await deployWallet(
+    _server,
+    build,
+    source: deployer,
+    signers: [OZExternalSigner(ed25519Verifier, publicKey)],
+  );
+  await kit.walletOperations.connectToContract(walletId);
+  return (walletId: walletId, publicKey: publicKey);
+}
+
+/// Adds a rule with the Ed25519 key [ruleSigner] as its signer to the wallet
+/// of [kit], signed by the Ed25519 key [signedBy], and returns the rule as the
+/// wallet lists it.
+Future<OZParsedContextRule> _addRule(
+  OZSmartAccountKit kit, {
+  required OZContextRuleType contextType,
+  required Uint8List ruleSigner,
+  required Uint8List signedBy,
+  Map<String, OZPolicyInstallParams> policies = const {},
+}) async {
+  const name = 'Added rule';
+  final added = await kit.contextRuleManager.addContextRule(
+    contextType: contextType,
+    name: name,
+    signers: [OZExternalSigner(ed25519Verifier, ruleSigner)],
+    policies: policies,
+    selectedSigners: [_selectedEd25519(signedBy)],
+  );
+  await confirmedCall(
+    _server,
+    added,
+    step: 'adding the rule',
+    wallet: kit.contractId!,
+  );
+  final rules = await kit.contextRuleManager.listContextRules();
+  return rules.singleWhere((rule) => rule.name == name);
+}
+
+// Transfers
+
+/// Funds the wallet that [kit] is connected to with the native asset.
+Future<void> _fundWallet(OZSmartAccountKit kit) async {
+  final funding = await kit.transactionOperations.fundWalletWithResult(
+    nativeTokenContract: _nativeToken,
+  );
+  await confirmedFunding(_server, funding, wallet: kit.contractId!);
+}
+
+/// Sends 1 XLM from the wallet that [kit] is connected to, signed by [signer]
+/// alone, and returns the confirmed transaction.
+Future<GetTransactionResponse> _transferOneXlm(
+  OZSmartAccountKit kit, {
+  required String recipient,
+  required OZSelectedSigner signer,
+}) async {
+  final transfer = await kit.multiSignerManager.multiSignerTransfer(
+    tokenContract: _nativeToken,
+    recipient: recipient,
+    amount: '1',
+    selectedSigners: [signer],
+  );
+  return confirmedCall(
+    _server,
+    transfer,
+    step: 'the transfer',
+    wallet: kit.contractId!,
+  );
+}
+
+/// Checks that a transaction holds a single transfer event, over 1 XLM from
+/// the wallet [from] to the account [to].
+void _expectOneXlmTransfer(
+  GetTransactionResponse response, {
+  required String from,
+  required KeyPair to,
+}) {
+  final event = transferEvent(response);
+  expect(StrKey.encodeContractId(event.hash!.hash), _nativeToken);
+  final body = event.body.v0!;
+  expect(
+    body.topics.map(scValXdrBase64),
+    [
+      XdrSCVal.forSymbol('transfer'),
+      XdrSCVal.forContractAddress(from),
+      XdrSCVal.forAccountAddress(to.accountId),
+      XdrSCVal.forString('native'),
+    ].map(scValXdrBase64),
+  );
+  expect(body.data.toBigInt(), _stroopsPerXlm);
+}
+
+/// The transaction with the operations: the inner one of a fee bump.
+Transaction _innerTransaction(GetTransactionResponse response) =>
+    switch (AbstractTransaction.fromEnvelopeXdrString(response.envelopeXdr!)) {
+      FeeBumpTransaction(:final innerTransaction) => innerTransaction,
+      final transaction => transaction as Transaction,
+    };
+
+String _sourceOf(GetTransactionResponse response) =>
+    _innerTransaction(response).sourceAccount.accountId;
+
+// Deployer with two signers
+
+/// The fixed deployer that the relayer accepts, and its two signers in the
+/// order in which the network checks their signatures. The deployer account
+/// has the master key weight 0, both signers with weight 1 and all thresholds
+/// 2. It is set up when testnet does not have it.
+Future<({KeyPair deployer, List<KeyPair> signers})> _twoSignerDeployer() async {
+  KeyPair seeded(String label) =>
+      KeyPair.fromSecretSeedList(Util.hash(utf8.encode(label)));
+
+  final deployer = seeded('soneso-smart-account-deployer-signer-test');
+  expect(
+    deployer.accountId,
+    'GDQPJLYUUOATPPYMSLTSTVVW4N3XV73CDY3YH4EPFC34I5EISQYWT5PS',
+  );
+  final signers = inAscendingKeyOrder([
+    seeded('soneso-smart-account-deployer-signer-test-signer-1'),
+    seeded('soneso-smart-account-deployer-signer-test-signer-2'),
+  ]);
+
+  bool needsBothSigners(AccountResponse account) {
+    final weights = {for (final s in account.signers) s.key: s.weight};
+    final thresholds = account.thresholds;
+    return (weights[deployer.accountId] ?? 0) == 0 &&
+        signers.every((signer) => weights[signer.accountId] == 1) &&
+        [
+          thresholds.lowThreshold,
+          thresholds.medThreshold,
+          thresholds.highThreshold,
+        ].every((threshold) => threshold == 2);
+  }
+
+  final horizon = StellarSDK.TESTNET;
+  Future<AccountResponse> account() =>
+      horizon.accounts.account(deployer.accountId);
+
+  await fundTestAccountAndAwaitVisibility(
+    deployer.accountId,
+    rpc: _server,
+    horizon: horizon,
+  );
+  final current = await account();
+  if (!needsBothSigners(current)) {
+    // A SetOptions operation adds one signer.
+    final setup = await submit(
+      horizon,
+      [
+        SetOptionsOperationBuilder()
+            .setSigner(signers.first.xdrSignerKey, 1)
+            .build(),
+        SetOptionsOperationBuilder()
+            .setSigner(signers.last.xdrSignerKey, 1)
+            .setMasterKeyWeight(0)
+            .setLowThreshold(2)
+            .setMediumThreshold(2)
+            .setHighThreshold(2)
+            .build(),
+      ],
+      source: current,
+      signers: [deployer],
+    );
+    final updated = await readIngested(
+      account,
+      ledgerOf: (account) => account.lastModifiedLedger,
+      atLeast: setup.ledger,
+    );
+    expect(needsBothSigners(updated), isTrue);
+    await awaitLedger(_server, setup.ledger);
+  }
+  return (deployer: deployer, signers: signers);
+}
+
+// Passkey wallets on several devices
+
+/// The policies of a Default rule for which one signature is enough.
+final _oneSigner = {
+  build080.thresholdPolicy: const OZSimpleThresholdPolicyParams(threshold: 1),
+};
+
+/// A wallet that was created through the relayer, with the passkeys of its
+/// owner and the storage of the device that created it.
+typedef _PasskeyWallet = ({
+  KeyPair deployer,
+  SoftwareP256WebAuthnProvider provider,
+  OZStorageAdapter storage,
+  OZCreateWalletResult created,
+  int creationLedger,
+});
+
+Future<_PasskeyWallet> _createPasskeyWallet({
+  Map<String, OZPolicyInstallParams> policies = const {},
+}) async {
+  final deployer = await fundedKeyPair(_server);
+  final provider = SoftwareP256WebAuthnProvider();
+  final storage = OZInMemoryStorageAdapter();
+  final created = await withKit(
+    _deviceConfig(deployer, provider, storage),
+    (kit) =>
+        kit.walletOperations.createWallet(autoSubmit: true, policies: policies),
+  );
+  final creation = await confirmedTransaction(
+    _server,
+    created.transactionHash!,
+  );
+  return (
+    deployer: deployer,
+    provider: provider,
+    storage: storage,
+    created: created,
+    creationLedger: creation.ledger!,
+  );
+}
+
+/// The configuration of an app that accepts wallets without policies and with
+/// [_oneSigner].
+OZSmartAccountConfig _deviceConfig(
+  KeyPair deployer,
+  WebAuthnProvider provider,
+  OZStorageAdapter storage, {
+  SorobanServer? rpc,
+}) => testnetConfig(
+  build080,
+  deployer: deployer,
+  webauthnProvider: provider,
+  relayerUrl: relayerUrl,
+  storage: storage,
+  sorobanServer: rpc,
+  acceptedPolicySets: [_oneSigner],
+);
+
+/// Runs [body] with the kit of a device that has the passkeys of [wallet] and
+/// its own [storage].
+Future<T> _onDevice<T>(
+  _PasskeyWallet wallet,
+  Future<T> Function(OZSmartAccountKit kit) body, {
+  required OZStorageAdapter storage,
+  SorobanServer? rpc,
+}) => withKit(
+  _deviceConfig(wallet.deployer, wallet.provider, storage, rpc: rpc),
+  body,
+);
+
+typedef _IndexedWallets = ({
+  _PasskeyWallet policySet,
+  _PasskeyWallet addedPasskey,
+  OZAddPasskeySignerResult added,
+});
+
+/// The wallets that tests connect to by prompt, once the indexer lists both as
+/// complete: one with a policy set, one with a second passkey. The tests share
+/// them and the one long wait, and change neither wallet.
+final _indexedWallets = _createIndexedWallets();
+
+Future<_IndexedWallets> _createIndexedWallets() async {
+  final (policySet, (addedPasskey, added)) = await (
+    _createPasskeyWallet(policies: _oneSigner),
+    _createAddedPasskeyWallet(),
+  ).wait;
+  await Future.wait([
+    for (final wallet in [policySet, addedPasskey])
+      awaitIndexedCredential(
+        wallet.created,
+        creationLedger: wallet.creationLedger,
+      ),
+  ], eagerError: true);
+  return (policySet: policySet, addedPasskey: addedPasskey, added: added);
+}
+
+Future<(_PasskeyWallet, OZAddPasskeySignerResult)>
+_createAddedPasskeyWallet() async {
+  final wallet = await _createPasskeyWallet();
+  final added = await _onDevice(wallet, storage: wallet.storage, (kit) async {
+    await kit.walletOperations.connectWallet();
+    return kit.signerManager.addNewPasskeySigner(
+      contextRuleId: 0,
+      userName: 'Added passkey',
+    );
+  });
+  await confirmedCall(
+    _server,
+    added.transactionResult,
+    step: 'adding the passkey',
+    wallet: wallet.created.contractId,
+  );
+  return (wallet, added);
+}
+
+// Creation history
+
+/// The testnet RPC, counting the reads of transactions. Without
+/// [holdsHistory] it knows no transaction.
+class _HistoryRpc extends SorobanServer {
+  _HistoryRpc({this.holdsHistory = true}) : super(testnetRpcUrl);
+
+  final bool holdsHistory;
+  int transactionReads = 0;
+
+  @override
+  Future<GetTransactionResponse> getTransaction(String transactionHash) async {
+    transactionReads++;
+    return holdsHistory
+        ? super.getTransaction(transactionHash)
+        : (GetTransactionResponse({})
+            ..status = GetTransactionResponse.STATUS_NOT_FOUND);
+  }
+}
+
+/// A client that a kit can close. `StellarSDK.TESTNET` is shared.
+StellarSDK _testnetHorizon() =>
+    StellarSDK('https://horizon-testnet.stellar.org');
+
+/// Verifies the creation of [wallet] from the transaction [hash] as [rpc] and
+/// [horizon] hold it, without an indexer.
+Future<OZVerifiedBirth> _verifyBirth(
+  _PasskeyWallet wallet,
+  String hash, {
+  required SorobanServer rpc,
+  required StellarSDK? horizon,
+}) async {
+  final kit = OZSmartAccountKit.forTesting(
+    config: testnetConfig(build080, deployer: wallet.deployer),
+    storage: OZInMemoryStorageAdapter(),
+    relayerClient: null,
+    indexerClient: null,
+    externalSigners: OZExternalSignerManager(
+      networkPassphrase: Network.TESTNET.networkPassphrase,
+    ),
+    sorobanServer: rpc,
+    horizon: horizon,
+  );
+  try {
+    return await OZWalletProvenance(kit).verifyBirth(
+      contractId: wallet.created.contractId,
+      credentialId: base64Url.decode(
+        base64Url.normalize(wallet.created.credentialId),
+      ),
+      publicKey: wallet.created.publicKey,
+      localHash: hash,
+      latestLedger: wallet.creationLedger,
+    );
   } finally {
     await kit.close();
-  }
-}
-
-// Helpers
-
-/// A wallet with the auth entry its Ed25519 signer signed in a confirmed
-/// transaction.
-class _SignedWalletEntry {
-  const _SignedWalletEntry({
-    required this.walletId,
-    required this.source,
-    required this.entry,
-    required this.ed25519PublicKey,
-  });
-
-  final String walletId;
-  final KeyPair source;
-  final XdrSorobanAuthorizationEntry entry;
-  final Uint8List ed25519PublicKey;
-}
-
-Uint8List _randomBytes(int length) =>
-    Uint8List.fromList(List<int>.generate(length, (_) => _random.nextInt(256)));
-
-Future<KeyPair> _fundedAccount() async {
-  final account = KeyPair.random();
-  final server = SorobanServer(_rpcUrl);
-  try {
-    await fundTestAccountAndAwaitVisibility(account.accountId, rpc: server);
-  } finally {
-    server.close();
-  }
-  return account;
-}
-
-/// The contract of the native asset on testnet, derived from its asset
-/// preimage.
-String _nativeAssetContract() {
-  final preimage = XdrHashIDPreimage(XdrEnvelopeType.ENVELOPE_TYPE_CONTRACT_ID)
-    ..contractID = XdrHashIDPreimageContractID(
-      XdrHash(_network.networkId),
-      XdrContractIDPreimage.forAsset(Asset.NATIVE.toXdr()),
-    );
-  final stream = XdrDataOutputStream();
-  XdrHashIDPreimage.encode(stream, preimage);
-  return StrKey.encodeContractId(
-    Uint8List.fromList(
-      crypto.sha256.convert(Uint8List.fromList(stream.bytes)).bytes,
-    ),
-  );
-}
-
-OZSmartAccountKit _kit(
-  _AccountBuild build,
-  KeyPair? deployer, {
-  OZDeployerSigner? deployerSigner,
-  WebAuthnProvider? webauthnProvider,
-  String? relayerUrl,
-  Map<String, OZAuthDigestScheme>? authDigestSchemes,
-  List<String>? acceptedWasmHashes,
-  List<Map<String, OZPolicyInstallParams>> acceptedPolicySets = const [],
-  OZStorageAdapter? storage,
-  SorobanServer? sorobanServer,
-}) => OZSmartAccountKit.create(
-  config: OZSmartAccountConfig(
-    rpcUrl: _rpcUrl,
-    networkPassphrase: _network.networkPassphrase,
-    accountWasmHash: build.wasmHash,
-    webauthnVerifierAddress: _webauthnVerifier,
-    deployerKeypair: deployer,
-    deployerSigner: deployerSigner,
-    webauthnProvider: webauthnProvider,
-    relayerUrl: relayerUrl,
-    authDigestSchemes:
-        authDigestSchemes ??
-        (build.wasmHash == _v070WasmHash
-            ? const <String, OZAuthDigestScheme>{
-                _v070WasmHash: OZAuthDigestScheme.legacyConcat,
-              }
-            : const <String, OZAuthDigestScheme>{}),
-    acceptedWasmHashes: acceptedWasmHashes,
-    acceptedPolicySets: acceptedPolicySets,
-    storage: storage,
-    sorobanServer: sorobanServer,
-  ),
-);
-
-/// Deploys a wallet of [build] whose Default rule holds [signers], from
-/// [deployer] with a random salt, through the RPC, and returns
-/// its address once it is confirmed.
-Future<String> _deployWallet(
-  KeyPair deployer,
-  _AccountBuild build,
-  List<OZSmartAccountSigner> signers,
-) async {
-  final salt = _randomBytes(32);
-  final deployerAddress = Address.forAccountId(deployer.accountId);
-  final hostFunction = CreateContractWithConstructorHostFunction(
-    deployerAddress,
-    build.wasmHash,
-    <XdrSCVal>[
-      XdrSCVal.forVec(<XdrSCVal>[for (final s in signers) s.toScVal()]),
-      OZPolicyManager.policiesToScVal(const <String, XdrSCVal>{}),
-    ],
-    salt: XdrUint256(salt),
-  );
-  final walletId = Address.deriveContractId(
-    deployer: deployerAddress,
-    salt: salt,
-    network: _network,
-  );
-  final server = SorobanServer(_rpcUrl);
-  try {
-    final account = await server.getAccount(deployer.accountId);
-    expect(account, isNotNull, reason: 'the deployer account must exist');
-    final transaction = TransactionBuilder(account!)
-        .setMaxOperationFee(AbstractTransaction.MIN_BASE_FEE)
-        .addOperation(InvokeHostFunctionOperation(hostFunction))
-        .addMemo(Memo.none())
-        .addPreconditions(
-          TransactionPreconditions()
-            ..timeBounds = TimeBounds(
-              0,
-              DateTime.now().millisecondsSinceEpoch ~/ 1000 +
-                  OZConstants.defaultTimeoutSeconds,
-            ),
-        )
-        .build();
-    final simulation = await server.simulateTransaction(
-      SimulateTransactionRequest(transaction),
-    );
-    expect(
-      simulation.resultError ?? simulation.error?.message,
-      isNull,
-      reason: 'the deployment of $walletId must simulate',
-    );
-    final minResourceFee = simulation.minResourceFee;
-    expect(
-      minResourceFee,
-      isNotNull,
-      reason: 'the simulation must name the resource fee',
-    );
-    transaction.sorobanTransactionData = simulation.transactionData;
-    final auth = simulation.getSorobanAuth();
-    if (auth != null) transaction.setSorobanAuth(auth);
-
-    transaction.addResourceFee(minResourceFee!);
-    transaction.sign(deployer, _network);
-    final sent = await server.sendTransaction(transaction);
-    expect(
-      sent.hash,
-      isNotNull,
-      reason:
-          'the deployment of $walletId must be accepted, got: '
-          '${sent.status} ${sent.error?.message} ${sent.errorResultXdr}',
-    );
-    final hash = sent.hash!;
-    final confirmed = await server.pollTransaction(hash, maxAttempts: 60);
-    expect(
-      confirmed.status,
-      GetTransactionResponse.STATUS_SUCCESS,
-      reason:
-          'the deployment $hash of $walletId must succeed, got: '
-          '${confirmed.status}',
-    );
-    print('RESULT case=deploy build=${build.label} wallet=$walletId tx=$hash');
-  } finally {
-    server.close();
-  }
-  return walletId;
-}
-
-/// The address credentials of [entry], for the legacy and the upgraded arm.
-XdrSorobanAddressCredentials? _addressCredentials(
-  XdrSorobanAuthorizationEntry entry,
-) {
-  final credentials = entry.credentials;
-  switch (credentials.discriminant) {
-    case XdrSorobanCredentialsType.SOROBAN_CREDENTIALS_ADDRESS:
-      return credentials.address;
-    case XdrSorobanCredentialsType.SOROBAN_CREDENTIALS_ADDRESS_V2:
-      return credentials.addressV2;
-    default:
-      return null;
-  }
-}
-
-/// The entry of [walletId] in the confirmed transaction [hash], as the
-/// network received it.
-Future<XdrSorobanAuthorizationEntry> _walletEntryOf(
-  String hash,
-  String walletId,
-) async {
-  final server = SorobanServer(_rpcUrl);
-  try {
-    final response = await server.pollTransaction(hash, maxAttempts: 60);
-    final envelope = response.envelopeXdr;
-    expect(
-      envelope,
-      isNotNull,
-      reason: 'transaction $hash must carry its envelope',
-    );
-    final parsed = AbstractTransaction.fromEnvelopeXdrString(envelope!);
-    final transaction = parsed is FeeBumpTransaction
-        ? parsed.innerTransaction
-        : parsed as Transaction;
-    final operation = transaction.operations.single;
-    expect(operation, isA<InvokeHostFunctionOperation>());
-    return (operation as InvokeHostFunctionOperation).auth
-        .map((entry) => entry.toXdr())
-        .singleWhere(
-          (entry) => _addressCredentials(entry)?.address.toStrKey() == walletId,
-        );
-  } finally {
-    server.close();
-  }
-}
-
-/// Simulates [functionName] of [contractId] with [args] from [source] and
-/// returns its return value.
-Future<XdrSCVal> _simulateView(
-  KeyPair source,
-  String contractId,
-  String functionName,
-  List<XdrSCVal> args,
-) async {
-  final server = SorobanServer(_rpcUrl);
-  try {
-    final account = await server.getAccount(source.accountId);
-    expect(account, isNotNull, reason: 'the source account must exist');
-    final transaction = TransactionBuilder(account!)
-        .addOperation(
-          InvokeHostFunctionOperation(
-            InvokeContractHostFunction(
-              contractId,
-              functionName,
-              arguments: args,
-            ),
-          ),
-        )
-        .build();
-    final simulation = await server.simulateTransaction(
-      SimulateTransactionRequest(transaction),
-    );
-    expect(
-      simulation.resultError ?? simulation.error?.message,
-      isNull,
-      reason: '$functionName of $contractId must simulate',
-    );
-    final value = simulation.results?.single.resultValue;
-    expect(value, isNotNull, reason: '$functionName must return a value');
-    return value!;
-  } finally {
-    server.close();
-  }
-}
-
-/// Polls the indexer until [lookup] lists [contractId], for at most three
-/// minutes.
-Future<void> _awaitIndexed(
-  String caseName,
-  String contractId,
-  Future<List<String>> Function() lookup,
-) async {
-  var listed = <String>[];
-  for (var attempt = 1; attempt <= 18; attempt++) {
-    listed = await lookup();
-    if (listed.contains(contractId)) {
-      print(
-        'RESULT case=$caseName wallet=$contractId '
-        'listedAfterAttempts=$attempt count=${listed.length}',
-      );
-      return;
-    }
-    await Future<void>.delayed(const Duration(seconds: 10));
-  }
-  print(
-    'RESULT case=$caseName wallet=$contractId error=not listed after 18 '
-    'lookups, count=${listed.length}',
-  );
-  fail(
-    'the indexer must list $contractId, got ${listed.length} contracts '
-    'without it',
-  );
-}
-
-String _requireSuccess(
-  String caseName,
-  _AccountBuild build,
-  String walletId,
-  OZTransactionResult outcome,
-) {
-  _result(
-    caseName,
-    build,
-    walletId,
-    hash: outcome.hash,
-    error: outcome.success ? null : outcome.error,
-  );
-  expect(
-    outcome.success,
-    isTrue,
-    reason:
-        'case $caseName on ${build.label} must succeed, got: '
-        '${outcome.error}',
-  );
-  expect(
-    outcome.hash,
-    isNotNull,
-    reason: 'case $caseName on ${build.label} must report a transaction hash',
-  );
-  return outcome.hash!;
-}
-
-void _result(
-  String caseName,
-  _AccountBuild build,
-  String walletId, {
-  String? hash,
-  String? error,
-}) {
-  print(
-    'RESULT case=$caseName build=${build.label} wallet=$walletId '
-    '${error != null ? 'error=$error' : 'tx=$hash'}',
-  );
-}
-
-/// The key whose seed is SHA-256 of [label].
-KeyPair _seededKey(String label) => KeyPair.fromSecretSeedList(
-  Util.hash(Uint8List.fromList(utf8.encode(label))),
-);
-
-/// Brings [deployer] into the state the test needs: master key weight 0,
-/// each of [signers] weight 1, all thresholds 2. Funds the account when it
-/// is missing, for example after a testnet reset.
-Future<void> _ensureTwoSignerDeployer(
-  KeyPair deployer,
-  List<KeyPair> signers,
-) async {
-  final horizon = StellarSDK.TESTNET;
-  bool ready(AccountResponse account) {
-    final weights = {for (final s in account.signers) s.key: s.weight};
-    final t = account.thresholds;
-    return (weights[deployer.accountId] ?? 0) == 0 &&
-        signers.every((k) => weights[k.accountId] == 1) &&
-        [t.lowThreshold, t.medThreshold, t.highThreshold].every((v) => v == 2);
-  }
-
-  AccountResponse account;
-  try {
-    account = await horizon.accounts.account(deployer.accountId);
-  } on ErrorResponse catch (e) {
-    if (e.code != 404) rethrow;
-    final rpc = SorobanServer(_rpcUrl);
-    try {
-      await fundTestAccountAndAwaitVisibility(
-        deployer.accountId,
-        rpc: rpc,
-        horizon: horizon,
-      );
-    } finally {
-      rpc.close();
-    }
-    account = await horizon.accounts.account(deployer.accountId);
-  }
-  if (ready(account)) return;
-
-  // A SetOptions operation adds one signer, so the setup takes two.
-  final transaction =
-      TransactionBuilder(account)
-          .addOperation(
-            SetOptionsOperationBuilder()
-                .setSigner(signers[0].xdrSignerKey, 1)
-                .build(),
-          )
-          .addOperation(
-            SetOptionsOperationBuilder()
-                .setSigner(signers[1].xdrSignerKey, 1)
-                .setMasterKeyWeight(0)
-                .setLowThreshold(2)
-                .setMediumThreshold(2)
-                .setHighThreshold(2)
-                .build(),
-          )
-          .build()
-        ..sign(deployer, _network);
-  final submitted = await horizon.submitTransaction(transaction);
-  expect(
-    submitted.success,
-    isTrue,
-    reason:
-        'setup of ${deployer.accountId}: '
-        '${submitted.extras?.resultCodes?.transactionResultCode}',
-  );
-  expect(ready(await horizon.accounts.account(deployer.accountId)), isTrue);
-}
-
-/// A WebAuthn authenticator in software: a P-256 key generated per
-/// registration, assertions with the user present and user verified flags
-/// over client data that carries the challenge as given. Signatures are DER
-/// encoded, as a platform authenticator returns them.
-class _SoftwareP256WebAuthnProvider extends WebAuthnProvider {
-  /// The key of every registered passkey, by credential ID in hex.
-  final Map<String, pc.ECPrivateKey> _keys = {};
-
-  /// The first registered passkey, which a prompt without allowed
-  /// credentials uses.
-  Uint8List? _firstCredentialId;
-
-  /// The number of assertions made.
-  int authenticateCalls = 0;
-
-  /// Signs client data with another challenge than the requested one.
-  bool tamperChallenge = false;
-
-  @override
-  Future<WebAuthnRegistrationResult> register({
-    required Uint8List challenge,
-    required Uint8List userId,
-    required String userName,
-  }) async {
-    final secureRandom = pc.FortunaRandom()
-      ..seed(pc.KeyParameter(_randomBytes(32)));
-    final generator = pc.ECKeyGenerator()
-      ..init(
-        pc.ParametersWithRandom(
-          pc.ECKeyGeneratorParameters(pc.ECCurve_secp256r1()),
-          secureRandom,
-        ),
-      );
-    final keyPair = generator.generateKeyPair();
-    final id = _randomBytes(16);
-    _keys[Util.bytesToHex(id)] = keyPair.privateKey;
-    _firstCredentialId ??= id;
-    return WebAuthnRegistrationResult(
-      credentialId: id,
-      publicKey: keyPair.publicKey.Q!.getEncoded(false),
-      attestationObject: Uint8List(0),
-      transports: const <String>['internal'],
-      deviceType: 'singleDevice',
-      backedUp: false,
-    );
-  }
-
-  @override
-  Future<WebAuthnAuthenticationResult> authenticate({
-    required Uint8List challenge,
-    List<WebAuthnAllowCredential>? allowCredentials,
-  }) async {
-    final id = allowCredentials == null
-        ? _firstCredentialId
-        : allowCredentials
-              .map((credential) => credential.id)
-              .where((id) => _keys.containsKey(Util.bytesToHex(id)))
-              .firstOrNull;
-    if (id == null) {
-      throw StateError('no registered passkey is allowed');
-    }
-    final key = _keys[Util.bytesToHex(id)]!;
-    authenticateCalls++;
-    final signedChallenge = tamperChallenge
-        ? Uint8List.fromList([...challenge.sublist(1), challenge.first ^ 1])
-        : challenge;
-    final clientDataJson = Uint8List.fromList(
-      utf8.encode(
-        '{"type":"webauthn.get","challenge":"'
-        '${base64Url.encode(signedChallenge).replaceAll('=', '')}'
-        '","origin":"https://localhost","crossOrigin":false}',
-      ),
-    );
-    // rpIdHash, flags user present and user verified, sign count 1.
-    final authenticatorData = Uint8List.fromList(<int>[
-      ...crypto.sha256.convert(utf8.encode('localhost')).bytes,
-      0x05,
-      0,
-      0,
-      0,
-      1,
-    ]);
-    final signer = pc.ECDSASigner(
-      pc.SHA256Digest(),
-      pc.HMac(pc.SHA256Digest(), 64),
-    )..init(true, pc.PrivateKeyParameter<pc.ECPrivateKey>(key));
-    final signature =
-        signer.generateSignature(
-              Uint8List.fromList(<int>[
-                ...authenticatorData,
-                ...crypto.sha256.convert(clientDataJson).bytes,
-              ]),
-            )
-            as pc.ECSignature;
-    return WebAuthnAuthenticationResult(
-      credentialId: id,
-      authenticatorData: authenticatorData,
-      clientDataJSON: clientDataJson,
-      signature: _derSignature(signature.r, signature.s),
-    );
-  }
-
-  static Uint8List _derSignature(BigInt r, BigInt s) {
-    List<int> integer(BigInt value) {
-      final hex = value.toRadixString(16);
-      var bytes = Util.hexToBytes(hex.length.isOdd ? '0$hex' : hex).toList();
-      if (bytes.first & 0x80 != 0) bytes = <int>[0, ...bytes];
-      return <int>[0x02, bytes.length, ...bytes];
-    }
-
-    final body = <int>[...integer(r), ...integer(s)];
-    return Uint8List.fromList(<int>[0x30, body.length, ...body]);
   }
 }
