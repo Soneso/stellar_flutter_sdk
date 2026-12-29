@@ -501,10 +501,14 @@ class XdrSCVal extends XdrSCValBase {
     return bytes;
   }
 
+  /// Creates a u128 value from [value].
+  ///
+  /// A [value] outside 0 to 2^128 - 1 wraps around modulo 2^128.
   static XdrSCVal forU128BigInt(BigInt value) {
     List<BigInt> hilo = XdrSCVal.bigInt128Parts(value);
     XdrSCVal val = XdrSCVal(XdrSCValType.SCV_U128);
-    val.u128 = XdrUInt128Parts.forHiLo(hilo[0], hilo[1]);
+    // bigInt128Parts returns the highest part signed.
+    val.u128 = XdrUInt128Parts.forHiLo(hilo[0].toUnsigned(64), hilo[1]);
     return val;
   }
 
@@ -515,11 +519,15 @@ class XdrSCVal extends XdrSCValBase {
     return val;
   }
 
+  /// Creates a u256 value from [value].
+  ///
+  /// A [value] outside 0 to 2^256 - 1 wraps around modulo 2^256.
   static XdrSCVal forU256BigInt(BigInt value) {
     List<BigInt> parts = XdrSCVal.bigInt256Parts(value);
     XdrSCVal val = XdrSCVal(XdrSCValType.SCV_U256);
+    // bigInt256Parts returns the highest part signed.
     val.u256 = XdrUInt256Parts.forHiHiHiLoLoHiLoLo(
-      parts[0],
+      parts[0].toUnsigned(64),
       parts[1],
       parts[2],
       parts[3],
