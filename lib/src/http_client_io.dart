@@ -14,6 +14,12 @@ http.Client createHttpClient(Object? httpClient) {
   return http.Client();
 }
 
+/// Requests [url] with a new [http.Client].
+///
+/// The client of `dart:io` keeps no cache, so its answers come from the server.
+Future<http.Response> getRevalidated(Uri url, {Map<String, String>? headers}) =>
+    http.Client().get(url, headers: headers);
+
 /// Sets global HTTP overrides for native platforms.
 void setGlobalHttpOverrides(Object overrides) {
   HttpOverrides.global = overrides as HttpOverrides;
