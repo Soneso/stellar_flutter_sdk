@@ -34,18 +34,20 @@ void main() {
     _expectPriceFormulas(price, sellAsset, buyAsset.decimals);
 
     final token = (await logInAtAnchor()).token;
+    final expireAfter = DateTime.now().add(const Duration(minutes: 1));
     final quote = await service.postQuote(
       SEP38PostQuoteRequest(
         context: context,
         sellAsset: sellAsset,
         buyAsset: buyAsset.asset,
         sellAmount: _sellAmount,
+        expireAfter: expireAfter,
       ),
       token,
     );
     expect(quote.sellAsset, sellAsset);
     expect(quote.buyAsset, buyAsset.asset);
-    expect(quote.expiresAt.isAfter(DateTime.now()), isTrue);
+    expect(quote.expiresAt.isBefore(expireAfter), isFalse);
     _expectPriceFormulas(
       SEP38PriceResponse(
         quote.totalPrice,

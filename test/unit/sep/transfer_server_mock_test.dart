@@ -764,10 +764,13 @@ void main() {
       ]);
     });
 
-    test('get transactions with no_older_than filter', () async {
+    test('get transactions sends a local no_older_than in UTC', () async {
       final mockClient = MockClient((request) async {
         expect(request.url.path, endsWith('/transactions'));
-        expect(request.url.queryParameters['no_older_than'], isNotNull);
+        expect(
+          request.url.queryParameters['no_older_than'],
+          '2025-09-01T12:30:00.000Z',
+        );
 
         return http.Response(json.encode({'transactions': []}), 200);
       });
@@ -780,7 +783,7 @@ void main() {
       final request = AnchorTransactionsRequest(
         assetCode: 'USD',
         account: 'GXXXXXXX',
-        noOlderThan: DateTime.utc(2025, 9, 1),
+        noOlderThan: DateTime.utc(2025, 9, 1, 12, 30).toLocal(),
         jwt: 'test-jwt',
       );
 

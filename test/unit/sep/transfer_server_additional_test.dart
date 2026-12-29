@@ -483,8 +483,18 @@ TRANSFER_SERVER="https://api.example.com/transfer"
     test('successfully patches transaction with fields', () async {
       final mockClient = MockClient((request) async {
         expect(request.method, 'PATCH');
-        expect(request.url.path, endsWith('/transactions/tx-123'));
-        expect(request.headers['Authorization'], 'Bearer test-jwt');
+        expect(
+          request.url.toString(),
+          'https://api.example.com/transactions/tx-123',
+        );
+        expect(request.headers, {
+          'Authorization': 'Bearer test-jwt',
+          'Content-Type': 'application/json',
+        });
+        expect(
+          request.body,
+          '{"transaction":{"dest":"GB123...","dest_extra":"memo-value"}}',
+        );
 
         return http.Response('', 200);
       });
@@ -519,21 +529,41 @@ TRANSFER_SERVER="https://api.example.com/transfer"
       );
     });
 
-    test('patches transaction with custom HTTP headers', () async {
+    test('patches transaction as JSON with custom HTTP headers', () async {
       final mockClient = MockClient((request) async {
-        expect(request.headers['X-Custom-Header'], 'custom-value');
+        expect(request.method, 'PATCH');
+        expect(
+          request.url.toString(),
+          'https://api.example.com/transactions/tx-456',
+        );
+        expect(request.headers, {
+          'X-Custom-Header': 'custom-value',
+          'Authorization': 'Bearer test-jwt',
+          'Content-Type': 'application/json',
+        });
+        expect(
+          request.body,
+          '{"transaction":{"dest":"GB456...","bank":{"city":"Zürich"}}}',
+        );
         return http.Response('', 200);
       });
 
       final service = TransferServerService(
         'https://api.example.com',
         httpClient: mockClient,
-        httpRequestHeaders: {'X-Custom-Header': 'custom-value'},
+        httpRequestHeaders: {
+          'Content-Type': 'text/plain',
+          'X-Custom-Header': 'custom-value',
+          'content-type': 'application/x-www-form-urlencoded',
+        },
       );
 
       final request = PatchTransactionRequest(
         'tx-456',
-        fields: {'dest': 'GB456...'},
+        fields: {
+          'dest': 'GB456...',
+          'bank': {'city': 'Zürich'},
+        },
         jwt: 'test-jwt',
       );
 
