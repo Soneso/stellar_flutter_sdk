@@ -987,6 +987,123 @@ void main() {
       });
     });
 
+    group('challenge request', () {
+      const anchorDomain = 'anchor.example.com';
+
+      late RecordingClient client;
+      late List<Map<String, String>> queries;
+
+      setUp(() {
+        queries = [];
+        client = RecordingClient();
+        client.answerWith('GET $authEndpoint', (request) async {
+          queries.add(request.url.queryParameters);
+          return http.Response('', 400);
+        });
+        webAuth = WebAuth(
+          authEndpoint,
+          testNetwork,
+          serverKeyPair.accountId,
+          anchorDomain,
+          httpClient: client,
+        );
+      });
+
+      /// Checks that `getChallengeResponse`, `getChallenge` and `jwtToken` of
+      /// [webAuth] each request the challenge with exactly [query]. The server
+      /// refuses the requests, so no challenge is validated.
+      Future<void> expectQuery(
+        WebAuth webAuth,
+        Map<String, String> query, {
+        int? memo,
+        String? homeDomain,
+        String? clientDomain,
+      }) async {
+        final account = clientKeyPair.accountId;
+        final refused = throwsA(isA<ChallengeRequestErrorResponse>());
+        await expectLater(
+          webAuth.getChallengeResponse(account, memo, homeDomain, clientDomain),
+          refused,
+        );
+        await expectLater(
+          webAuth.getChallenge(account, memo, homeDomain, clientDomain),
+          refused,
+        );
+        await expectLater(
+          webAuth.jwtToken(
+            account,
+            [clientKeyPair],
+            memo: memo,
+            homeDomain: homeDomain,
+            clientDomain: clientDomain,
+            clientDomainAccountKeyPair: clientDomain == null
+                ? null
+                : KeyPair.random(),
+          ),
+          refused,
+        );
+        expect(queries, List.filled(3, query));
+      }
+
+      test('names the domain passed to the constructor', () async {
+        await expectQuery(webAuth, {
+          'account': clientKeyPair.accountId,
+          'home_domain': anchorDomain,
+        });
+      });
+
+      test('names the domain passed to fromDomain', () async {
+        client.answer('GET https://$anchorDomain/.well-known/stellar.toml', '''
+WEB_AUTH_ENDPOINT="$authEndpoint"
+SIGNING_KEY="${serverKeyPair.accountId}"
+''');
+
+        await expectQuery(
+          await WebAuth.fromDomain(
+            anchorDomain,
+            testNetwork,
+            httpClient: client,
+          ),
+          {'account': clientKeyPair.accountId, 'home_domain': anchorDomain},
+        );
+      });
+
+      test('names the domain next to a memo and a client domain', () async {
+        await expectQuery(
+          webAuth,
+          {
+            'account': clientKeyPair.accountId,
+            'home_domain': anchorDomain,
+            'memo': '12345',
+            'client_domain': 'client.example.com',
+          },
+          memo: 12345,
+          clientDomain: 'client.example.com',
+        );
+      });
+
+      for (final passed in ['other.example.com', '']) {
+        test('sends the passed homeDomain "$passed" as it is', () async {
+          await expectQuery(webAuth, {
+            'account': clientKeyPair.accountId,
+            'home_domain': passed,
+          }, homeDomain: passed);
+        });
+      }
+
+      test('names the domain next to own headers', () async {
+        webAuth.httpRequestHeaders = {'Authorization': 'Bearer token'};
+
+        await expectQuery(webAuth, {
+          'account': clientKeyPair.accountId,
+          'home_domain': anchorDomain,
+        });
+        for (final request in client.requests) {
+          expect(request.headers['Authorization'], 'Bearer token');
+        }
+      });
+    });
+
     group('jwtToken', () {
       const getChallenge = 'GET https://example.com/auth';
       const postChallenge = 'POST https://example.com/auth';
@@ -1019,6 +1136,7 @@ void main() {
         final [challengeRequest, tokenRequest] = client.requests;
         expect(challengeRequest.url.queryParameters, {
           'account': clientKeyPair.accountId,
+          'home_domain': serverHomeDomain,
         });
         expect(
           tokenRequest.headers['Content-Type'],

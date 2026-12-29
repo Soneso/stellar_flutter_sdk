@@ -248,7 +248,9 @@ class WebAuth {
   ///   provide all required signers.
   /// - [memo] Optional ID memo if using a muxed account that starts with G. Not allowed
   ///   for M... addresses as they encode the memo.
-  /// - [homeDomain] Optional home domain if the auth server serves multiple domains
+  /// - [homeDomain] Optional home domain if the auth server serves multiple domains.
+  ///   If not provided, the challenge request names the home domain this instance
+  ///   was created for.
   /// - [clientDomain] Optional domain of the client application. When provided, proves
   ///   that the client controls this domain by signing with the domain's key.
   /// - [clientDomainAccountKeyPair] Optional keypair for the client domain's signing key
@@ -391,7 +393,9 @@ class WebAuth {
   /// Parameters:
   /// - [clientAccountId] The Stellar account ID requesting authentication
   /// - [memo] Optional ID memo for G... addresses (not allowed for M... addresses)
-  /// - [homeDomain] Optional home domain if server serves multiple domains
+  /// - [homeDomain] Optional home domain if server serves multiple domains.
+  ///   If not provided, the challenge request names the home domain this instance
+  ///   was created for.
   /// - [clientDomain] Optional client application domain for domain verification
   ///
   /// Authorization headers:
@@ -400,6 +404,10 @@ class WebAuth {
   /// If required, the client must provide a JWT token signed with either:
   /// - The client domain's signing key (if client_domain is provided)
   /// - The client account's signing key (otherwise)
+  ///
+  /// The token holds every parameter of the request as a claim, also
+  /// `home_domain`: the [homeDomain] you pass, or else the domain this instance
+  /// was created for.
   ///
   /// Set [httpRequestHeaders] with the Authorization header if needed:
   /// ```dart
@@ -789,7 +797,9 @@ class WebAuth {
   /// Parameters:
   /// - [accountId] The Stellar account ID requesting authentication
   /// - [memo] Optional ID memo for G... addresses (not allowed for M... addresses)
-  /// - [homeDomain] Optional home domain if server serves multiple domains
+  /// - [homeDomain] Optional home domain if server serves multiple domains.
+  ///   If not provided, the challenge request names the home domain this instance
+  ///   was created for.
   /// - [clientDomain] Optional client application domain for domain verification
   ///
   /// Authorization headers:
@@ -820,7 +830,7 @@ class WebAuth {
       );
       ChallengeResponse response = await requestBuilder
           .forAccountId(accountId)
-          .forHomeDomain(homeDomain)
+          .forHomeDomain(homeDomain ?? _serverHomeDomain)
           .forClientDomain(clientDomain)
           .forMemo(memo)
           .execute();
@@ -864,10 +874,8 @@ class _ChallengeRequestBuilder extends RequestBuilder {
   }
 
   /// Sets the home domain parameter for the challenge request.
-  _ChallengeRequestBuilder forHomeDomain(String? homeDomain) {
-    if (homeDomain != null) {
-      queryParameters.addAll({"home_domain": homeDomain});
-    }
+  _ChallengeRequestBuilder forHomeDomain(String homeDomain) {
+    queryParameters.addAll({"home_domain": homeDomain});
     return this;
   }
 
