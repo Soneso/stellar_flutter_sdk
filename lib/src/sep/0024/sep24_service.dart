@@ -500,7 +500,9 @@ class TransferServerSEP24Service {
     final Map<String, String> queryParams = {"asset_code": request.assetCode};
 
     if (request.noOlderThan != null) {
-      queryParams["no_older_than"] = request.noOlderThan!.toIso8601String();
+      queryParams["no_older_than"] = request.noOlderThan!
+          .toUtc()
+          .toIso8601String();
     }
 
     if (request.limit != null) {
@@ -1340,7 +1342,7 @@ class SEP24TransactionsRequest {
   late String assetCode;
 
   /// The response should contain transactions starting on or after this date and time.
-  /// UTC ISO 8601 string format.
+  /// It is sent in UTC.
   DateTime? noOlderThan;
 
   /// The maximum number of transactions to return.
