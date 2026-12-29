@@ -221,9 +221,8 @@ void main() {
           controller.add(utf8.encode('event: open\ndata: "hello"\n\n'));
           controller.add(utf8.encode('event: close\ndata: "bye"\n\n'));
         } else if (connections == 2) {
-          // malformed frame surfaces as an error and forces a reconnect
+          // malformed frame surfaces as an error, the next one still arrives
           controller.add(utf8.encode('data: not-json\n\n'));
-        } else {
           controller.add(utf8.encode('data: ${json.encode(effectRecord)}\n\n'));
         }
         return http.StreamedResponse(
@@ -248,7 +247,7 @@ void main() {
       await completer.future.timeout(const Duration(seconds: 10));
       await subscription.cancel();
 
-      expect(connections, greaterThanOrEqualTo(3));
+      expect(connections, equals(2));
       expect(errors, hasLength(1));
       expect(events, hasLength(1));
       expect(events.first, isA<AccountCreatedEffectResponse>());

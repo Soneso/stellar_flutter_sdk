@@ -80,9 +80,11 @@ class LedgersRequestBuilder extends RequestBuilder {
 
   /// Allows to stream SSE events from horizon.
   /// Certain endpoints in Horizon can be called in streaming mode using Server-Sent Events.
-  /// This mode will keep the connection to horizon open and horizon will continue to return
-  /// responses as ledgers close.
-  /// See: [Stellar developer docs](https://developers.stellar.org)
+  /// Delivers new records as they arrive.
+  ///
+  /// See also:
+  /// - [RequestBuilder] for how a stream reconnects and reports errors
+  /// - [Stellar developer docs](https://developers.stellar.org)
   Stream<LedgerResponse> stream() {
     return streamEvents<LedgerResponse>(
       (json) => LedgerResponse.fromJson(json),
