@@ -285,9 +285,13 @@ class WebAuthForContracts {
   /// - [_network] The Stellar network (Network.PUBLIC or Network.TESTNET)
   /// - [httpClient] Optional custom HTTP client
   /// - [httpRequestHeaders] Optional custom HTTP headers
-  /// - [sorobanRpcUrl] Optional Soroban RPC URL (defaults based on network)
+  /// - [sorobanRpcUrl] Optional Soroban RPC URL. Only testnet has a default.
   /// - [sorobanServer] Optional preconfigured Soroban RPC server; takes
   ///   precedence over [sorobanRpcUrl] when both are set
+  ///
+  /// On a network other than testnet, a login with signers needs
+  /// [sorobanRpcUrl], [sorobanServer] or the `signatureExpirationLedger` of
+  /// [jwtToken].
   WebAuthForContracts(
     this._authEndpoint,
     this._webAuthContractId,
@@ -319,14 +323,8 @@ class WebAuthForContracts {
 
     this.httpClient = httpClient ?? http.Client();
 
-    // Set Soroban RPC URL based on network if not provided
-    if (sorobanRpcUrl == null) {
-      this.sorobanRpcUrl =
-          _network.networkPassphrase == Network.TESTNET.networkPassphrase
-          ? 'https://soroban-testnet.stellar.org'
-          : 'https://soroban.stellar.org';
-    } else {
-      this.sorobanRpcUrl = sorobanRpcUrl;
+    if (_network.networkPassphrase == Network.TESTNET.networkPassphrase) {
+      this.sorobanRpcUrl ??= 'https://soroban-testnet.stellar.org';
     }
   }
 
@@ -337,6 +335,11 @@ class WebAuthForContracts {
   /// - [network] The network used (Network.PUBLIC or Network.TESTNET)
   /// - [httpClient] Optional HTTP client for requests
   /// - [httpRequestHeaders] Optional HTTP headers
+  /// - [sorobanServer] Optional preconfigured Soroban RPC server
+  ///
+  /// On a network other than testnet, a login with signers needs
+  /// [sorobanServer], the `signatureExpirationLedger` of [jwtToken], or a
+  /// [sorobanRpcUrl] set on the returned instance.
   ///
   /// Returns: Configured WebAuthForContracts instance
   ///
@@ -406,11 +409,19 @@ class WebAuthForContracts {
   /// - [clientDomainSigningCallback] Optional async callback for remote client domain signing.
   ///   The callback receives a single [SorobanAuthorizationEntry] (the client domain entry)
   ///   and must return it signed. This is useful for remote signing services.
-  /// - [signatureExpirationLedger] Optional expiration ledger for signatures (for replay protection).
-  ///   If null and signers are provided, automatically set to current ledger + 10
-  ///   (approximately 50-60 seconds). If signers array is empty, this parameter is ignored.
+  /// - [signatureExpirationLedger] Optional expiration ledger for the entries of the client
+  ///   and the client domain (for replay protection). If null, it is set to the current ledger
+  ///   of [sorobanServer], or else of the server at [sorobanRpcUrl], + 10 (approximately 50-60
+  ///   seconds). Without signers, this happens only if the server left the ledger of the client
+  ///   entry at 0 and there is an RPC server to ask; otherwise the entries keep their ledgers.
+  ///
+  /// Only testnet has a default [sorobanRpcUrl]. On every other network, a login with signers
+  /// needs [sorobanRpcUrl], [sorobanServer] or [signatureExpirationLedger].
   ///
   /// Returns: JWT token that can be used to authenticate requests to protected services
+  ///
+  /// Throws:
+  /// - [ArgumentError] before the first request if a login with signers has none of the three
   Future<String> jwtToken(
     String clientAccountId,
     List<KeyPair> signers, {
@@ -424,6 +435,18 @@ class WebAuthForContracts {
     // Validate client account ID is a contract address
     if (!clientAccountId.startsWith('C')) {
       throw ArgumentError('Client account must be a contract address (C...)');
+    }
+
+    if (signers.isNotEmpty &&
+        signatureExpirationLedger == null &&
+        sorobanServer == null &&
+        sorobanRpcUrl == null) {
+      throw ArgumentError(
+        'A login with signers needs an expiration ledger, and there is no '
+        "Soroban RPC server for the network '${_network.networkPassphrase}' to "
+        'read the latest ledger from. Set sorobanRpcUrl or sorobanServer, or '
+        'pass signatureExpirationLedger to jwtToken.',
+      );
     }
 
     // Use server home domain as default if not provided
@@ -483,15 +506,12 @@ class WebAuthForContracts {
       clientDomainAccountId: clientDomainAccountId,
     );
 
-    // Auto-fill signatureExpirationLedger if not provided and signers are present
+    // The network refuses an expired entry, also an unsigned one.
     int? effectiveExpirationLedger = signatureExpirationLedger;
-    if (signers.isNotEmpty && effectiveExpirationLedger == null) {
-      final sorobanServer = this.sorobanServer ?? SorobanServer(sorobanRpcUrl!);
-      final latestLedgerResponse = await sorobanServer.getLatestLedger();
-      if (latestLedgerResponse.sequence == null) {
-        throw Exception('Failed to get current ledger from Soroban RPC');
-      }
-      effectiveExpirationLedger = latestLedgerResponse.sequence! + 10;
+    if (effectiveExpirationLedger == null &&
+        (signers.isNotEmpty ||
+            _clientEntryLacksLedger(authEntries, clientAccountId))) {
+      effectiveExpirationLedger = await _nearFutureLedger();
     }
 
     // Sign the authorization entries
@@ -888,6 +908,33 @@ class WebAuthForContracts {
   // ============================================================================
   // PRIVATE HELPER METHODS
   // ============================================================================
+
+  /// Whether the server left the expiration ledger of the client entry at 0.
+  bool _clientEntryLacksLedger(
+    List<SorobanAuthorizationEntry> authEntries,
+    String clientAccountId,
+  ) => authEntries.any((entry) {
+    final credentials = entry.credentials.innerAddressCredentials;
+    return credentials != null &&
+        credentials.signatureExpirationLedger == 0 &&
+        _addressToString(credentials.address) == clientAccountId;
+  });
+
+  /// Returns the current ledger + 10 (approximately 50-60 seconds), or null if
+  /// there is no RPC server to ask.
+  Future<int?> _nearFutureLedger() async {
+    final rpcUrl = sorobanRpcUrl;
+    final server =
+        sorobanServer ?? (rpcUrl == null ? null : SorobanServer(rpcUrl));
+    if (server == null) {
+      return null;
+    }
+    final latestLedgerResponse = await server.getLatestLedger();
+    if (latestLedgerResponse.sequence == null) {
+      throw Exception('Failed to get current ledger from Soroban RPC');
+    }
+    return latestLedgerResponse.sequence! + 10;
+  }
 
   /// Decodes authorization entries from base64 XDR.
   List<SorobanAuthorizationEntry> decodeAuthorizationEntries(String base64Xdr) {
