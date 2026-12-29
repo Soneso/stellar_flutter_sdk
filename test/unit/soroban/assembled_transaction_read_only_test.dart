@@ -497,6 +497,30 @@ void main() {
       },
     );
 
+    test(
+      'sign(force: true) after a failed simulation throws the refusal',
+      () async {
+        final rpc = SacRpcDouble(
+          rpcUrl: _rpcUrl,
+          answers: {
+            'simulate': rpcResult(
+              (_) => {'error': 'HostError: Error(Contract, #6)'},
+            ),
+          },
+        );
+        addTearDown(rpc.expectNoViolations);
+        final tx = await _client(rpc).buildInvokeMethodTx(name: 'decimals');
+        expect(
+          () => tx.sign(force: true),
+          _exception(
+            "This transaction was built by a read-only client for source account GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF, which has no keypair to sign with; build it from a client opened with the submitting account's keypair",
+          ),
+        );
+        expect(tx.signed, isNull);
+        expect(rpc.log, ['simulate']);
+      },
+    );
+
     test('sign(force: true) on a read call throws the refusal', () async {
       final rpc = SacRpcDouble(
         rpcUrl: _rpcUrl,

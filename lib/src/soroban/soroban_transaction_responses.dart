@@ -561,14 +561,7 @@ class GetTransactionResponse extends SorobanRpcResponse {
       return null;
     }
 
-    XdrTransactionMeta meta = XdrTransactionMeta.fromBase64EncodedXdrString(
-      resultMetaXdr!,
-    );
-
-    if (meta.v3 != null) {
-      return meta.v3!.sorobanMeta?.returnValue;
-    }
-    return meta.v4?.sorobanMeta?.returnValue;
+    return _returnValue(xdrTransactionMeta!);
   }
 
   String? _getBinHex() {
@@ -584,6 +577,11 @@ class GetTransactionResponse extends SorobanRpcResponse {
     return xdrVal?.bytes;
   }
 }
+
+/// The return value of the contract call that wrote [meta], or null when it
+/// holds none.
+XdrSCVal? _returnValue(XdrTransactionMeta meta) =>
+    meta.v3?.sorobanMeta?.returnValue ?? meta.v4?.sorobanMeta?.returnValue;
 
 /// Response from the getTransactions RPC method.
 ///
@@ -747,16 +745,12 @@ class GetTransactionsResponse extends SorobanRpcResponse {
 /// }
 /// ```
 ///
-/// Example - Extracting transaction metadata:
+/// Example - Reading the return value of a contract call:
 /// ```dart
 /// if (txInfo.status == TransactionInfo.STATUS_SUCCESS) {
-///   final meta = XdrTransactionMeta.fromBase64EncodedXdrString(txInfo.resultMetaXdr);
-///
-///   // Access Soroban-specific metadata
-///   if (meta.v3?.sorobanMeta != null) {
-///     final sorobanMeta = meta.v3!.sorobanMeta!;
-///     final returnValue = sorobanMeta.returnValue;
-///     print('Contract returned: $returnValue');
+///   final returnValue = txInfo.getResultValue();
+///   if (returnValue != null) {
+///     print('Contract returned: ${returnValue.toBase64EncodedXdrString()}');
 ///   }
 /// }
 /// ```
@@ -867,7 +861,7 @@ class TransactionInfo {
       return null;
     }
 
-    return xdrTransactionMeta.v3?.sorobanMeta?.returnValue;
+    return _returnValue(xdrTransactionMeta);
   }
 }
 

@@ -260,6 +260,9 @@ class SorobanClient {
   /// Simulation failures observed during validation throw [SorobanSimulationException]
   /// with an event snapshot and the heuristic selection described by
   /// [SimulateTransactionResponse.reportedContractError].
+  ///
+  /// A transaction that the network included as failed throws an [Exception]
+  /// with its hash and its result XDR.
   static Future<SorobanClient> deploy({
     required DeployRequest deployRequest,
   }) async {
@@ -310,6 +313,7 @@ class SorobanClient {
       options: options,
     );
     final response = await tx.signAndSend();
+    _throwIfFailed(tx, response);
     final contractId = response.getCreatedContractId();
     if (contractId == null) {
       throw Exception("Could not get contract id for deployed contract");
@@ -352,6 +356,9 @@ class SorobanClient {
   /// Simulation failures observed during validation throw [SorobanSimulationException]
   /// with an event snapshot and the heuristic selection described by
   /// [SimulateTransactionResponse.reportedContractError].
+  ///
+  /// A transaction that the network included as failed throws an [Exception]
+  /// with its hash and its result XDR.
   static Future<SorobanClient> deployFromExternalRef({
     required DeployFromExternalRefRequest deployRequest,
   }) async {
@@ -438,6 +445,7 @@ class SorobanClient {
       options: options,
     );
     final response = await tx.signAndSend();
+    _throwIfFailed(tx, response);
     final contractId = response.getCreatedContractId();
     if (contractId == null) {
       throw Exception("Could not get contract id for deployed contract");
@@ -454,6 +462,9 @@ class SorobanClient {
   /// Simulation failures observed during validation throw [SorobanSimulationException]
   /// with an event snapshot and the heuristic selection described by
   /// [SimulateTransactionResponse.reportedContractError].
+  ///
+  /// A transaction that the network included as failed throws an [Exception]
+  /// with its hash and its result XDR.
   static Future<String> install({
     required InstallRequest installRequest,
     bool force = false,
@@ -492,11 +503,27 @@ class SorobanClient {
     }
 
     final response = await tx.signAndSend(force: force);
+    _throwIfFailed(tx, response);
     final wasmHash = response.getWasmId();
     if (wasmHash == null) {
       throw new Exception("Could not get wasm hash for installed contract");
     }
     return wasmHash;
+  }
+
+  /// Throws an [Exception] with the hash and the result XDR when [response]
+  /// says that the network included the transaction of [tx] as failed.
+  static void _throwIfFailed(
+    AssembledTransaction tx,
+    GetTransactionResponse response,
+  ) {
+    if (response.status == GetTransactionResponse.STATUS_FAILED) {
+      final network = tx.options.clientOptions.network;
+      final hash = Util.bytesToHex(tx.signed!.hash(network));
+      throw Exception(
+        "Transaction $hash failed with result: ${response.resultXdr}",
+      );
+    }
   }
 
   /// Invokes a contract method and returns the result.
@@ -879,8 +906,7 @@ class AssembledTransaction {
   TransactionBuilder? raw;
 
   /// The Transaction as it was built with `raw.build()` right before
-  /// simulation. Once this is set, modifying `raw` will have no effect unless
-  /// you call `tx.simulate()` again.
+  /// simulation. Once this is set, modifying `raw` has no effect.
   Transaction? tx;
 
   /// The response of the transaction simulation. This is set after the first call
@@ -995,6 +1021,9 @@ class AssembledTransaction {
   }
 
   /// Simulates the transaction and assembles the final transaction from the simulation result.
+  /// The new fee of [tx] is its fee, less the resource fee it already holds, plus
+  /// the resource fee of this simulation; after a simulation, a fee set at or
+  /// above the resource fee counts as the whole fee.
   /// To access the simulation response data call `getSimulationData()` after simulation.
   /// Failed invocation responses are retained until [getSimulationData] or
   /// signing observes them. A failed automatic restore simulation throws
@@ -1058,10 +1087,21 @@ class AssembledTransaction {
     }
     if (simulationResponse!.transactionData != null) {
       // success
+      // The inclusion fee depends on the resource fee of the data replaced below.
+      tx!.fee = _inclusionFee(tx!);
       tx!.sorobanTransactionData = simulationResponse!.transactionData!;
       tx!.addResourceFee(simulationResponse!.minResourceFee ?? 0);
       tx!.setSorobanAuth(simulationResponse!.sorobanAuth);
     }
+  }
+
+  /// The fee of [transaction] less the resource fee of the Soroban data it
+  /// carries when the fee covers it, otherwise the whole fee.
+  static int _inclusionFee(Transaction transaction) {
+    final fee = transaction.fee;
+    final resourceFee =
+        transaction.sorobanTransactionData?.resourceFee.int64.toInt() ?? 0;
+    return fee >= resourceFee ? fee - resourceFee : fee;
   }
 
   /// Sign the transaction with the private key of the `sourceAccountKeyPair` provided with the options previously.
@@ -1070,6 +1110,9 @@ class AssembledTransaction {
   /// If the transaction has not completed by then, it throws an exception. Otherwise, it returns the `GetTransactionResponse`.
   /// With [force] you can force signing and sending even if it is a read call. Default false.
   /// Returns the get transaction response received after sending and waiting for the transaction to complete.
+  ///
+  /// A failed simulation throws as in [sign], unless the transaction is already
+  /// signed.
   ///
   /// On a read-only transaction this throws the refusal of
   /// [AssembledTransactionOptions.readOnly], also with [force]; a signed
@@ -1181,6 +1224,10 @@ class AssembledTransaction {
   /// If you did not previously provide one that has a private key, you need to include one now.
   /// With [force] you can force signing and sending even if it is a read call. Default false.
   ///
+  /// A failed simulation throws the [SorobanSimulationException] of
+  /// [getSimulationData]. With [force] it throws only when [tx] holds no Soroban
+  /// data, which an earlier simulation may have set.
+  ///
   /// On a read-only transaction this throws the refusal of
   /// [AssembledTransactionOptions.readOnly].
   void sign({KeyPair? sourceAccountKeyPair = null, bool force = false}) {
@@ -1203,6 +1250,12 @@ class AssembledTransaction {
       throw Exception(
         'Source account keypair has no private key, but needed for signing.',
       );
+    }
+    // With the data of an earlier simulation the network can still accept the
+    // transaction.
+    if (tx!.sorobanTransactionData == null && _simulationFailed) {
+      // Throws the exception of the failed simulation.
+      getSimulationData();
     }
 
     // Every unsigned account that needsNonInvokerSigningBy() reports blocks,
@@ -1746,6 +1799,9 @@ class AssembledTransaction {
   /// 3. Send the signed transaction to the network.
   /// 4. Await and return the response from the network.
   ///
+  /// The transaction offers the fee of the method options plus the resource fee
+  /// of its own simulation.
+  ///
   /// Preconditions:
   /// - A `sourceAccountKeyPair` with private key must be provided during the Client initialization.
   /// - On a read-only transaction this throws the refusal of
@@ -1760,7 +1816,6 @@ class AssembledTransaction {
     final restoreTx = await _buildFootprintRestoreTransaction(
       options,
       restorePreamble.transactionData,
-      restorePreamble.minResourceFee,
     );
     return await restoreTx.signAndSend();
   }
@@ -1777,9 +1832,7 @@ class AssembledTransaction {
     if (simulationResponse == null) {
       throw Exception("Transaction has not yet been simulated");
     }
-    if (simulationResponse!.error != null ||
-        simulationResponse!.resultError != null ||
-        simulationResponse!.transactionData == null) {
+    if (_simulationFailed || simulationResponse!.transactionData == null) {
       final response = simulationResponse!;
       final resultError = response.resultError;
       final rpcError = response.error;
@@ -1821,10 +1874,20 @@ class AssembledTransaction {
     return _simulationResult!;
   }
 
+  /// Whether the last simulation ended with an RPC error, with an error of the
+  /// contract, or with neither transaction data nor a restore preamble.
+  bool get _simulationFailed {
+    final response = simulationResponse;
+    return response != null &&
+        (response.error != null ||
+            response.resultError != null ||
+            (response.transactionData == null &&
+                response.restorePreamble == null));
+  }
+
   static Future<AssembledTransaction> _buildFootprintRestoreTransaction(
     AssembledTransactionOptions options,
     XdrSorobanTransactionData transactionData,
-    int fee,
   ) async {
     final restoreTx = AssembledTransaction._(options);
     final restoreOp = (RestoreFootprintOperationBuilder()).build();
@@ -1838,10 +1901,15 @@ class AssembledTransaction {
     preconditions.timeBounds = timeBounds;
     restoreTx.raw = TransactionBuilder(sourceAccount)
         .addOperation(restoreOp)
-        .setMaxOperationFee(fee)
+        .setMaxOperationFee(options.methodOptions.fee)
         .addPreconditions(preconditions);
     restoreTx.tx = restoreTx.raw!.build();
-    restoreTx.tx!.sorobanTransactionData = transactionData;
+    // The fee holds no resource fee yet, so the data carries none either.
+    restoreTx.tx!.sorobanTransactionData = XdrSorobanTransactionData(
+      transactionData.ext,
+      transactionData.resources,
+      XdrInt64(BigInt.zero),
+    );
     await restoreTx.simulate(restore: false);
     return restoreTx;
   }
