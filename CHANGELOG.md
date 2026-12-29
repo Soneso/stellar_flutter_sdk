@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SorobanClient.install`, `deploy` and `deployFromExternalRef` name the hash and the result XDR of a transaction that failed on the network. In 3.15.0, the error said only that the wasm hash or the contract ID was missing.
 - A contract call with `force: true` throws `SorobanSimulationException` with the reason when its simulation fails. In 3.15.0, the SDK sent the call anyway, and the error did not name the reason.
 - `getResultValue()` returns the return value of a contract call also for the transactions of `SorobanServer.getTransactions`. In 3.15.0, it was null there.
+- `toXdrJson()` also writes the largest u128 and u256 values that you create with `XdrSCVal.forU128BigInt` and `forU256BigInt`. In 3.15.0, it threw a `FormatException` for a u128 from 2^127 and a u256 from 2^255. The XDR itself stays the same.
 - Canceling the subscription of a Horizon stream closes its connection. In 3.15.0, the connection stayed open until Horizon ended it.
 - `TooManyRequestsException.retryAfter` is null when the server names a date in place of seconds. In 3.15.0, the request threw a `FormatException`.
 - Local times such as `DateTime.now()` go to an anchor in UTC, as `expireAfter` in a SEP-38 quote and as `noOlderThan` in the transaction lists of SEP-6 and SEP-24. In 3.15.0, they went out without a time zone, and an anchor could refuse the request or read another moment from them.

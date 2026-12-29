@@ -4,12 +4,18 @@
 // 64-bit-and-wider integer, the map key rules including the sentinel
 // design, both map fallback triggers, null-payload handling for every arm
 // that can carry one, and totality for ill-formed payloads that only
-// direct construction (never decode()) can produce.
+// direct construction (never decode()) can produce. The 128-bit and 256-bit
+// group also pins the parts, XDR bytes, XDR-JSON and TxRep of the values the
+// BigInt factories build.
 
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+
+String _xdrHex(XdrSCVal val) =>
+    Util.bytesToHex(base64Decode(val.toBase64EncodedXdrString()));
 
 void main() {
   group('scalars', () {
@@ -120,6 +126,159 @@ void main() {
         BigInt.parse(
           '-57896044618658097711785492504343953926634992332820282019728792003956564819968',
         ),
+      );
+    });
+
+    void expectRenderings(
+      XdrSCVal val, {
+      required String arm,
+      required BigInt value,
+      required String xdrHex,
+    }) {
+      expect(val.toXdrJsonValue(), {arm: '$value'});
+      expect(val.toXdrJson(), '{"$arm":"$value"}');
+      expect(_xdrHex(val), xdrHex);
+      expect(_xdrHex(XdrSCVal.fromXdrJson(val.toXdrJson())), xdrHex);
+      expect(val.toNative(), value);
+    }
+
+    final u128Cases = [
+      (
+        name: '2^128-1',
+        value: BigInt.two.pow(128) - BigInt.one,
+        hi: BigInt.two.pow(64) - BigInt.one,
+        xdrHex: '00000009ffffffffffffffffffffffffffffffff',
+      ),
+      (
+        name: '2^127',
+        value: BigInt.two.pow(127),
+        hi: BigInt.two.pow(63),
+        xdrHex: '0000000980000000000000000000000000000000',
+      ),
+      (
+        name: '2^127-1',
+        value: BigInt.two.pow(127) - BigInt.one,
+        hi: BigInt.two.pow(63) - BigInt.one,
+        xdrHex: '000000097fffffffffffffffffffffffffffffff',
+      ),
+      (
+        name: 'zero',
+        value: BigInt.zero,
+        hi: BigInt.zero,
+        xdrHex: '0000000900000000000000000000000000000000',
+      ),
+    ];
+    for (final c in u128Cases) {
+      test('forU128BigInt builds ${c.name} with an unsigned highest part', () {
+        final val = XdrSCVal.forU128BigInt(c.value);
+        expectRenderings(val, arm: 'u128', value: c.value, xdrHex: c.xdrHex);
+        expect(val.u128!.hi.uint64, c.hi);
+      });
+    }
+
+    final u256Cases = [
+      (
+        name: '2^256-1',
+        value: BigInt.two.pow(256) - BigInt.one,
+        hiHi: BigInt.two.pow(64) - BigInt.one,
+        xdrHex:
+            '0000000bffffffffffffffffffffffffffffffff'
+            'ffffffffffffffffffffffffffffffff',
+      ),
+      (
+        name: '2^255',
+        value: BigInt.two.pow(255),
+        hiHi: BigInt.two.pow(63),
+        xdrHex:
+            '0000000b80000000000000000000000000000000'
+            '00000000000000000000000000000000',
+      ),
+      (
+        name: '2^255-1',
+        value: BigInt.two.pow(255) - BigInt.one,
+        hiHi: BigInt.two.pow(63) - BigInt.one,
+        xdrHex:
+            '0000000b7fffffffffffffffffffffffffffffff'
+            'ffffffffffffffffffffffffffffffff',
+      ),
+      (
+        name: 'zero',
+        value: BigInt.zero,
+        hiHi: BigInt.zero,
+        xdrHex:
+            '0000000b00000000000000000000000000000000'
+            '00000000000000000000000000000000',
+      ),
+    ];
+    for (final c in u256Cases) {
+      test('forU256BigInt builds ${c.name} with an unsigned highest part', () {
+        final val = XdrSCVal.forU256BigInt(c.value);
+        expectRenderings(val, arm: 'u256', value: c.value, xdrHex: c.xdrHex);
+        expect(val.u256!.hiHi.uint64, c.hiHi);
+      });
+    }
+
+    test('the TxRep of the largest u128 shows both parts unsigned', () {
+      final lines = <String>[];
+      XdrSCVal.forU128BigInt(
+        BigInt.two.pow(128) - BigInt.one,
+      ).toTxRep('val', lines);
+      expect(lines, [
+        'val.type: SCV_U128',
+        'val.u128.hi: 18446744073709551615',
+        'val.u128.lo: 18446744073709551615',
+      ]);
+    });
+
+    test('forU128BigInt wraps a value outside the range modulo 2^128', () {
+      final negative = XdrSCVal.forU128BigInt(-BigInt.one);
+      expect(_xdrHex(negative), '00000009ffffffffffffffffffffffffffffffff');
+      expect(negative.toNative(), BigInt.two.pow(128) - BigInt.one);
+
+      final tooLarge = XdrSCVal.forU128BigInt(BigInt.two.pow(128));
+      expect(_xdrHex(tooLarge), '0000000900000000000000000000000000000000');
+      expect(tooLarge.toNative(), BigInt.zero);
+    });
+
+    test('forU256BigInt wraps a value outside the range modulo 2^256', () {
+      final negative = XdrSCVal.forU256BigInt(-BigInt.one);
+      expect(
+        _xdrHex(negative),
+        '0000000bffffffffffffffffffffffffffffffff'
+        'ffffffffffffffffffffffffffffffff',
+      );
+      expect(negative.toNative(), BigInt.two.pow(256) - BigInt.one);
+
+      final tooLarge = XdrSCVal.forU256BigInt(BigInt.two.pow(256));
+      expect(
+        _xdrHex(tooLarge),
+        '0000000b00000000000000000000000000000000'
+        '00000000000000000000000000000000',
+      );
+      expect(tooLarge.toNative(), BigInt.zero);
+    });
+
+    test('forI128BigInt builds -1 with a signed highest part', () {
+      final val = XdrSCVal.forI128BigInt(-BigInt.one);
+      expect(val.i128!.hi.int64, -BigInt.one);
+      expectRenderings(
+        val,
+        arm: 'i128',
+        value: -BigInt.one,
+        xdrHex: '0000000affffffffffffffffffffffffffffffff',
+      );
+    });
+
+    test('forI256BigInt builds -1 with a signed highest part', () {
+      final val = XdrSCVal.forI256BigInt(-BigInt.one);
+      expect(val.i256!.hiHi.int64, -BigInt.one);
+      expectRenderings(
+        val,
+        arm: 'i256',
+        value: -BigInt.one,
+        xdrHex:
+            '0000000cffffffffffffffffffffffffffffffff'
+            'ffffffffffffffffffffffffffffffff',
       );
     });
   });
