@@ -199,6 +199,32 @@ void main() {
         expect(uri.queryParameters['existing'], equals('value'));
         expect(uri.queryParameters['limit'], equals('10'));
       });
+
+      for (final (server, account) in [
+        ('https://host.example', 'https://host.example/accounts'),
+        ('https://host.example/v1/', 'https://host.example/v1/accounts'),
+        ('https://host.example/v1//', 'https://host.example/v1//accounts'),
+        ('https://host.example//v1', 'https://host.example/v1/accounts'),
+        ('https://host.example/v1//a', 'https://host.example/v1//a/accounts'),
+        (
+          'https://host.example/%40/%2F',
+          'https://host.example/%40/%2F/accounts',
+        ),
+        ('https://host.example/%FF', 'https://host.example/%FF/accounts'),
+        // A web app can name a server relative to its own page.
+        ('', 'accounts'),
+        ('horizon/', 'horizon/accounts'),
+      ]) {
+        test('appends encoded segments to the server URL "$server"', () {
+          final builder = AccountsRequestBuilder(mockClient, Uri.parse(server))
+            ..setSegments(['accounts', 'G', 'data', 'a/b c%20?@:']);
+
+          expect(
+            '${builder.buildUri()}',
+            '$account/G/data/a%2Fb%20c%2520%3F@:',
+          );
+        });
+      }
     });
 
     group('encodeAsset', () {
@@ -367,6 +393,38 @@ void main() {
   });
 
   group('ResponseHandler', () {
+    for (final (name, headers, limits) in [
+      (
+        'reads the rate limit headers',
+        {
+          'x-ratelimit-limit': '3600',
+          'x-ratelimit-remaining': '3599',
+          'x-ratelimit-reset': '42',
+        },
+        (3600, 3599, 42),
+      ),
+      (
+        'leaves the rate limit null without the headers',
+        <String, String>{},
+        (null, null, null),
+      ),
+    ]) {
+      test(name, () {
+        final response =
+            ResponseHandler<AccountDataResponse>(
+              TypeToken<AccountDataResponse>(),
+            ).handleResponse(
+              http.Response('{"value": "YQ=="}', 200, headers: headers),
+            );
+
+        expect((
+          response.rateLimitLimit,
+          response.rateLimitRemaining,
+          response.rateLimitReset,
+        ), limits);
+      });
+    }
+
     test('throws TooManyRequestsException on 429 status', () {
       final handler = ResponseHandler<AccountResponse>(
         TypeToken<AccountResponse>(),
