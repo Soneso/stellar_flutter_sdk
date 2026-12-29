@@ -396,13 +396,19 @@ abstract class RequestBuilder {
   /// Constructs the complete URI for the API request.
   ///
   /// Combines the base server URI with path segments and query parameters.
+  /// The segments go below the path of the server URI, whose encoding stays as
+  /// it is. A slash at the end of that path makes no empty segment.
   /// Returns the fully constructed URI ready for HTTP execution.
   Uri buildUri() {
     Uri build = uriBuilder;
 
     if (_segments.length > 0) {
+      // As text, because pathSegments decodes. One slash at each end goes, which
+      // at the start also drops the extra slash of a path like //v1.
+      final serverPath = build.path.replaceAll(RegExp(r'^/|/$'), '');
+      final endpointPath = Uri(pathSegments: _segments).path;
       build = build.replace(
-        pathSegments: [...build.pathSegments, ..._segments],
+        path: serverPath.isEmpty ? endpointPath : '$serverPath/$endpointPath',
       );
     }
     if (queryParameters.length > 0) {

@@ -71,13 +71,13 @@ double? convertDouble(var src) {
 /// Rate limit information is populated from HTTP headers:
 /// - rateLimitLimit: Total number of requests allowed per time window
 /// - rateLimitRemaining: Number of requests remaining in current window
-/// - rateLimitReset: Timestamp when the rate limit window resets
+/// - rateLimitReset: Seconds until the rate limit window resets
 ///
 /// Example:
 /// ```dart
 /// var account = await sdk.accounts.account(accountId);
 /// print('Rate limit remaining: ${account.rateLimitRemaining}');
-/// print('Rate limit resets at: ${account.rateLimitReset}');
+/// print('Rate limit resets in ${account.rateLimitReset} seconds');
 /// ```
 ///
 /// See also:
@@ -90,7 +90,7 @@ abstract class Response {
   /// Number of requests remaining in the current rate limit window.
   int? rateLimitRemaining;
 
-  /// Unix timestamp when the rate limit window will reset.
+  /// Seconds until the rate limit window resets.
   int? rateLimitReset;
 
   /// Populates rate limit fields from HTTP response headers.
@@ -99,16 +99,18 @@ abstract class Response {
   /// information from Horizon's response headers.
   ///
   /// Parameters:
-  /// - headers: HTTP response headers from the Horizon server
+  /// - headers: HTTP response headers from the Horizon server, with names in
+  ///   any letter case
   void setHeaders(Map<String, String> headers) {
-    if (headers["X-Ratelimit-Limit"] != null) {
-      this.rateLimitLimit = int.tryParse(headers["X-Ratelimit-Limit"]!);
-    }
-    if (headers["X-Ratelimit-Remaining"] != null) {
-      this.rateLimitRemaining = int.tryParse(headers["X-Ratelimit-Remaining"]!);
-    }
-    if (headers["X-Ratelimit-Reset"] != null) {
-      this.rateLimitReset = int.tryParse(headers["X-Ratelimit-Reset"]!);
+    for (final MapEntry(key: name, :value) in headers.entries) {
+      switch (name.toLowerCase()) {
+        case "x-ratelimit-limit":
+          this.rateLimitLimit = int.tryParse(value);
+        case "x-ratelimit-remaining":
+          this.rateLimitRemaining = int.tryParse(value);
+        case "x-ratelimit-reset":
+          this.rateLimitReset = int.tryParse(value);
+      }
     }
   }
 }

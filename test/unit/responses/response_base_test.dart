@@ -1067,12 +1067,14 @@ void main() {
       final headers = {
         'x-ratelimit-limit': '100',
         'X-RATELIMIT-REMAINING': '99',
+        'X-RateLimit-Reset': '42',
       };
 
       response.setHeaders(headers);
 
-      expect(response.rateLimitLimit, isNull);
-      expect(response.rateLimitRemaining, isNull);
+      expect(response.rateLimitLimit, equals(100));
+      expect(response.rateLimitRemaining, equals(99));
+      expect(response.rateLimitReset, equals(42));
     });
 
     test(
