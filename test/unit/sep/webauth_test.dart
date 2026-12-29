@@ -6,6 +6,9 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:math';
 
+import '../expectations.dart';
+import '../recording_client.dart';
+
 Uint8List _generateNonce() {
   final random = Random.secure();
   final nonce = Uint8List(48);
@@ -983,6 +986,83 @@ void main() {
         );
       });
     });
+
+    group('jwtToken', () {
+      const getChallenge = 'GET https://example.com/auth';
+      const postChallenge = 'POST https://example.com/auth';
+      const clientDomain = 'client.example.com';
+      const clientToml = 'GET https://$clientDomain/.well-known/stellar.toml';
+
+      late RecordingClient client;
+
+      setUp(() {
+        client = RecordingClient();
+        client.answer(
+          getChallenge,
+          json.encode({'transaction': buildValidChallenge()}),
+        );
+        webAuth.httpClient = client;
+      });
+
+      Future<String> neverSign(String transactionXdr) =>
+          fail('The delegate must not be asked for a signature.');
+
+      test('returns the token without a client domain', () async {
+        client.answer(postChallenge, '{"token": "sep10-token"}');
+
+        final token = await webAuth.jwtToken(clientKeyPair.accountId, [
+          clientKeyPair,
+        ]);
+
+        expect(token, 'sep10-token');
+        expect(client.endpoints, [getChallenge, postChallenge]);
+        final [challengeRequest, tokenRequest] = client.requests;
+        expect(challengeRequest.url.queryParameters, {
+          'account': clientKeyPair.accountId,
+        });
+        expect(
+          tokenRequest.headers['Content-Type'],
+          startsWith('application/json'),
+        );
+        final body = json.decode(tokenRequest.body) as Map<String, dynamic>;
+        expect(body.keys, ['transaction']);
+        expectSignedBy(
+          AbstractTransaction.fromEnvelopeXdrString(body['transaction']),
+          [serverKeyPair, clientKeyPair],
+        );
+      });
+
+      test('refuses a signing delegate without a client domain', () async {
+        await expectLater(
+          webAuth.jwtToken(clientKeyPair.accountId, [
+            clientKeyPair,
+          ], clientDomainSigningDelegate: neverSign),
+          throwsA(isA<MissingClientDomainException>()),
+        );
+        expect(client.endpoints, [getChallenge]);
+      });
+
+      test('refuses a client domain that publishes no signing key', () async {
+        client.answer(clientToml, 'VERSION="2.0.0"');
+
+        await expectLater(
+          webAuth.jwtToken(
+            clientKeyPair.accountId,
+            [clientKeyPair],
+            clientDomain: clientDomain,
+            clientDomainSigningDelegate: neverSign,
+          ),
+          throwsA(
+            isA<NoClientDomainSigningKeyFoundException>().having(
+              (e) => e.domain,
+              'domain',
+              clientDomain,
+            ),
+          ),
+        );
+        expect(client.endpoints, [getChallenge, clientToml]);
+      });
+    });
   });
 
   group('WebAuth - Transaction Signing', () {
@@ -1420,28 +1500,6 @@ SIGNING_KEY="${serverKeyPair.accountId}"
           ], clientDomain: 'client.example.com'),
           throwsA(isA<MissingClientDomainSigningKeyException>()),
         );
-      },
-    );
-
-    test(
-      'jwtToken does not throw MissingClientDomainSigningKeyException when clientDomain is null',
-      () async {
-        final serverKeyPair = KeyPair.random();
-        final clientKeyPair = KeyPair.random();
-
-        final webAuth = WebAuth(
-          'https://example.com/auth',
-          Network.TESTNET,
-          serverKeyPair.accountId,
-          'example.com',
-        );
-
-        try {
-          await webAuth.jwtToken(clientKeyPair.accountId, [clientKeyPair]);
-          // If it somehow succeeds (unlikely without a real server), that is fine
-        } catch (e) {
-          expect(e, isNot(isA<MissingClientDomainSigningKeyException>()));
-        }
       },
     );
   });

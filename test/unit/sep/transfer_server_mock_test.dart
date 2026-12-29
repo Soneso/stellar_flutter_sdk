@@ -130,6 +130,9 @@ void main() {
 
         expect(response.transactionsInfo, isNotNull);
         expect(response.transactionsInfo!.enabled, true);
+        expect(response.transactionsInfo!.authenticationRequired, true);
+        expect(response.transactionInfo!.enabled, true);
+        expect(response.transactionInfo!.authenticationRequired, true);
 
         expect(response.featureFlags, isNotNull);
         expect(response.featureFlags!.accountCreation, true);
@@ -167,6 +170,82 @@ void main() {
       );
 
       await service.info();
+    });
+
+    test('parse withdrawal types and exchange assets', () async {
+      final withdrawAsset = {
+        'authentication_required': true,
+        'types': {
+          'bank_account': {
+            'fields': {
+              'country_code': {
+                'description': 'The country of the bank',
+                'choices': ['USA', 'PRI'],
+              },
+            },
+          },
+          'cash': {
+            'fields': {
+              'dest': {'description': 'Your email address', 'optional': true},
+            },
+          },
+        },
+      };
+      final mockClient = MockClient((request) async {
+        expect(request.method, 'GET');
+        expect(request.url.toString(), 'https://api.example.com/info');
+
+        return http.Response(
+          json.encode({
+            'deposit-exchange': {
+              'USD': {
+                'authentication_required': true,
+                'fields': {
+                  'email_address': {
+                    'description': 'Your email address',
+                    'optional': true,
+                  },
+                  'type': {
+                    'description': 'Type of deposit',
+                    'choices': ['SEPA', 'SWIFT', 'cash'],
+                  },
+                },
+              },
+            },
+            'withdraw': {
+              'USD': {...withdrawAsset, 'enabled': true},
+            },
+            'withdraw-exchange': {'USD': withdrawAsset},
+          }),
+          200,
+        );
+      });
+
+      final service = TransferServerService(
+        'https://api.example.com',
+        httpClient: mockClient,
+      );
+
+      final response = await service.info();
+
+      final withdraw = response.withdrawAssets!['USD']!;
+      final withdrawExchange = response.withdrawExchangeAssets!['USD']!;
+      expect(withdraw.enabled, true);
+      expect(withdrawExchange.enabled, false);
+      expect(withdrawExchange.authenticationRequired, true);
+      for (final types in [withdraw.types!, withdrawExchange.types!]) {
+        expect(types.keys, ['bank_account', 'cash']);
+        expect(types['bank_account']!['country_code']!.choices, ['USA', 'PRI']);
+        expect(types['cash']!['dest']!.optional, true);
+      }
+      final depositExchange = response.depositExchangeAssets!['USD']!;
+      expect(depositExchange.enabled, false);
+      expect(depositExchange.authenticationRequired, true);
+      final fields = depositExchange.fields!;
+      expect(fields.keys, ['email_address', 'type']);
+      expect(fields['email_address']!.description, 'Your email address');
+      expect(fields['email_address']!.optional, true);
+      expect(fields['type']!.choices, ['SEPA', 'SWIFT', 'cash']);
     });
   });
 
@@ -621,6 +700,70 @@ void main() {
       expect(tx.to, 'bank-account-456');
     });
 
+    test('get refunded transaction', () async {
+      final mockClient = MockClient((request) async {
+        expect(request.method, 'GET');
+        expect(
+          request.url.toString(),
+          'https://api.example.com/transactions'
+          '?asset_code=USD&account=GXXXXXXX',
+        );
+
+        return http.Response(
+          json.encode({
+            'transactions': [
+              {
+                'id': 'refund-001',
+                'kind': 'withdrawal-exchange',
+                'status': 'refunded',
+                'amount_fee': '0.1',
+                'amount_fee_asset': 'stellar:USDC:GXXXXXXX',
+                'refunds': {
+                  'amount_refunded': '10',
+                  'amount_fee': '5',
+                  'payments': [
+                    {
+                      'id': 'stellar-tx-hash',
+                      'id_type': 'stellar',
+                      'amount': '7',
+                      'fee': '3',
+                    },
+                    {
+                      'id': '104201',
+                      'id_type': 'external',
+                      'amount': '3',
+                      'fee': '2',
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          200,
+        );
+      });
+
+      final service = TransferServerService(
+        'https://api.example.com',
+        httpClient: mockClient,
+      );
+
+      final response = await service.transactions(
+        AnchorTransactionsRequest(assetCode: 'USD', account: 'GXXXXXXX'),
+      );
+
+      final tx = response.transactions.single;
+      expect(tx.kind, 'withdrawal-exchange');
+      expect(tx.amountFeeAsset, 'stellar:USDC:GXXXXXXX');
+      final refunds = tx.refunds!;
+      expect(refunds.amountRefunded, '10');
+      expect(refunds.amountFee, '5');
+      expect(refunds.payments.map((p) => (p.id, p.idType, p.amount, p.fee)), [
+        ('stellar-tx-hash', 'stellar', '7', '3'),
+        ('104201', 'external', '3', '2'),
+      ]);
+    });
+
     test('get transactions with no_older_than filter', () async {
       final mockClient = MockClient((request) async {
         expect(request.url.path, endsWith('/transactions'));
@@ -1056,6 +1199,42 @@ void main() {
       expect(
         () => service.deposit(request),
         throwsA(isA<CustomerInformationNeededException>()),
+      );
+    });
+
+    test('handle 403 error of a withdrawal without customer info', () async {
+      final mockClient = MockClient((request) async {
+        expect(request.url.path, endsWith('/withdraw'));
+
+        return http.Response(
+          json.encode({
+            'type': 'non_interactive_customer_info_needed',
+            'fields': ['family_name', 'tax_id'],
+          }),
+          403,
+        );
+      });
+
+      final service = TransferServerService(
+        'https://api.example.com',
+        httpClient: mockClient,
+      );
+
+      final request = WithdrawRequest(
+        assetCode: 'USD',
+        type: 'bank_account',
+        jwt: 'test-jwt',
+      );
+
+      expect(
+        () => service.withdraw(request),
+        throwsA(
+          isA<CustomerInformationNeededException>().having(
+            (e) => e.response.fields,
+            'fields',
+            ['family_name', 'tax_id'],
+          ),
+        ),
       );
     });
 

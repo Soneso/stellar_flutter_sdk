@@ -54,14 +54,6 @@ const String _kV2PayloadSha256 =
 // Helpers
 // ---------------------------------------------------------------------------
 
-Uint8List _hexToBytes(String hex) {
-  final result = Uint8List(hex.length ~/ 2);
-  for (var i = 0; i < result.length; i++) {
-    result[i] = int.parse(hex.substring(i * 2, i * 2 + 2), radix: 16);
-  }
-  return result;
-}
-
 String _bytesToHex(Uint8List bytes) {
   final sb = StringBuffer();
   for (final b in bytes) {

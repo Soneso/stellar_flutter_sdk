@@ -2,7 +2,8 @@
 // Use of this source code is governed by a license that can be
 // found in the LICENSE file.
 
-// Tests for Protocol 27 credential-arm support in WebAuthForContracts.
+// Tests for the challenge validation and the Protocol 27 credential-arm support
+// in WebAuthForContracts.
 //
 // Covers:
 // - _verifyServerSignature accepts ADDRESS, ADDRESS_V2, and ADDRESS_WITH_DELEGATES
@@ -14,8 +15,8 @@
 // - Source-account credentials are passed through (not matched as a signing target)
 //   and never cause an error in the sign flow.
 // - validateChallenge recognises ADDRESS_V2 and ADDRESS_WITH_DELEGATES entries.
+// - validateChallenge refuses arguments that do not match the request.
 
-import 'dart:convert';
 import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
@@ -69,12 +70,15 @@ XdrSCVal _buildArgsMap({
   required String webAuthDomain,
   required String webAuthDomainAccount,
   required String nonce,
+  String? clientDomainAccount,
 }) {
   XdrSCMapEntry makeEntry(String key, String value) =>
       XdrSCMapEntry(XdrSCVal.forSymbol(key), XdrSCVal.forString(value));
 
   return XdrSCVal.forMap([
     makeEntry('account', account),
+    if (clientDomainAccount != null)
+      makeEntry('client_domain_account', clientDomainAccount),
     makeEntry('home_domain', homeDomain),
     makeEntry('nonce', nonce),
     makeEntry('web_auth_domain', webAuthDomain),
@@ -880,6 +884,127 @@ void main() {
           clientWithDelegates,
         ], clientContractId),
         returnsNormally,
+      );
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // validateChallenge, arguments that do not match the request
+  // ---------------------------------------------------------------------------
+  group('WebAuthForContracts - validateChallenge arguments', () {
+    final serverKeyPair = KeyPair.random();
+
+    XdrSCVal argsMap({
+      String account = _clientAccountId,
+      String homeDomain = _homeDomain,
+      String webAuthDomain = _webAuthDomain,
+      String nonce = _nonce,
+      String? clientDomainAccount,
+    }) => _buildArgsMap(
+      account: account,
+      homeDomain: homeDomain,
+      webAuthDomain: webAuthDomain,
+      webAuthDomainAccount: serverKeyPair.accountId,
+      nonce: nonce,
+      clientDomainAccount: clientDomainAccount,
+    );
+
+    /// Validates a challenge with [serverArgs] in the server entry and
+    /// [clientArgs], by default the same, in the client entry.
+    void validate(
+      XdrSCVal serverArgs, {
+      XdrSCVal? clientArgs,
+      String? clientDomainAccount,
+    }) {
+      SorobanCredentials credentials(Address address) =>
+          SorobanCredentials.forAddress(
+            address,
+            BigInt.one,
+            9999,
+            XdrSCVal.forVoid(),
+          );
+      WebAuthForContracts(
+        _authEndpoint,
+        _webAuthContractId,
+        serverKeyPair.accountId,
+        _homeDomain,
+        Network.TESTNET,
+      ).validateChallenge(
+        [
+          _buildSignedServerEntry(
+            serverKeyPair: serverKeyPair,
+            credentials: credentials(
+              Address.forAccountId(serverKeyPair.accountId),
+            ),
+            webAuthContractId: _webAuthContractId,
+            argsMap: serverArgs,
+            network: Network.TESTNET,
+            signatureExpirationLedger: 9999,
+          ),
+          _buildWebAuthEntry(
+            credentials: credentials(_contractAddress(_clientAccountId)),
+            webAuthContractId: _webAuthContractId,
+            argsMap: clientArgs ?? serverArgs,
+          ),
+        ],
+        _clientAccountId,
+        clientDomainAccountId: clientDomainAccount,
+      );
+    }
+
+    Matcher refusal<T extends ContractChallengeValidationException>(
+      String message,
+    ) => throwsA(isA<T>().having((e) => e.message, 'message', message));
+
+    test('accepts the arguments of the request', () {
+      expect(() => validate(argsMap()), returnsNormally);
+    });
+
+    test('refuses another account', () {
+      expect(
+        () => validate(argsMap(account: _webAuthContractId)),
+        refusal<ContractChallengeValidationErrorInvalidAccount>(
+          'Account argument does not match client account',
+        ),
+      );
+    });
+
+    test('refuses another home domain', () {
+      expect(
+        () => validate(argsMap(homeDomain: 'other.example.com')),
+        refusal<ContractChallengeValidationErrorInvalidHomeDomain>(
+          'Home domain argument does not match expected home domain',
+        ),
+      );
+    });
+
+    test('refuses another web auth domain', () {
+      expect(
+        () => validate(argsMap(webAuthDomain: 'other.example.com')),
+        refusal<ContractChallengeValidationErrorInvalidWebAuthDomain>(
+          'Web auth domain argument does not match server domain',
+        ),
+      );
+    });
+
+    test('refuses a nonce that differs between the entries', () {
+      expect(
+        () => validate(argsMap(), clientArgs: argsMap(nonce: '43')),
+        refusal<ContractChallengeValidationErrorInvalidNonce>(
+          'Nonce is not consistent across authorization entries',
+        ),
+      );
+    });
+
+    test('refuses another client domain account', () {
+      expect(
+        () => validate(
+          argsMap(clientDomainAccount: KeyPair.random().accountId),
+          clientDomainAccount: KeyPair.random().accountId,
+        ),
+        refusal<ContractChallengeValidationErrorInvalidArgs>(
+          'Client domain account does not match expected value',
+        ),
       );
     });
   });

@@ -34,6 +34,25 @@ void main() {
       },
     );
 
+    test('XdrTransactionResult with an underfunded pool deposit', () {
+      final result = XdrTransactionResult.fromBase64EncodedXdrString(
+        'AAAAAAAAAGT/////AAAAAQAAAAAAAAAW/////AAAAAA=',
+      );
+
+      expect(result.feeCharged.int64, BigInt.from(100));
+      expect(result.result.discriminant, XdrTransactionResultCode.txFAILED);
+      final operation = result.result.results!.single;
+      expect(operation.discriminant, XdrOperationResultCode.opINNER);
+      expect(
+        operation.tr!.discriminant,
+        XdrOperationType.LIQUIDITY_POOL_DEPOSIT,
+      );
+      expect(
+        operation.tr!.liquidityPoolDepositResult!.discriminant,
+        XdrLiquidityPoolDepositResultCode.LIQUIDITY_POOL_DEPOSIT_UNDERFUNDED,
+      );
+    });
+
     test('XdrFeeBumpTransactionEnvelope with multiple signatures', () {
       var feeSource = XdrMuxedAccount(XdrCryptoKeyType.KEY_TYPE_ED25519);
       feeSource.ed25519 = XdrUint256(

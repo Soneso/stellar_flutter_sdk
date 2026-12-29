@@ -950,12 +950,15 @@ void main() {
 
     group('GetTransactionResponse decoding', () {
       test('parses events into TransactionEvents', () {
+        // Fee event of a getTransaction response recorded on testnet.
+        const feeEvent =
+            'AAAAAAAAAAAAAAAB15KLcsJwPM/q9+uf9O9NUEpVqLl5/JtFDqLIQrTRzmEAAAABAAAAAAAAAAIAAAAPAAAAA2ZlZQAAAAASAAAAAAAAAADte5nJrehJq/pu3qlV/bASRSOiJVXdNC+gQW/nxVNWuQAAAAoAAAAAAAAAAAAAAAAAWOuO';
         final response = GetTransactionResponse.fromJson({
           'result': {
             'status': GetTransactionResponse.STATUS_SUCCESS,
             'latestLedger': 100,
             'events': {
-              'transactionEventsXdr': ['tx1'],
+              'transactionEventsXdr': [feeEvent],
               'contractEventsXdr': [
                 ['ev1'],
               ],
@@ -964,15 +967,33 @@ void main() {
         });
 
         expect(response.events, isNotNull);
-        expect(response.events!.transactionEventsXdr, ['tx1']);
+        expect(response.events!.transactionEventsXdr, [feeEvent]);
         expect(response.events!.contractEventsXdr, [
           ['ev1'],
         ]);
+
+        final decoded = XdrTransactionEvent.fromBase64EncodedXdrString(
+          response.events!.transactionEventsXdr!.single,
+        );
+        expect(
+          decoded.stage,
+          XdrTransactionEventStage.TRANSACTION_EVENT_STAGE_BEFORE_ALL_TXS,
+        );
+        expect(
+          StrKey.encodeContractId(decoded.event.hash!.hash),
+          'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC',
+        );
+        final body = decoded.event.body.v0!;
+        expect(body.topics.first.sym, 'fee');
+        expect(
+          Address.fromXdrSCVal(body.topics.last).accountId,
+          'GDWXXGOJVXUETK72N3PKSVP5WAJEKI5CEVK52NBPUBAW7Z6FKNLLTQEA',
+        );
+        expect(body.data.toBigInt(), BigInt.from(5827470));
       });
 
       test('parses top-level diagnosticEventsXdr', () {
-        // DiagnosticEvent XDR from the recorded getTransaction response in
-        // test/integration/soroban_test.dart.
+        // Diagnostic events of a getTransaction response recorded on testnet.
         const fnReturnEvent =
             'AAAAAQAAAAAAAAAB3+uRtuHcrdavl7t8RV+X83R3Cn949pVzuZ9dW/hJznwAAAACAAAAAAAAAAIAAAAPAAAACWZuX3JldHVybgAAAAAAAA8AAAANY3JlYXRlX2VzY3JvdwAAAAAAAAE=';
         const coreMetricsEvent =
