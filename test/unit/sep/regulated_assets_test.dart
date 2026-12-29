@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/testing.dart';
 import 'package:http/http.dart' as http;
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+
 import 'dart:convert';
 
 import '../mock_horizon.dart';
@@ -367,6 +368,58 @@ approval_server="https://api.example.com/approve"
       expect(client.requests.single.url.query, isEmpty);
     });
 
+    test('hands on a refusal of Horizon other than 404', () async {
+      for (final status in [400, 500]) {
+        client.answer(
+          getAccount(issuer),
+          '{"status": $status}',
+          status: status,
+        );
+        await expectLater(
+          authorizationRequired(),
+          throwsA(
+            isA<ErrorResponse>()
+                .having((e) => e.code, 'code', status)
+                .having((e) => e.body, 'body', '{"status": $status}'),
+          ),
+        );
+      }
+    });
+
+    test('hands on the rate limit of Horizon', () async {
+      client.answerWith(
+        getAccount(issuer),
+        (_) async => http.Response('', 429, headers: {'retry-after': '7'}),
+      );
+      await expectLater(
+        authorizationRequired(),
+        throwsA(
+          isA<TooManyRequestsException>().having(
+            (e) => e.retryAfter,
+            'retryAfter',
+            7,
+          ),
+        ),
+      );
+    });
+
+    test('hands on a failed connection', () async {
+      client.answerWith(
+        getAccount(issuer),
+        (_) async => throw http.ClientException('Connection refused'),
+      );
+      await expectLater(
+        authorizationRequired(),
+        throwsA(
+          isA<http.ClientException>().having(
+            (e) => e.message,
+            'message',
+            'Connection refused',
+          ),
+        ),
+      );
+    });
+
     test(
       'RegulatedAsset has correct issuer ID for authorization check',
       () async {
@@ -697,6 +750,34 @@ approval_server="https://api.example.com/approve"
       expect(response, isA<PostTransactionRejected>());
       final rejected = response as PostTransactionRejected;
       expect(rejected.error, 'Invalid transaction format');
+    });
+
+    test('hands on a 400 without the error of a rejection', () async {
+      for (final body in [
+        '<html>Bad Request</html>',
+        '',
+        '["Invalid transaction format"]',
+        '"Invalid transaction format"',
+        'null',
+        '{"message": "Invalid transaction format"}',
+      ]) {
+        final service = RegulatedAssetsService(
+          StellarToml('NETWORK_PASSPHRASE="Test SDF Network ; September 2015"'),
+          httpClient: MockClient((_) async => http.Response(body, 400)),
+        );
+        await expectLater(
+          service.postTransaction(
+            'AAAAAgAAAAA...',
+            'https://api.example.com/approve',
+          ),
+          throwsA(
+            isA<UnknownPostTransactionResponse>()
+                .having((e) => e.code, 'code', 400)
+                .having((e) => e.body, 'body', body),
+          ),
+          reason: body,
+        );
+      }
     });
 
     test(

@@ -2,6 +2,7 @@ import 'package:http/http.dart' as http;
 import 'package:stellar_flutter_sdk/src/sep/0001/stellar_toml.dart';
 import 'package:stellar_flutter_sdk/src/util.dart';
 import '../../responses/response.dart';
+import '../shared/sep_error_body.dart';
 import 'dart:convert';
 
 /// Implements SEP-0038 v2.5.0 - Anchor RFQ (Request for Quote) API.
@@ -426,12 +427,15 @@ class SEP38QuoteService {
   }
 
   /// Parses error message from SEP-38 server response body.
+  ///
+  /// Returns [body] itself if it is no JSON object, and "none" if the object has
+  /// no `error`.
   String errorFromResponseBody(String body) {
-    Map<String, dynamic>? res = json.decode(body);
-    if (res != null && res["error"] != null) {
-      return res["error"];
+    Map<String, dynamic>? res = SepErrorBody.decode(body);
+    if (res == null) {
+      return body;
     }
-    return "none";
+    return res["error"] ?? "none";
   }
 }
 
@@ -996,7 +1000,7 @@ class Sep38BuyDeliveryMethod {
 /// Contains error message returned by the anchor. Subclasses provide specific
 /// exception types for different HTTP status codes.
 class SEP38ResponseException implements Exception {
-  /// Error message from the anchor.
+  /// Error message from the anchor, or the response body if it is no JSON object.
   String error;
 
   /// Creates a SEP38ResponseException from error message.

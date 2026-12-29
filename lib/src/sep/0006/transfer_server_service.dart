@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 import '../0001/stellar_toml.dart';
+import '../shared/sep_error_body.dart';
 import '../shared/sep_request_amount.dart';
 import 'dart:async';
 import '../../requests/request_builder.dart';
@@ -206,6 +207,8 @@ class TransferServerService {
   /// - [CustomerInformationNeededException] if additional KYC information is required
   /// - [CustomerInformationStatusException] if KYC status needs to be checked
   /// - [AuthenticationRequiredException] if authentication is missing or invalid
+  /// - [TooManyRequestsException] for status 429
+  /// - [ErrorResponse] with status and body for every other error answer
   Future<DepositResponse> deposit(DepositRequest request) async {
     Uri serverURI = Util.appendEndpointToUrl(
       _transferServiceAddress,
@@ -294,6 +297,8 @@ class TransferServerService {
   /// - [CustomerInformationNeededException] if additional KYC information is required
   /// - [CustomerInformationStatusException] if KYC status needs to be checked
   /// - [AuthenticationRequiredException] if authentication is missing or invalid
+  /// - [TooManyRequestsException] for status 429
+  /// - [ErrorResponse] with status and body for every other error answer
   Future<DepositResponse> depositExchange(
     DepositExchangeRequest request,
   ) async {
@@ -389,6 +394,8 @@ class TransferServerService {
   /// - [CustomerInformationNeededException] if additional KYC information is required
   /// - [CustomerInformationStatusException] if KYC status needs to be checked
   /// - [AuthenticationRequiredException] if authentication is missing or invalid
+  /// - [TooManyRequestsException] for status 429
+  /// - [ErrorResponse] with status and body for every other error answer
   Future<WithdrawResponse> withdraw(WithdrawRequest request) async {
     Uri serverURI = Util.appendEndpointToUrl(
       _transferServiceAddress,
@@ -482,6 +489,8 @@ class TransferServerService {
   /// - [CustomerInformationNeededException] if additional KYC information is required
   /// - [CustomerInformationStatusException] if KYC status needs to be checked
   /// - [AuthenticationRequiredException] if authentication is missing or invalid
+  /// - [TooManyRequestsException] for status 429
+  /// - [ErrorResponse] with status and body for every other error answer
   Future<WithdrawResponse> withdrawExchange(
     WithdrawExchangeRequest request,
   ) async {
@@ -566,7 +575,7 @@ class TransferServerService {
 
   /// Handles HTTP 403 Forbidden responses by parsing error type and throwing appropriate exception.
   _handleForbiddenResponse(ErrorResponse e) {
-    Map<String, dynamic>? res = json.decode(e.body);
+    Map<String, dynamic>? res = SepErrorBody.decode(e.body);
     if (res != null && res["type"] != null) {
       String type = res["type"];
       if ("non_interactive_customer_info_needed" == type) {
