@@ -18,7 +18,7 @@ void main() {
       expect(webAuth.sorobanRpcUrl, 'https://soroban-testnet.stellar.org');
     });
 
-    test('uses default Soroban RPC URL for PUBLIC', () {
+    test('has no default Soroban RPC URL for PUBLIC', () {
       final webAuth = WebAuthForContracts(
         'https://testanchor.stellar.org/auth',
         'CABC1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890ABCDE',
@@ -27,7 +27,7 @@ void main() {
         Network.PUBLIC,
       );
 
-      expect(webAuth.sorobanRpcUrl, 'https://soroban.stellar.org');
+      expect(webAuth.sorobanRpcUrl, isNull);
     });
 
     test('uses custom Soroban RPC URL when provided', () {
@@ -420,7 +420,19 @@ void main() {
         network,
       );
 
-      expect(webAuth.sorobanRpcUrl, 'https://soroban.stellar.org');
+      expect(webAuth.sorobanRpcUrl, isNull);
+    });
+
+    test('has no default Soroban RPC URL for a custom network', () {
+      final webAuth = WebAuthForContracts(
+        'https://custom.stellar.org/auth',
+        'CABC1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890ABCDE',
+        'GBSERVER1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ12345',
+        'custom.stellar.org',
+        Network('Custom Network Passphrase'),
+      );
+
+      expect(webAuth.sorobanRpcUrl, isNull);
     });
 
     test('handles custom network with provided Soroban RPC URL', () {
