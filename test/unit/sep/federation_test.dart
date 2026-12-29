@@ -421,6 +421,117 @@ void main() {
     });
   });
 
+  group('Federation - httpRequestHeaders', () {
+    const accountId =
+        'GBWMCCC3NHSKLAOJDBKKYW7SSH2PFTTNVFKWSGLWGDLEBKLOVP5JLBBP';
+    const txId =
+        'c1b368c00e9852351361e07cc58c54277e7a6366580044ab152b8db9cd8ec52a';
+    const federationServer = 'https://api.example.com/federation';
+    const headers = {'X-Test': 'value'};
+
+    late List<http.BaseRequest> requests;
+    late MockClient mockClient;
+
+    setUp(() {
+      requests = [];
+      mockClient = MockClient((request) async {
+        requests.add(request);
+        if (request.url.path == '/.well-known/stellar.toml') {
+          return http.Response('FEDERATION_SERVER="$federationServer"', 200);
+        }
+        return http.Response(json.encode({'account_id': accountId}), 200);
+      });
+    });
+
+    List<(String, String?)> hostsAndHeaders() => [
+      for (final request in requests)
+        (request.url.host, request.headers['X-Test']),
+    ];
+
+    test('resolveStellarAddress sends them to the domain and to the '
+        'federation server', () async {
+      await Federation.resolveStellarAddress(
+        'bob*example.com',
+        httpClient: mockClient,
+        httpRequestHeaders: headers,
+      );
+
+      expect(hostsAndHeaders(), [
+        ('example.com', 'value'),
+        ('api.example.com', 'value'),
+      ]);
+    });
+
+    test(
+      'resolveStellarAccountId sends them to the federation server',
+      () async {
+        await Federation.resolveStellarAccountId(
+          accountId,
+          federationServer,
+          httpClient: mockClient,
+          httpRequestHeaders: headers,
+        );
+
+        expect(hostsAndHeaders(), [('api.example.com', 'value')]);
+      },
+    );
+
+    test(
+      'resolveStellarTransactionId sends them to the federation server',
+      () async {
+        await Federation.resolveStellarTransactionId(
+          txId,
+          federationServer,
+          httpClient: mockClient,
+          httpRequestHeaders: headers,
+        );
+
+        expect(hostsAndHeaders(), [('api.example.com', 'value')]);
+      },
+    );
+
+    test('resolveForward sends them to the federation server', () async {
+      await Federation.resolveForward(
+        {'forward_type': 'bank_account'},
+        federationServer,
+        httpClient: mockClient,
+        httpRequestHeaders: headers,
+      );
+
+      expect(hostsAndHeaders(), [('api.example.com', 'value')]);
+    });
+
+    test('without them no request carries the header', () async {
+      await Federation.resolveStellarAddress(
+        'bob*example.com',
+        httpClient: mockClient,
+      );
+      await Federation.resolveStellarAccountId(
+        accountId,
+        federationServer,
+        httpClient: mockClient,
+      );
+      await Federation.resolveStellarTransactionId(
+        txId,
+        federationServer,
+        httpClient: mockClient,
+      );
+      await Federation.resolveForward(
+        {'forward_type': 'bank_account'},
+        federationServer,
+        httpClient: mockClient,
+      );
+
+      expect(hostsAndHeaders(), [
+        ('example.com', null),
+        ('api.example.com', null),
+        ('api.example.com', null),
+        ('api.example.com', null),
+        ('api.example.com', null),
+      ]);
+    });
+  });
+
   group('FederationResponse', () {
     test('fromJson creates response with all fields', () {
       final json = {

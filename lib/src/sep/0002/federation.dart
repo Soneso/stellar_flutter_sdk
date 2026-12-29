@@ -56,7 +56,10 @@ class Federation {
   /// Parameters:
   /// - [address] Federation address in format "name*domain.com"
   /// - [httpClient] Optional custom HTTP client for network requests
-  /// - [httpRequestHeaders] Optional custom headers for HTTP requests
+  /// - [httpRequestHeaders] Optional custom headers, sent to the server of the
+  ///   domain and to the federation server that its stellar.toml names, which
+  ///   can be on another host. In a web app, each server that receives them must
+  ///   allow them through CORS.
   ///
   /// Returns:
   /// A [FederationResponse] containing the account ID, optional memo information,
@@ -126,7 +129,8 @@ class Federation {
   /// - [accountId] Stellar account public key (e.g., GBVPKXWMAB3FIUJB6T7LF66DABKKA2ZHRHDOQZ25GBAEFZVHTBPJNOJI)
   /// - [federationServerUrl] Complete URL of the federation server to query
   /// - [httpClient] Optional custom HTTP client for network requests
-  /// - [httpRequestHeaders] Optional custom headers for HTTP requests
+  /// - [httpRequestHeaders] Optional custom headers, sent to the federation server.
+  ///   In a web app, each server that receives them must allow them through CORS.
   ///
   /// Returns:
   /// A [FederationResponse] containing the stellar address and other account details.
@@ -175,7 +179,8 @@ class Federation {
   /// - [txId] Transaction hash (e.g., c1b368c00e9852351361e07cc58c54277e7a6366580044ab152b8db9cd8ec52a)
   /// - [federationServerUrl] Complete URL of the federation server to query
   /// - [httpClient] Optional custom HTTP client for network requests
-  /// - [httpRequestHeaders] Optional custom headers for HTTP requests
+  /// - [httpRequestHeaders] Optional custom headers, sent to the federation server.
+  ///   In a web app, each server that receives them must allow them through CORS.
   ///
   /// Returns:
   /// A [FederationResponse] containing the sender's stellar address and account details.
@@ -227,7 +232,8 @@ class Federation {
   /// - [forwardQueryParameters] Map of institution-specific query parameters (e.g., bank account details, recipient information)
   /// - [federationServerUrl] Complete URL of the federation server to query
   /// - [httpClient] Optional custom HTTP client for network requests
-  /// - [httpRequestHeaders] Optional custom headers for HTTP requests
+  /// - [httpRequestHeaders] Optional custom headers, sent to the federation server.
+  ///   In a web app, each server that receives them must allow them through CORS.
   ///
   /// Returns:
   /// A [FederationResponse] containing the routing account ID and memo information
@@ -385,28 +391,8 @@ class _FederationRequestBuilder extends RequestBuilder {
     return this;
   }
 
-  /// Executes HTTP GET request to federation server and parses response.
-  static Future<FederationResponse> requestExecute(
-    http.Client httpClient,
-    Uri uri, {
-    Map<String, String>? httpRequestHeaders,
-  }) async {
-    TypeToken<FederationResponse> type = TypeToken<FederationResponse>();
-    ResponseHandler<FederationResponse> responseHandler =
-        ResponseHandler<FederationResponse>(type);
-
-    return await httpClient.get(uri, headers: httpRequestHeaders).then((
-      response,
-    ) {
-      return responseHandler.handleResponse(response);
-    });
-  }
-
   /// Builds and executes the federation request with accumulated parameters.
   Future<FederationResponse> execute() {
-    return _FederationRequestBuilder.requestExecute(
-      this.httpClient,
-      this.buildUri(),
-    );
+    return federationURI(buildUri());
   }
 }
