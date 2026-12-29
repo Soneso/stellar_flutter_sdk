@@ -397,6 +397,28 @@ void main() {
       );
     });
 
+    test('leaves retryAfter null for a retry-after header with a date', () {
+      final handler = ResponseHandler<AccountResponse>(
+        TypeToken<AccountResponse>(),
+      );
+      final response = http.Response(
+        '',
+        429,
+        headers: {'retry-after': 'Tue, 29 Dec 2026 12:00:00 GMT'},
+      );
+
+      expect(
+        () => handler.handleResponse(response),
+        throwsA(
+          isA<TooManyRequestsException>().having(
+            (e) => e.retryAfter,
+            'retryAfter',
+            isNull,
+          ),
+        ),
+      );
+    });
+
     test('throws ErrorResponse on 400 status', () {
       final handler = ResponseHandler<AccountResponse>(
         TypeToken<AccountResponse>(),

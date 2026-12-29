@@ -1,76 +1,88 @@
 import 'dart:async';
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
-import 'package:stellar_flutter_sdk/src/eventsource/event.dart';
 import 'package:stellar_flutter_sdk/src/eventsource/decoder.dart';
 
+/// The events in [chunks] as their ID, their type and their data.
+Future<List<(String?, String?, String)>> _decode(
+  Iterable<List<int>> chunks,
+) async {
+  final events = await Stream.fromIterable(
+    chunks,
+  ).transform(const EventSourceDecoder()).toList();
+  return [for (final event in events) (event.id, event.event, event.data)];
+}
+
 void main() {
-  group('Event Tests', () {
-    test('should create event with all fields', () {
-      var event = Event(id: "123", event: "message", data: "test data");
+  group('EventSourceDecoder', () {
+    test('reads the fields of each event', () async {
+      const text =
+          'retry: 1000\nevent: open\ndata: "hello"\n\n'
+          'id: 7\ndata: {"a":\ndata: "b: c"}\n\n'
+          'data:no space\n\n'
+          'data\n\n';
 
-      expect(event.id, equals("123"));
-      expect(event.event, equals("message"));
-      expect(event.data, equals("test data"));
+      expect(await _decode([utf8.encode(text)]), [
+        (null, 'open', '"hello"'),
+        ('7', null, '{"a":\n"b: c"}'),
+        (null, null, 'no space'),
+        (null, null, ''),
+      ]);
     });
 
-    test('should create event with null fields', () {
-      var event = Event();
+    test('gives nothing for an event without data', () async {
+      const text = ': a comment\n\nid: 1\nevent: ping\n\ndata: next\n\n';
 
-      expect(event.id, isNull);
-      expect(event.event, isNull);
-      expect(event.data, isNull);
+      expect(await _decode([utf8.encode(text)]), [(null, null, 'next')]);
     });
 
-    test('should create message event', () {
-      var event = Event.message(id: "456", data: "message data");
+    test('joins chunks that split characters and line ends', () async {
+      final bytes = utf8.encode('id: 1\r\ndata: Zürich €\r\n\r\n');
 
-      expect(event.id, equals("456"));
-      expect(event.event, equals("message"));
-      expect(event.data, equals("message data"));
+      expect(await _decode(bytes.map((byte) => [byte])), [
+        ('1', null, 'Zürich €'),
+      ]);
     });
 
-    test('should compare events by id', () {
-      var event1 = Event(id: "100");
-      var event2 = Event(id: "200");
-      var event3 = Event(id: "100");
+    test('drops an event that the end cuts off inside a character', () async {
+      final whole = utf8.encode('data: 1\n\n');
+      final cutOff = utf8.encode('data: ü').sublist(0, 7);
 
-      expect(event1.compareTo(event2), lessThan(0));
-      expect(event2.compareTo(event1), greaterThan(0));
-      expect(event1.compareTo(event3), equals(0));
+      expect(await _decode([whole, cutOff]), [(null, null, '1')]);
     });
 
-    test('should allow sorting events', () {
-      var events = [Event(id: "3"), Event(id: "1"), Event(id: "2")];
+    test('passes on an error with its stack trace and goes on', () async {
+      final error = StateError('broken');
+      final origin = StackTrace.fromString('where it broke');
+      final bytes = StreamController<List<int>>()
+        ..addError(error, origin)
+        ..add(utf8.encode('data: 1\n\n'));
+      unawaited(bytes.close());
 
-      events.sort();
+      final arrived = <Object>[];
+      await bytes.stream
+          .transform(const EventSourceDecoder())
+          .handleError((Object error, StackTrace stackTrace) {
+            arrived.addAll([error, '$stackTrace']);
+          })
+          .forEach((event) => arrived.add(event.data));
 
-      expect(events[0].id, equals("1"));
-      expect(events[1].id, equals("2"));
-      expect(events[2].id, equals("3"));
-    });
-  });
-
-  group('EventSourceDecoder Tests', () {
-    test('should create decoder instance', () {
-      var decoder = EventSourceDecoder();
-      expect(decoder, isA<EventSourceDecoder>());
-    });
-
-    test('should create decoder with retry indicator', () {
-      var decoder = EventSourceDecoder(retryIndicator: (retry) {});
-      expect(decoder, isA<EventSourceDecoder>());
-      expect(decoder.retryIndicator, isNotNull);
+      expect(arrived, [same(error), '$origin', '1']);
     });
 
-    test('should implement StreamTransformer interface', () {
-      var decoder = EventSourceDecoder();
-      expect(decoder, isA<StreamTransformer<List<int>, Event>>());
-    });
+    test('passes a cancel on', () async {
+      var canceled = false;
+      final bytes = StreamController<List<int>>(
+        onCancel: () => canceled = true,
+      );
 
-    test('should support cast operation', () {
-      var decoder = EventSourceDecoder();
-      var casted = decoder.cast<List<int>, Event>();
-      expect(casted, isA<StreamTransformer>());
+      final subscription = bytes.stream
+          .transform(const EventSourceDecoder())
+          .listen(null);
+      await subscription.cancel();
+
+      expect(canceled, isTrue);
     });
   });
 }

@@ -35,12 +35,11 @@ import 'request_builder.dart';
 /// var signerAccounts = await sdk.accounts
 ///     .forSigner(signerAccountId)
 ///     .execute();
-///
-/// // Stream account updates
-/// sdk.accounts.forAccount(accountId).stream().listen((account) {
-///   print('Account updated: ${account.id}');
-/// });
 /// ```
+///
+/// Horizon does not stream lists of accounts. An app follows an account with
+/// `sdk.payments.forAccount(accountId).stream()` or
+/// `sdk.effects.forAccount(accountId).stream()`.
 ///
 /// See also:
 /// - [Stellar developer docs](https://developers.stellar.org)
@@ -243,34 +242,25 @@ class AccountsRequestBuilder extends RequestBuilder {
     );
   }
 
-  /// Opens a stream to listen for account updates in real-time.
+  /// Opens a stream on the accounts this builder selects.
   ///
-  /// Uses Server-Sent Events (SSE) to maintain an open connection to Horizon.
-  /// The stream will emit AccountResponse objects as accounts are created or
-  /// updated on the ledger.
+  /// Horizon does not stream lists of accounts, and no filter of this builder
+  /// reaches an endpoint that it streams. It refuses each connection with the
+  /// status 406, which the listener gets as an [ErrorResponse].
   ///
-  /// Returns: Stream of AccountResponse objects
-  ///
-  /// Example:
+  /// To follow an account, stream its payments or its effects:
   /// ```dart
-  /// // Stream all new accounts
-  /// sdk.accounts
-  ///     .cursor('now')
-  ///     .stream()
-  ///     .listen((account) {
-  ///       print('New account: ${account.id}');
-  ///     });
+  /// sdk.payments.forAccount(accountId).stream().listen((payment) {
+  ///   print('Payment: ${payment.id}');
+  /// });
   ///
-  /// // Stream updates for accounts holding an asset
-  /// sdk.accounts
-  ///     .forAsset(asset)
-  ///     .stream()
-  ///     .listen((account) {
-  ///       print('Account updated: ${account.id}');
-  ///     });
+  /// sdk.effects.forAccount(accountId).stream().listen((effect) {
+  ///   print('Effect: ${effect.type}');
+  /// });
   /// ```
   ///
   /// See also:
+  /// - [RequestBuilder] for how a stream reconnects and reports errors
   /// - [Stellar developer docs](https://developers.stellar.org)
   Stream<AccountResponse> stream() {
     return streamEvents<AccountResponse>(

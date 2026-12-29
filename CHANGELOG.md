@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Horizon streams continue after the last record they delivered when the SDK reconnects. In 3.15.0, every new connection started at the cursor the app had passed, so an app received the same records again, or could miss some with `cursor('now')`. The stream of the offers of an account delivers each offer once; in 3.15.0, the open offers came again with each reconnect.
+- Horizon streams report each failed connection through `onError` and then reconnect: `TooManyRequestsException` for the status 429, `ErrorResponse` for another status, and an exception of the HTTP client, such as `ClientException`, for a broken connection. In 3.15.0, the stream stopped after a failed connection without a call of `onError` or `onDone`.
+- Canceling the subscription of a Horizon stream closes its connection. In 3.15.0, the connection stayed open until Horizon ended it.
+- `TooManyRequestsException.retryAfter` is null when the server names a date in place of seconds. In 3.15.0, the request threw a `FormatException`.
+
 ## [3.15.0] - 2026-12-23
 
 Version 3.15.0 affects only apps that use smart accounts, the types around `OZSmartAccountKit`, with one exception: `SorobanServer.getContractData`, the first entry under Changed. The [migration guide](documentation/migration/3.15.0.md) has the steps for the breaking changes.
