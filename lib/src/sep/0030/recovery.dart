@@ -1,6 +1,7 @@
 import 'package:http/http.dart' as http;
 import 'package:stellar_flutter_sdk/src/util.dart';
 import '../../responses/response.dart';
+import '../shared/sep_error_body.dart';
 import 'dart:convert';
 
 /// Implements SEP-0030 v0.8.1 - Account Recovery: multi-party recovery of Stellar accounts.
@@ -512,12 +513,15 @@ class SEP30RecoveryService {
   }
 
   /// Parses error message from SEP-30 server response body.
+  ///
+  /// Returns [body] itself if it is no JSON object, and "none" if the object has
+  /// no `error`.
   String errorFromResponseBody(String body) {
-    Map<String, dynamic>? res = json.decode(body);
-    if (res != null && res["error"] != null) {
-      return res["error"];
+    Map<String, dynamic>? res = SepErrorBody.decode(body);
+    if (res == null) {
+      return body;
     }
-    return "none";
+    return res["error"] ?? "none";
   }
 }
 
@@ -821,7 +825,8 @@ class SEP30SignatureResponse extends Response {
 /// - [SEP30ConflictResponseException]: Request conflict (HTTP 409)
 /// - [SEP30UnknownResponseException]: Other HTTP errors
 class SEP30ResponseException implements Exception {
-  /// Error message from the recovery service.
+  /// Error message from the recovery service, or the response body if it is no
+  /// JSON object.
   String error;
 
   /// Creates a SEP30ResponseException with error message.

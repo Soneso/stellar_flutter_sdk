@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/testing.dart';
 import 'package:http/http.dart' as http;
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+
 import 'dart:convert';
 
 void main() {
@@ -638,6 +639,66 @@ void main() {
   });
 
   group('SEP38QuoteService Error Handling', () {
+    test('another status carries the whole body', () async {
+      for (final body in [
+        '{"error": "Quote service down"}',
+        '<html>Bad Gateway</html>',
+        '',
+        '["Quote service down"]',
+      ]) {
+        final service = SEP38QuoteService(
+          'https://api.example.com',
+          httpClient: MockClient((_) async => http.Response(body, 502)),
+        );
+        await expectLater(
+          service.getQuote('quote-123', 'test-jwt'),
+          throwsA(
+            isA<SEP38UnknownResponse>()
+                .having((e) => e.code, 'code', 502)
+                .having((e) => e.body, 'body', body),
+          ),
+          reason: body,
+        );
+      }
+    });
+
+    final exceptions = {
+      400: isA<SEP38BadRequest>(),
+      403: isA<SEP38PermissionDenied>(),
+      404: isA<SEP38NotFound>(),
+    };
+    for (final MapEntry(key: status, value: exception) in exceptions.entries) {
+      test('a $status carries the error text or a body without JSON', () async {
+        for (final (body, text) in [
+          ('{"error": "Quote not found"}', 'Quote not found'),
+          ('{"message": "Quote not found"}', 'none'),
+          ('null', 'none'),
+          ('<html>Not Found</html>', '<html>Not Found</html>'),
+          ('', ''),
+          ('["Quote not found"]', '["Quote not found"]'),
+        ]) {
+          final service = SEP38QuoteService(
+            'https://api.example.com',
+            httpClient: MockClient((_) async => http.Response(body, status)),
+          );
+          await expectLater(
+            service.getQuote('quote-123', 'test-jwt'),
+            throwsA(
+              allOf(
+                exception,
+                isA<SEP38ResponseException>().having(
+                  (e) => e.error,
+                  'error',
+                  text,
+                ),
+              ),
+            ),
+            reason: body,
+          );
+        }
+      });
+    }
+
     test('handle 400 bad request error from info endpoint', () async {
       final mockClient = MockClient((request) async {
         return http.Response(json.encode({'error': 'Invalid request'}), 400);

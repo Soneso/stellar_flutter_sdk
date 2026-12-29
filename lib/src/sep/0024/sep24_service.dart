@@ -1,13 +1,13 @@
 import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import '../0001/stellar_toml.dart';
+import '../shared/sep_error_body.dart';
 import '../shared/sep_request_amount.dart';
 import 'dart:async';
 import '../../requests/request_builder.dart';
 import '../../responses/response.dart';
 import '../../util.dart';
 import '../0009/standard_kyc_fields.dart';
-import 'dart:convert';
 
 /// Implements SEP-0024 v3.8.0 - Hosted Deposit and Withdrawal for Stellar anchors.
 ///
@@ -201,6 +201,8 @@ class TransferServerSEP24Service {
   ///
   /// Throws a [RequestErrorException] if the server responds with an error and corresponding error message.
   /// Throws a [SEP24AuthenticationRequiredException] if the server responds with an authentication_required error.
+  /// Throws a [TooManyRequestsException] for status 429.
+  /// Throws an [ErrorResponse] with status and body for every other error answer.
   Future<SEP24FeeResponse> fee(SEP24FeeRequest request) async {
     Uri serverURI = Util.appendEndpointToUrl(_transferServiceAddress, 'fee');
 
@@ -237,14 +239,14 @@ class TransferServerSEP24Service {
   }
 
   _handleErrorResponse(ErrorResponse e) {
-    Map<String, dynamic>? res = json.decode(e.body);
+    Map<String, dynamic>? res = SepErrorBody.decode(e.body);
     if (res != null && res["error"] != null) {
       throw RequestErrorException(res["error"]);
     }
   }
 
   _handleForbiddenResponse(ErrorResponse e) {
-    Map<String, dynamic>? res = json.decode(e.body);
+    Map<String, dynamic>? res = SepErrorBody.decode(e.body);
     if (res != null && res["type"] != null) {
       String type = res["type"];
       if ("authentication_required" == type) {
@@ -263,6 +265,8 @@ class TransferServerSEP24Service {
   ///
   /// Throws a [RequestErrorException] if the server responds with an error and corresponding error message.
   /// Throws a [SEP24AuthenticationRequiredException] if the server responds with an authentication_required error.
+  /// Throws a [TooManyRequestsException] for status 429.
+  /// Throws an [ErrorResponse] with status and body for every other error answer.
   Future<SEP24InteractiveResponse> deposit(SEP24DepositRequest request) async {
     Uri serverURI = Util.appendEndpointToUrl(
       _transferServiceAddress,
@@ -368,6 +372,8 @@ class TransferServerSEP24Service {
   ///
   /// Throws a [RequestErrorException] if the server responds with an error and corresponding error message.
   /// Throws a [SEP24AuthenticationRequiredException] if the server responds with an authentication_required error.
+  /// Throws a [TooManyRequestsException] for status 429.
+  /// Throws an [ErrorResponse] with status and body for every other error answer.
   Future<SEP24InteractiveResponse> withdraw(
     SEP24WithdrawRequest request,
   ) async {
@@ -482,6 +488,8 @@ class TransferServerSEP24Service {
   ///
   /// Throws a [RequestErrorException] if the server responds with an error and corresponding error message.
   /// Throws a [SEP24AuthenticationRequiredException] if the server responds with an authentication_required error.
+  /// Throws a [TooManyRequestsException] for status 429.
+  /// Throws an [ErrorResponse] with status and body for every other error answer.
   Future<SEP24TransactionsResponse> transactions(
     SEP24TransactionsRequest request,
   ) async {
@@ -544,6 +552,8 @@ class TransferServerSEP24Service {
   /// Throws a [RequestErrorException] if the server responds with an error and corresponding error message.
   /// Throws a [SEP24AuthenticationRequiredException] if the server responds with an authentication_required error.
   /// Throws a [SEP24TransactionNotFoundException] if the server could not find the transaction.
+  /// Throws a [TooManyRequestsException] for status 429.
+  /// Throws an [ErrorResponse] with status and body for every other error answer.
   Future<SEP24TransactionResponse> transaction(
     SEP24TransactionRequest request,
   ) async {

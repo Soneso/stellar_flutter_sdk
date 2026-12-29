@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/testing.dart';
 import 'package:http/http.dart' as http;
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+
 import 'dart:convert';
 
 void main() {
@@ -1137,6 +1138,69 @@ void main() {
   });
 
   group('TransferServerService Error Handling', () {
+    final calls = <String, Future<Object> Function(TransferServerService)>{
+      'deposit': (service) => service.deposit(
+        DepositRequest(assetCode: 'USD', account: 'GXXXXXXX'),
+      ),
+      'depositExchange': (service) => service.depositExchange(
+        DepositExchangeRequest(
+          destinationAsset: 'USDC',
+          sourceAsset: 'iso4217:USD',
+          amount: '10',
+          account: 'GXXXXXXX',
+        ),
+      ),
+      'withdraw': (service) => service.withdraw(
+        WithdrawRequest(assetCode: 'USD', type: 'bank_account'),
+      ),
+      'withdrawExchange': (service) => service.withdrawExchange(
+        WithdrawExchangeRequest(
+          sourceAsset: 'USDC',
+          destinationAsset: 'iso4217:USD',
+          amount: '10',
+          type: 'bank_account',
+        ),
+      ),
+    };
+    for (final MapEntry(key: name, value: call) in calls.entries) {
+      test('$name tells the error answers of an anchor apart', () async {
+        for (final (status, body, exception) in [
+          (
+            403,
+            '{"type": "authentication_required"}',
+            isA<AuthenticationRequiredException>(),
+          ),
+          for (final body in ['<html>Too Many Requests</html>', ''])
+            (429, body, isA<TooManyRequestsException>()),
+          for (final status in [400, 403, 502])
+            for (final body in [
+              '<html>Bad Gateway</html>',
+              '',
+              '["Unknown asset"]',
+              'null',
+              '{"error": "Unknown asset"}',
+            ])
+              (
+                status,
+                body,
+                isA<ErrorResponse>()
+                    .having((e) => e.code, 'code', status)
+                    .having((e) => e.body, 'body', body),
+              ),
+        ]) {
+          final service = TransferServerService(
+            'https://api.example.com',
+            httpClient: MockClient((_) async => http.Response(body, status)),
+          );
+          await expectLater(
+            call(service),
+            throwsA(exception),
+            reason: '$status $body',
+          );
+        }
+      });
+    }
+
     test('handle 400 bad request error', () async {
       final mockClient = MockClient((request) async {
         return http.Response(
