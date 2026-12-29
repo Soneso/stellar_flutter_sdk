@@ -240,7 +240,8 @@ void main() {
   /// entries. Requests are appended to [requestLog] as 'tag', 'code',
   /// 'instance', 'account', 'simulate', 'send' or 'getTx'; requested ledger
   /// keys and the submitted envelope are recorded into [capturedKeys] and
-  /// [capturedEnvelopes].
+  /// [capturedEnvelopes]. The transaction succeeds with the contract id,
+  /// unless [transactionResult] is given.
   SorobanServer externalRefDeployFlowMockServer(
     KeyPair keyPair,
     List<String> requestLog,
@@ -249,7 +250,7 @@ void main() {
     bool tagEntryExists = true,
     Uint8List? code,
     bool firstCodeEntryMissing = false,
-    bool deployReturnsContractId = true,
+    Map<String, dynamic>? transactionResult,
     Map<String, dynamic>? simulationFailure,
   }) {
     final txData = transactionDataWithWrites(keyPair);
@@ -331,9 +332,7 @@ void main() {
           requestLog.add('getTx');
           return jsonRpcResponse(
             requestBody['id'],
-            deployReturnsContractId
-                ? deploySuccessResult(createdContractIdBytes)
-                : deployResultWithReturnValue(XdrSCVal.forVoid()),
+            transactionResult ?? deploySuccessResult(createdContractIdBytes),
           );
         default:
           fail('Unexpected RPC method: ${requestBody['method']}');
@@ -871,7 +870,7 @@ void main() {
           requestLog,
           <XdrLedgerKey>[],
           <String>[],
-          deployReturnsContractId: false,
+          transactionResult: deployResultWithReturnValue(XdrSCVal.forVoid()),
         );
 
         await expectLater(
@@ -895,6 +894,40 @@ void main() {
         );
       },
     );
+
+    test('names hash and result of a failed transaction', () async {
+      const resultXdr = 'AAAAAAAAAGT////7AAAAAA==';
+      final keyPair = KeyPair.random();
+      final envelopes = <String>[];
+      final server = externalRefDeployFlowMockServer(
+        keyPair,
+        [],
+        [],
+        envelopes,
+        transactionResult: {'status': 'FAILED', 'resultXdr': resultXdr},
+      );
+
+      final error = await caught(
+        () => SorobanClient.deployFromExternalRef(
+          deployRequest: DeployFromExternalRefRequest.forTagString(
+            sourceAccountKeyPair: keyPair,
+            network: Network.TESTNET,
+            rpcUrl: rpcUrl,
+            executableOwner: Address.forContractId(ownerContractIdHex),
+            tag: executableTag,
+            server: server,
+          ),
+        ),
+      );
+
+      final sent = AbstractTransaction.fromEnvelopeXdrString(envelopes.single);
+      final hash = Util.bytesToHex(sent.hash(Network.TESTNET));
+      expect(error, isA<Exception>());
+      expect(
+        error.toString(),
+        'Exception: Transaction $hash failed with result: $resultXdr',
+      );
+    });
 
     test(
       'constructs its own server from the rpc url when none is injected',

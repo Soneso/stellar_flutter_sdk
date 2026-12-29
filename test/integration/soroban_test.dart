@@ -520,6 +520,10 @@ void main() {
         _metaWithoutDiagnostics(invoked.resultMetaXdr!),
       ),
     );
+    expect(listed.getResultValue()!.vec!.map((value) => value.sym), [
+      'Hello',
+      'friend',
+    ]);
     final diagnosticEvents = listed.diagnosticEventsXdr!;
     expect(diagnosticEvents, isNotEmpty);
     expect(

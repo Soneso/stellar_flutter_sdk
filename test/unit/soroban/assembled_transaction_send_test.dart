@@ -1,5 +1,6 @@
 // Tests for AssembledTransaction.send() submission-status handling and for
-// the time bounds set on transactions built by AssembledTransaction.
+// the time bounds and the fee set on transactions built by
+// AssembledTransaction.
 //
 // All RPC calls are served by a mocked Dio adapter; no network access.
 
@@ -10,6 +11,8 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart' as dio;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+
+import 'simulation_contract_error_fixtures.dart' show SimulationRpc;
 
 class MockDioAdapter implements dio.HttpClientAdapter {
   final Function(dio.RequestOptions) onRequest;
@@ -603,6 +606,98 @@ void main() {
           ),
         ),
       );
+    });
+  });
+
+  test('a signed transaction is sent after a failed simulation', () async {
+    final keyPair = KeyPair.random();
+    final server = sendFlowMockServer(keyPair, {
+      'status': 'PENDING',
+      'hash': txHash,
+    });
+    final tx = await buildSignedTx(keyPair, server);
+    tx.simulationResponse = SimulateTransactionResponse({})
+      ..resultError = 'HostError: Error(Contract, #6)';
+
+    final response = await tx.signAndSend();
+
+    expect(response.status, GetTransactionResponse.STATUS_SUCCESS);
+  }, timeout: const Timeout(Duration(seconds: 5)));
+
+  group('fee of repeated simulations', () {
+    /// Builds a transaction with a fee of 250 whose simulations return
+    /// [resourceFees] in order. The first of them has run.
+    Future<AssembledTransaction> simulatedTx(List<int> resourceFees) {
+      final keyPair = KeyPair.random();
+      final rpc = SimulationRpc([
+        for (final fee in resourceFees)
+          {
+            'result': {
+              ...successfulSimulation(
+                transactionDataWithWrites(keyPair)
+                  ..resourceFee = XdrInt64(BigInt.from(fee)),
+              ),
+              'minResourceFee': '$fee',
+            },
+          },
+      ]);
+      return AssembledTransaction.build(
+        options: rpc.options()..methodOptions.fee = 250,
+      );
+    }
+
+    test('holds the resource fee of the last simulation', () async {
+      final tx = await simulatedTx([100000, 90000, 110000]);
+      expect(tx.tx!.fee, 100250);
+      await tx.simulate();
+      expect(tx.tx!.fee, 90250);
+      await tx.simulate();
+      expect(tx.tx!.fee, 110250);
+    });
+
+    test('keeps a fee that the app added', () async {
+      final tx = await simulatedTx([100000, 90000, 110000]);
+      tx.tx!.addResourceFee(5000);
+      await tx.simulate();
+      expect(tx.tx!.fee, 95250);
+      await tx.simulate();
+      expect(tx.tx!.fee, 115250);
+    });
+
+    test('adds the resource fee to a fee below the earlier one', () async {
+      final tx = await simulatedTx([100000, 90000]);
+      tx.tx!.fee = 250;
+      await tx.simulate();
+      expect(tx.tx!.fee, 90250);
+    });
+
+    test('takes a fee above the earlier one as the whole fee', () async {
+      final tx = await simulatedTx([100000, 90000]);
+      tx.tx!.fee = 200000;
+      await tx.simulate();
+      expect(tx.tx!.fee, 190000);
+    });
+
+    test('adds the resource fee to a transaction that the app set', () async {
+      final tx = await simulatedTx([100000, 90000]);
+      tx.tx = Transaction(
+        tx.tx!.sourceAccount,
+        200000,
+        tx.tx!.sequenceNumber,
+        tx.tx!.operations,
+        null,
+        tx.tx!.preconditions,
+      );
+      await tx.simulate();
+      expect(tx.tx!.fee, 290000);
+    });
+
+    test('adds the resource fee to a transaction built again', () async {
+      final tx = await simulatedTx([100000, 90000]);
+      tx.raw!.setMaxOperationFee(200000);
+      tx.tx = null;
+      await tx.simulate();
+      expect(tx.tx!.fee, 290000);
     });
   });
 

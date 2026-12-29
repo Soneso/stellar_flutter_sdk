@@ -158,6 +158,134 @@ void main() {
       expect(rpc.sends, 0);
     });
   }
+  final failures = <String, (Map<String, dynamic>, String)>{
+    'an RPC error': (
+      {
+        'error': {'code': -32004, 'message': 'queue full'},
+      },
+      'JSON-RPC error -32004: queue full',
+    ),
+    'a contract error': (
+      {
+        'result': {'error': 'HostError: Error(Contract, #6)'},
+      },
+      'HostError: Error(Contract, #6)',
+    ),
+    'neither transaction data nor a restore preamble': (
+      {
+        'result': {'latestLedger': 1},
+      },
+      'null',
+    ),
+  };
+  final forcedCalls = <String, Future<Object?> Function(SimulationRpc)>{
+    'sign': (rpc) async {
+      final tx = await AssembledTransaction.build(options: rpc.options());
+      tx.sign(force: true);
+      return null;
+    },
+    'signAndSend': (rpc) async {
+      final tx = await AssembledTransaction.build(options: rpc.options());
+      return tx.signAndSend(force: true);
+    },
+    'install': (rpc) => SorobanClient.install(
+      installRequest: InstallRequest(
+        wasmBytes: Uint8List(1),
+        sourceAccountKeyPair: rpc.key,
+        network: Network.TESTNET,
+        rpcUrl: 'https://rpc.invalid',
+        server: rpc.server,
+      ),
+      force: true,
+    ),
+    'invokeMethod': (rpc) => SorobanClient.forSpecEntries(
+      specEntries: SACClient.specEntries(),
+      options: rpc.clientOptions,
+    ).invokeMethod(name: 'decimals', force: true),
+  };
+  for (final MapEntry(key: failure, value: (response, reason))
+      in failures.entries) {
+    for (final MapEntry(key: route, value: call) in forcedCalls.entries) {
+      test('forced $route reports a simulation with $failure', () async {
+        final rpc = SimulationRpc([response]);
+        expect(
+          await caught(() => call(rpc)),
+          isA<SorobanSimulationException>().having(
+            (e) => e.message,
+            'message',
+            'Transaction simulation failed: $reason',
+          ),
+        );
+        expect(rpc.sends, 0);
+      });
+    }
+  }
+  XdrSorobanTransactionData emptyFootprint() => XdrSorobanTransactionData(
+    XdrSorobanTransactionDataExt(0),
+    XdrSorobanResources(
+      XdrLedgerFootprint([], []),
+      XdrUint32(0),
+      XdrUint32(0),
+      XdrUint32(0),
+    ),
+    XdrInt64(BigInt.zero),
+  );
+  final signable = <String, Map<String, dynamic>>{
+    'a restore preamble': {
+      'restorePreamble': {
+        'transactionData': emptyFootprint().toBase64EncodedXdrString(),
+        'minResourceFee': '50000',
+      },
+    },
+    'the result of a read call': {
+      'transactionData': emptyFootprint().toBase64EncodedXdrString(),
+      'minResourceFee': '50000',
+    },
+  };
+  for (final MapEntry(key: name, value: result) in signable.entries) {
+    test('forced sign signs a simulation with $name', () async {
+      final rpc = SimulationRpc([
+        {'result': result},
+      ]);
+      final tx = await AssembledTransaction.build(options: rpc.options());
+      tx.sign(force: true);
+      expect(tx.signed!.signatures, hasLength(1));
+    });
+  }
+  test('forced sign signs with the data of an earlier simulation', () async {
+    final data = emptyFootprint()..resourceFee = XdrInt64(BigInt.from(50000));
+    final rpc = SimulationRpc([
+      {
+        'result': {
+          'transactionData': data.toBase64EncodedXdrString(),
+          'minResourceFee': '50000',
+        },
+      },
+      {
+        'error': {'code': -32004, 'message': 'queue full'},
+      },
+    ]);
+    final tx = await AssembledTransaction.build(options: rpc.options());
+    await tx.simulate();
+    expect(tx.simulationResponse!.error, isNotNull);
+    tx.sign(force: true);
+    final signed = tx.signed!;
+    expect(signed.signatures, hasLength(1));
+    expect(signed.fee, 50100);
+    expect(
+      signed.sorobanTransactionData!.toBase64EncodedXdrString(),
+      data.toBase64EncodedXdrString(),
+    );
+  });
+  test('forced sign signs a transaction that was never simulated', () async {
+    final rpc = SimulationRpc([]);
+    final tx = await AssembledTransaction.build(
+      options: rpc.options(simulate: false),
+    );
+    tx.tx = tx.raw!.build();
+    tx.sign(force: true);
+    expect(tx.signed!.signatures, hasLength(1));
+  });
   test('invoke loads the spec and reports the failed simulation', () async {
     final c = syntheticErrorCases().first;
     final key = KeyPair.random();
