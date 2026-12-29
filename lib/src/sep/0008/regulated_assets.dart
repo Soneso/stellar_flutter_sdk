@@ -1,5 +1,6 @@
 import 'package:http/http.dart' as http;
 import '../../../stellar_flutter_sdk.dart';
+import '../shared/sep_error_body.dart';
 import 'dart:async';
 import 'dart:convert';
 
@@ -241,16 +242,23 @@ class RegulatedAssetsService {
   /// Returns `true` if both flags are set, indicating the asset requires
   /// authorization for each transaction.
   ///
-  /// Throws [IssuerAccountNotFound] if the issuer account does not exist.
+  /// Throws:
+  /// - [IssuerAccountNotFound] if the issuer account does not exist
+  /// - [TooManyRequestsException] if Horizon limits the rate of requests
+  /// - [ErrorResponse] for every other error answer of Horizon
+  /// - [http.ClientException] if the connection to Horizon fails
   Future<bool> authorizationRequired(RegulatedAsset asset) async {
     try {
       var issuerAccount = await this.sdk.accounts.account(asset.issuerId);
       return issuerAccount.flags.authRequired &&
           issuerAccount.flags.authRevocable;
-    } catch (e) {
-      throw IssuerAccountNotFound(
-        'issuer account ' + asset.issuerId + ' not found',
-      );
+    } on ErrorResponse catch (e) {
+      if (e.code == NetworkConstants.HTTP_NOT_FOUND) {
+        throw IssuerAccountNotFound(
+          'issuer account ' + asset.issuerId + ' not found',
+        );
+      }
+      rethrow;
     }
   }
 
@@ -273,11 +281,9 @@ class RegulatedAssetsService {
                 json.decode(response.body),
               );
             case 400:
-              var jsonData = json.decode(response.body);
-              if (jsonData['error'] != null) {
-                return PostTransactionResponse.fromJson(
-                  json.decode(response.body),
-                );
+              final jsonData = SepErrorBody.decode(response.body);
+              if (jsonData != null && jsonData['error'] != null) {
+                return PostTransactionResponse.fromJson(jsonData);
               } else {
                 throw new UnknownPostTransactionResponse(
                   response.statusCode,

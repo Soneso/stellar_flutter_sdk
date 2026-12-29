@@ -4,6 +4,7 @@
 
 import 'dart:convert';
 import 'dart:typed_data';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -1735,26 +1736,27 @@ void main() {
     });
 
     test('transaction throws not found exception', () async {
-      final mockClient = MockClient((request) async {
-        return http.Response(
-          json.encode({'error': 'Transaction not found'}),
-          404,
+      for (final body in [
+        '{"error": "Transaction not found"}',
+        '<html>Not Found</html>',
+        '',
+        '["Transaction not found"]',
+      ]) {
+        final service = TransferServerSEP24Service(
+          'https://api.example.com',
+          httpClient: MockClient((_) async => http.Response(body, 404)),
         );
-      });
 
-      final service = TransferServerSEP24Service(
-        'https://api.example.com',
-        httpClient: mockClient,
-      );
+        final request = SEP24TransactionRequest()
+          ..id = 'nonexistent-tx'
+          ..jwt = 'test-jwt';
 
-      final request = SEP24TransactionRequest()
-        ..id = 'nonexistent-tx'
-        ..jwt = 'test-jwt';
-
-      expect(
-        () => service.transaction(request),
-        throwsA(isA<SEP24TransactionNotFoundException>()),
-      );
+        await expectLater(
+          service.transaction(request),
+          throwsA(isA<SEP24TransactionNotFoundException>()),
+          reason: body,
+        );
+      }
     });
 
     test('transaction throws authentication required exception', () async {
@@ -1782,6 +1784,83 @@ void main() {
   });
 
   group('SEP-24 Error Handling', () {
+    final calls = <String, Future<Object> Function(TransferServerSEP24Service)>{
+      'fee': (service) => service.fee(
+        SEP24FeeRequest()
+          ..operation = 'deposit'
+          ..assetCode = 'USD'
+          ..amount = 10
+          ..jwt = 'test-jwt',
+      ),
+      'deposit': (service) => service.deposit(
+        SEP24DepositRequest()
+          ..assetCode = 'USD'
+          ..jwt = 'test-jwt',
+      ),
+      'withdraw': (service) => service.withdraw(
+        SEP24WithdrawRequest()
+          ..assetCode = 'USD'
+          ..jwt = 'test-jwt',
+      ),
+      'transactions': (service) => service.transactions(
+        SEP24TransactionsRequest()
+          ..assetCode = 'USD'
+          ..jwt = 'test-jwt',
+      ),
+      'transaction': (service) => service.transaction(
+        SEP24TransactionRequest()
+          ..id = 'tx-123'
+          ..jwt = 'test-jwt',
+      ),
+    };
+    for (final MapEntry(key: name, value: call) in calls.entries) {
+      test('$name tells the error answers of an anchor apart', () async {
+        for (final (status, body, exception) in [
+          (
+            400,
+            '{"error": "Unknown asset"}',
+            isA<RequestErrorException>().having(
+              (e) => e.error,
+              'error',
+              'Unknown asset',
+            ),
+          ),
+          (
+            403,
+            '{"type": "authentication_required"}',
+            isA<SEP24AuthenticationRequiredException>(),
+          ),
+          for (final body in ['<html>Too Many Requests</html>', ''])
+            (429, body, isA<TooManyRequestsException>()),
+          for (final status in [400, 403, 502])
+            for (final body in [
+              '<html>Bad Gateway</html>',
+              '',
+              '["Unknown asset"]',
+              'null',
+              '{}',
+            ])
+              (
+                status,
+                body,
+                isA<ErrorResponse>()
+                    .having((e) => e.code, 'code', status)
+                    .having((e) => e.body, 'body', body),
+              ),
+        ]) {
+          final service = TransferServerSEP24Service(
+            'https://api.example.com',
+            httpClient: MockClient((_) async => http.Response(body, status)),
+          );
+          await expectLater(
+            call(service),
+            throwsA(exception),
+            reason: '$status $body',
+          );
+        }
+      });
+    }
+
     test('handle 400 bad request with error message', () async {
       final mockClient = MockClient((request) async {
         return http.Response(

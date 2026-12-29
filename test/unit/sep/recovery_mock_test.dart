@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/testing.dart';
 import 'package:http/http.dart' as http;
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+
 import 'dart:convert';
 
 void main() {
@@ -579,6 +580,67 @@ void main() {
   });
 
   group('SEP30RecoveryService Error Handling', () {
+    test('another status carries the whole body', () async {
+      for (final body in [
+        '{"error": "Account service down"}',
+        '<html>Bad Gateway</html>',
+        '',
+        '["Account service down"]',
+      ]) {
+        final service = SEP30RecoveryService(
+          'https://api.example.com',
+          httpClient: MockClient((_) async => http.Response(body, 502)),
+        );
+        await expectLater(
+          service.accountDetails('GXXXXXXX', 'test-jwt'),
+          throwsA(
+            isA<SEP30UnknownResponseException>()
+                .having((e) => e.code, 'code', 502)
+                .having((e) => e.body, 'body', body),
+          ),
+          reason: body,
+        );
+      }
+    });
+
+    final exceptions = {
+      400: isA<SEP30BadRequestResponseException>(),
+      401: isA<SEP30UnauthorizedResponseException>(),
+      404: isA<SEP30NotFoundResponseException>(),
+      409: isA<SEP30ConflictResponseException>(),
+    };
+    for (final MapEntry(key: status, value: exception) in exceptions.entries) {
+      test('a $status carries the error text or a body without JSON', () async {
+        for (final (body, text) in [
+          ('{"error": "Account not found"}', 'Account not found'),
+          ('{"message": "Account not found"}', 'none'),
+          ('null', 'none'),
+          ('<html>Not Found</html>', '<html>Not Found</html>'),
+          ('', ''),
+          ('["Account not found"]', '["Account not found"]'),
+        ]) {
+          final service = SEP30RecoveryService(
+            'https://api.example.com',
+            httpClient: MockClient((_) async => http.Response(body, status)),
+          );
+          await expectLater(
+            service.accountDetails('GXXXXXXX', 'test-jwt'),
+            throwsA(
+              allOf(
+                exception,
+                isA<SEP30ResponseException>().having(
+                  (e) => e.error,
+                  'error',
+                  text,
+                ),
+              ),
+            ),
+            reason: body,
+          );
+        }
+      });
+    }
+
     test('handle 400 bad request from registerAccount', () async {
       final mockClient = MockClient((request) async {
         return http.Response(

@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In a web app, the browser asks the server whether a `stellar.toml` has changed before it uses its own copy, if you pass no `httpClient`. In 3.15.0, it could answer with an old copy after an anchor had changed its signing key or the address of a service.
 - `TransferServerService.patchTransaction`, the SEP-6 update for anchors that still use the deprecated `fields` of `/info`, sends the values as JSON, as SEP-6 defines. In 3.15.0, it sent a form.
 - A SEP-45 login for which your app sets neither an RPC server nor `signatureExpirationLedger` throws an `ArgumentError` that says so, except on testnet, where the SDK has a default server. In 3.15.0, the SDK asked `https://soroban.stellar.org` in this case, a website, and the login failed without naming the cause.
+- `RegulatedAssetsService.authorizationRequired` (SEP-8) throws `IssuerAccountNotFound` only when the issuer account does not exist. Catch `TooManyRequestsException`, `ErrorResponse` and `ClientException` too, for example for a phone that is offline. In 3.15.0, the method threw `IssuerAccountNotFound` for every failure.
+- Your app gets the body of an anchor error that does not come as JSON, for example the HTML page of a proxy. SEP-24 and SEP-6 throw an `ErrorResponse`, SEP-38 and SEP-30 the exception of the status, and `postTransaction` of SEP-8 an `UnknownPostTransactionResponse`. In 3.15.0, SEP-24 calls and some error statuses of the other services ended in a `FormatException` without the status.
 - A SEP-45 login with an empty list of signers gets an expiration ledger if the server sets none and an RPC server is known. In 3.15.0, the ledger stayed 0, so the login counted as expired.
 
 ## [3.15.0] - 2026-12-23
