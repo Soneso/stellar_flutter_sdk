@@ -244,9 +244,7 @@ class TransactionsRequestBuilder extends RequestBuilder {
 
   /// Opens a stream to listen for transactions in real-time.
   ///
-  /// Uses Server-Sent Events (SSE) to maintain an open connection to Horizon.
-  /// The stream will emit TransactionResponse objects as transactions are
-  /// confirmed on the ledger.
+  /// Uses Server-Sent Events (SSE). Delivers new records as they arrive.
   ///
   /// Returns: Stream of TransactionResponse objects
   ///
@@ -264,6 +262,7 @@ class TransactionsRequestBuilder extends RequestBuilder {
   /// ```
   ///
   /// See also:
+  /// - [RequestBuilder] for how a stream reconnects and reports errors
   /// - [Stellar developer docs](https://developers.stellar.org)
   Stream<TransactionResponse> stream() {
     return streamEvents<TransactionResponse>(

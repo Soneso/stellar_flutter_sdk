@@ -23,13 +23,13 @@ dependencies:
   decimal: ^3.2.4
   pinenacl: ^0.6.0
   convert: ^3.1.2
-  http_parser: ^4.0.2
   dio: ^5.9.0
   web: ^1.1.1
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
+  http_parser: ^4.0.2
 
 flutter:
   plugin:

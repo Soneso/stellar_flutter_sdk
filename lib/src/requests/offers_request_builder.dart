@@ -22,8 +22,8 @@ import 'trades_request_builder.dart';
 /// has sufficient funds.
 ///
 /// This builder supports filtering offers by account, seller, buying/selling assets,
-/// and sponsor. It also supports streaming offers via Server-Sent Events and
-/// pagination through result sets.
+/// and sponsor. It also supports streaming the offers of an account via
+/// Server-Sent Events and pagination through result sets.
 ///
 /// Example:
 /// ```dart
@@ -38,12 +38,12 @@ import 'trades_request_builder.dart';
 ///     .limit(20)
 ///     .execute();
 ///
-/// // Stream new offers in real-time
+/// // Stream the open offers of an account, then its new ones
 /// sdk.offers
-///     .forSellingAsset(Asset.createNonNativeAsset('EUR', issuerId))
+///     .forAccount('GCDNJUBQSX7AJWLJACMJ7I4BC3Z47BQUTMHEICZLE6MU4KQBRYG5JY6B')
 ///     .stream()
 ///     .listen((offer) {
-///       print('New offer: ${offer.amount} @ ${offer.price}');
+///       print('Offer: ${offer.amount} @ ${offer.price}');
 ///     });
 /// ```
 ///
@@ -148,11 +148,21 @@ class OffersRequestBuilder extends RequestBuilder {
     return RequestBuilder.requestExecute<Page<OfferResponse>>(httpClient, uri);
   }
 
-  /// Allows to stream SSE events from horizon.
-  /// Certain endpoints in Horizon can be called in streaming mode using Server-Sent Events.
-  /// This mode will keep the connection to horizon open and horizon will continue to return
-  /// responses as ledgers close.
-  /// See: [Stellar developer docs](https://developers.stellar.org)
+  /// Streams the open offers of an account, then its new ones.
+  ///
+  /// Only `offers.forAccount(accountId).stream()` works. Horizon does not
+  /// stream the list of all offers, so it refuses every other selection of this
+  /// builder with the status 406, which the listener gets as an
+  /// [ErrorResponse].
+  ///
+  /// The stream does not tell when an offer it has delivered changes or goes
+  /// away; an app asks for the offers again to learn that. With the cursor
+  /// `now` it usually delivers nothing, because the position in this stream is
+  /// the offer ID and `now` stands for a position among the transactions.
+  ///
+  /// See also:
+  /// - [RequestBuilder] for how a stream reconnects and reports errors
+  /// - [Stellar developer docs](https://developers.stellar.org)
   Stream<OfferResponse> stream() {
     return streamEvents<OfferResponse>((json) => OfferResponse.fromJson(json));
   }

@@ -4,6 +4,7 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:http/http.dart' as http;
 import 'package:meta/meta.dart';
@@ -15,6 +16,8 @@ import 'package:stellar_flutter_sdk/src/util.dart';
 import 'package:stellar_flutter_sdk/src/xdr/xdr_claimable_balance_id.dart';
 
 import '../assets.dart';
+import '../eventsource/decoder.dart';
+import '../eventsource/event.dart';
 import '../eventsource/eventsource.dart';
 import '../responses/response.dart';
 import '../soroban/contract_address_guard.dart';
@@ -22,7 +25,7 @@ import '../soroban/contract_address_guard.dart';
 /// Exception thrown when a request returns a non-success HTTP code.
 ///
 /// This exception is raised when the Horizon server responds with an HTTP status
-/// code indicating an error (400+). The exception contains the full HTTP response
+/// code indicating an error (300+). The exception contains the full HTTP response
 /// for detailed error analysis.
 ///
 /// Example:
@@ -59,7 +62,8 @@ class ErrorResponse implements Exception {
 /// this exception is thrown with a suggested retry-after delay in seconds.
 ///
 /// Parameters:
-/// - retryAfter: Number of seconds to wait before retrying the request
+/// - retryAfter: Number of seconds to wait before retrying the request, null
+///   when the server names no number of seconds
 ///
 /// Example:
 /// ```dart
@@ -105,7 +109,7 @@ class TooManyRequestsException implements Exception {
 ///   }
 /// }
 ///
-/// sdk.payments.forAccount(accountId).stream().listen(MyPaymentListener());
+/// sdk.payments.forAccount(accountId).stream().listen(MyPaymentListener().onEvent);
 /// ```
 ///
 /// See also:
@@ -181,6 +185,41 @@ class RequestBuilderOrder {
 ///     .limit(20)
 ///     .cursor('cursor_value')
 ///     .execute();
+/// ```
+///
+/// ## Streams
+///
+/// A builder with a `stream()` method also delivers records as Horizon takes
+/// them in. Horizon ends each connection after some records or about a minute,
+/// so the stream reconnects by itself and goes on after the last record. It
+/// never ends on its own. Until the first record it starts at the cursor of the
+/// request again, so with the cursor `now` it can miss a record between two
+/// connections. An order book has no position, so each connection delivers it
+/// again.
+///
+/// - Each failed connection reports through `onError` of the listener: a
+///   [TooManyRequestsException] for the status 429, an [ErrorResponse] for
+///   another status, otherwise an exception of the HTTP client. The stream then
+///   waits 3 seconds, after repeated failures up to 30, or longer when the
+///   server asks for it, and connects again. An app without `onError` gets an
+///   uncaught error.
+/// - A record that the SDK cannot read reports through `onError` too, and the
+///   next record follows.
+/// - The app cancels its subscription to end the stream. An app that opens a
+///   new stream cancels the old one first, otherwise both deliver.
+///
+/// ```dart
+/// final subscription = sdk.payments
+///     .forAccount(accountId)
+///     .cursor('now')
+///     .stream()
+///     .listen(
+///       (payment) => print('Payment: ${payment.id}'),
+///       onError: (error) => print('The stream reconnects after: $error'),
+///     );
+///
+/// // When the app no longer needs the payments
+/// await subscription.cancel();
 /// ```
 ///
 /// See also:
@@ -409,7 +448,7 @@ abstract class RequestBuilder {
   ///
   /// Throws:
   /// - [TooManyRequestsException] When HTTP status is 429
-  /// - [ErrorResponse] When HTTP status is 400 or higher
+  /// - [ErrorResponse] When HTTP status is 300 or higher
   static Future<T> requestExecute<T>(http.Client httpClient, Uri uri) async {
     ResponseHandler<T> responseHandler = ResponseHandler<T>(TypeToken<T>());
 
@@ -421,59 +460,162 @@ abstract class RequestBuilder {
   /// Opens a stream of Server-Sent Events on the URI built by this builder
   /// and emits one [T] per received record, parsed with [fromJson].
   ///
-  /// The connection is re-established whenever Horizon closes it or an
-  /// event fails to parse, so the stream continues until the last listener
-  /// cancels.
+  /// The class comment of [RequestBuilder] describes the stream. All its
+  /// listeners share one connection. The first listener after a cancel of the
+  /// last one starts again at the cursor of this builder.
   @protected
   Stream<T> streamEvents<T>(T Function(dynamic json) fromJson) {
-    StreamController<T> listener = StreamController.broadcast();
+    late _StreamSession<T> session;
+    late final StreamController<T> records;
+    records = StreamController.broadcast(
+      onListen: () {
+        session = _StreamSession(httpClient, buildUri(), fromJson, records);
+        session.connect();
+      },
+      onCancel: () => session.end(),
+    );
+    return records.stream;
+  }
+}
 
-    bool cancelled = false;
-    EventSource? source;
+/// The work of [RequestBuilder.streamEvents] between the first listener and the
+/// cancel of the last one. It holds one connection at a time.
+class _StreamSession<T> {
+  static const _firstRetrySeconds = 3;
+  static const _longestRetrySeconds = 30;
 
-    // Creates a new EventSource connection to stream updates from Horizon.
-    // Automatically reconnects when the connection closes to maintain
-    // continuous streaming.
-    Future<void> createNewEventSource() async {
-      if (cancelled) {
-        return;
+  final http.Client _client;
+  final Uri _url;
+  final T Function(dynamic json) _fromJson;
+  final EventSink<T> _records;
+
+  String? _lastEventId;
+  int _retrySeconds = _firstRetrySeconds;
+  StreamSubscription<Object>? _response;
+  Timer? _retry;
+  bool _ended = false;
+
+  _StreamSession(this._client, this._url, this._fromJson, this._records);
+
+  /// Opens the next connection, which goes on after the last record.
+  Future<void> connect() async {
+    final http.StreamedResponse response;
+    try {
+      response = await requestEvents(_client, _url, lastEventId: _lastEventId);
+    } catch (error, stackTrace) {
+      if (!_ended) {
+        _handleFailure(error, stackTrace);
       }
-      source?.close();
-      source = await EventSource.connect(this.buildUri(), client: httpClient);
-      source!.listen((Event event) async {
-        if (cancelled) {
-          return null;
-        }
-        if (event.event == "open") {
-          return null;
-        }
-        if (event.event == "close") {
-          // Reconnect on close to stream infinitely
-          createNewEventSource();
-          return null;
-        }
-        try {
-          listener.add(fromJson(json.decode(event.data!)));
-        } catch (e, stackTrace) {
-          listener.addError(e, stackTrace);
-          createNewEventSource();
-        }
-      });
+      return;
     }
 
-    listener.onListen = () {
-      cancelled = false;
-      createNewEventSource();
-    };
-    listener.onCancel = () {
-      if (!listener.hasListener) {
-        cancelled = true;
-        source?.close();
-      }
-    };
-
-    return listener.stream;
+    if (_ended) {
+      // Only a subscription can cancel a response.
+      _response = response.stream.listen(null);
+      _cancelResponse();
+    } else if (response.statusCode == 200) {
+      _response = response.stream
+          .transform(const EventSourceDecoder())
+          .listen(
+            _handleEvent,
+            onError: _handleFailure,
+            onDone: () => _handleFailure(
+              http.ClientException(
+                'The stream ended without a "close" event',
+                _url,
+              ),
+            ),
+          );
+    } else {
+      _readRefusal(response);
+    }
   }
+
+  /// Ends the session. The answer to a request under way is canceled when it
+  /// arrives.
+  void end() {
+    _ended = true;
+    _retry?.cancel();
+    _cancelResponse();
+  }
+
+  void _handleEvent(Event event) {
+    switch (event.event) {
+      case "open":
+        // Horizon sends it on every connection, so the delay stays as it is.
+        break;
+      case "close":
+        _retrySeconds = _firstRetrySeconds;
+        _cancelResponse();
+        connect();
+      case "error":
+        _handleFailure(http.ClientException(event.data, _url));
+      default:
+        _retrySeconds = _firstRetrySeconds;
+        // Before the conversion, because a record that fails there would fail
+        // again on the next connection.
+        _lastEventId = event.id ?? _lastEventId;
+        try {
+          _records.add(_fromJson(json.decode(event.data)));
+        } catch (error, stackTrace) {
+          _records.addError(error, stackTrace);
+        }
+    }
+  }
+
+  /// Reads the body of a [response] with an error status. The status has
+  /// already decided the attempt, so a body that breaks off is reported with
+  /// what has arrived of it.
+  void _readRefusal(http.StreamedResponse response) {
+    final body = <int>[];
+    void report() => _handleFailure(
+      _exceptionFor(
+        http.Response.bytes(
+          body,
+          response.statusCode,
+          request: response.request,
+          headers: response.headers,
+          isRedirect: response.isRedirect,
+          persistentConnection: response.persistentConnection,
+          reasonPhrase: response.reasonPhrase,
+        ),
+      ),
+    );
+    _response = response.stream.listen(
+      body.addAll,
+      onError: (_) => report(),
+      onDone: report,
+    );
+  }
+
+  /// Reports the [error] that ended an attempt and plans the next one.
+  void _handleFailure(Object error, [StackTrace? stackTrace]) {
+    _cancelResponse();
+    _records.addError(error, stackTrace);
+    final requestedSeconds = error is TooManyRequestsException
+        ? error.retryAfter ?? 0
+        : 0;
+    _retry = Timer(
+      Duration(seconds: max(_retrySeconds, requestedSeconds)),
+      connect,
+    );
+    _retrySeconds = min(_retrySeconds * 2, _longestRetrySeconds);
+  }
+
+  /// Cancels the response, and through it the connection. A failure of that
+  /// concerns no listener.
+  void _cancelResponse() => _response?.cancel().ignore();
+}
+
+/// The exception for a [response] with an error status.
+Exception _exceptionFor(http.Response response) {
+  if (response.statusCode != NetworkConstants.HTTP_TOO_MANY_REQUESTS) {
+    return ErrorResponse(response);
+  }
+  // The header can hold a date in place of the seconds.
+  return TooManyRequestsException(
+    int.tryParse(response.headers["retry-after"] ?? ""),
+  );
 }
 
 /// Handles HTTP responses from Horizon and converts them to typed objects.
@@ -487,7 +629,7 @@ abstract class RequestBuilder {
 ///
 /// Throws:
 /// - [TooManyRequestsException] When rate limit is exceeded (HTTP 429)
-/// - [ErrorResponse] When server returns an error status (HTTP 400+)
+/// - [ErrorResponse] When server returns an error status (HTTP 300+)
 ///
 /// Example usage is typically internal to request builders:
 /// ```dart
@@ -512,20 +654,10 @@ class ResponseHandler<T> {
   ///
   /// Throws:
   /// - [TooManyRequestsException] When HTTP status is 429
-  /// - [ErrorResponse] When HTTP status is 400 or higher
+  /// - [ErrorResponse] When HTTP status is 300 or higher
   T handleResponse(final http.Response response) {
-    // Too Many Requests
-    if (response.statusCode == NetworkConstants.HTTP_TOO_MANY_REQUESTS) {
-      final retryAfterResponseHeader = response.headers["retry-after"];
-      final retryAfter = retryAfterResponseHeader != null
-          ? int.parse(retryAfterResponseHeader)
-          : null;
-      throw TooManyRequestsException(retryAfter);
-    }
-
-    // Other errors
     if (response.statusCode >= NetworkConstants.HTTP_ERROR_STATUS_THRESHOLD) {
-      throw ErrorResponse(response);
+      throw _exceptionFor(response);
     }
 
     T object = ResponseConverter.fromJson<T>(json.decode(response.body));
