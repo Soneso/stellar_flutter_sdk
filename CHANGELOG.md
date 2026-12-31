@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Your app gets the body of an anchor error that does not come as JSON, for example the HTML page of a proxy. SEP-24 and SEP-6 throw an `ErrorResponse`, SEP-38 and SEP-30 the exception of the status, and `postTransaction` of SEP-8 an `UnknownPostTransactionResponse`. In 3.15.0, SEP-24 calls and some error statuses of the other services ended in a `FormatException` without the status.
 - A SEP-45 login with an empty list of signers gets an expiration ledger if the server sets none and an RPC server is known. In 3.15.0, the ledger stayed 0, so the login counted as expired.
 
+### Security
+- The SDK works with `pinenacl` 0.7 too. Version 0.7.0 fixes [GHSA-qxjr-f4cw-wm5p](https://github.com/ilap/pinenacl-dart/security/advisories/GHSA-qxjr-f4cw-wm5p): about one signature in 360 billion came out wrong, and the network refused the transaction. Run `flutter pub upgrade pinenacl` to get it. If another package of your app needs `pinenacl` 0.6, your app keeps 0.6.0. In 3.15.0, the SDK required 0.6.
+
 ## [3.15.0] - 2026-12-23
 
 Version 3.15.0 affects only apps that use smart accounts, the types around `OZSmartAccountKit`, with one exception: `SorobanServer.getContractData`, the first entry under Changed. The [migration guide](documentation/migration/3.15.0.md) has the steps for the breaking changes.
