@@ -18,7 +18,7 @@ jobs:
 
     strategy:
       matrix:
-        flutter-version: ['3.32.x', '3.44.x', '3.47.x']
+        flutter-version: ['3.32.x', '3.47.x', '3.50.x']
 
     steps:
       - name: Checkout repository
@@ -39,22 +39,22 @@ jobs:
       - name: Check formatting
         # example/lib is formatted in the style of the example package's SDK floor, which
         # the preceding pub get resolves; without that resolution the check flags its files.
-        if: matrix.flutter-version == '3.47.x'
+        if: matrix.flutter-version == '3.50.x'
         env:
           FLUTTER_SUPPRESS_ANALYTICS: 'true'
           DASH__SUPPRESS_ANALYTICS: 'true'
         run: dart format --output=none --set-exit-if-changed lib test example/lib tool
 
       - name: Run unit tests (without coverage)
-        if: matrix.flutter-version != '3.47.x'
+        if: matrix.flutter-version != '3.50.x'
         run: flutter test test/unit/
 
       - name: Run unit tests with coverage
-        if: matrix.flutter-version == '3.47.x'
+        if: matrix.flutter-version == '3.50.x'
         run: flutter test test/unit/ --coverage
 
       - name: Upload coverage to Codecov
-        if: matrix.flutter-version == '3.47.x'
+        if: matrix.flutter-version == '3.50.x'
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           use_oidc: true
@@ -78,7 +78,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         with:
-          flutter-version: '3.47.x'
+          flutter-version: '3.50.x'
           channel: 'stable'
 
       # dart2wasm output runs under a Node ESM loader, and WasmGC needs a Node with it
