@@ -301,13 +301,18 @@ class FlutterSDKAnalyzer:
             }
             print("  Found direct endpoint: GET / -> root()")
 
-        # Find all methods that construct URIs with pathSegments
-        # Pattern: _serverURI.replace(pathSegments: ["path"])
-        path_pattern = r'_serverURI\.replace\(pathSegments:\s*\["([^"]+)"\]\)'
+        # Find all methods that construct a request URI in one of these forms:
+        #   _serverURI.replace(pathSegments: ["path"])
+        #   transactions.buildUri(), which is /transactions
+        #   transactions.setSegments(["path"]).buildUri()
+        path_pattern = (
+            r'(?:_serverURI\.replace\(pathSegments:\s*\["([^"]+)"\]\)'
+            r'|\btransactions(?:\.setSegments\(\["([^"]+)"\]\))?\.buildUri\(\))'
+        )
 
         # Find all URI constructions with their context
         for match in re.finditer(path_pattern, content):
-            endpoint_path = "/" + match.group(1)
+            endpoint_path = "/" + (match.group(1) or match.group(2) or "transactions")
 
             # Find the method this URI is in by looking backwards from the match position
             method_start = content.rfind('Future<', 0, match.start())
