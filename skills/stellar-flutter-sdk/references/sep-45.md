@@ -817,7 +817,7 @@ await webAuth.jwtToken('CDZJIDQW5WTPAZ64PGIJGVEIDNK72LL3LKUZWG3G6GWXYQKI2JNIVFNV
 // WRONG: KeyPair.fromAccountId() has no private key and cannot sign
 final publicOnly = KeyPair.fromAccountId(accountId);
 await webAuth.jwtToken(contractId, [publicOnly]);
-// → server rejects (SubmitContractChallengeErrorResponseException)
+// → throws an Exception: the KeyPair has no secret key
 
 // CORRECT: KeyPair.fromSecretSeed() includes the private key
 final signer = KeyPair.fromSecretSeed(secretSeed);
@@ -851,7 +851,8 @@ try {
 // From your app: endpoint (String), signingKey (String)
 // WRONG: pubnet WebAuthForContracts against a testnet anchor
 final webAuth = WebAuthForContracts(endpoint, contractId, signingKey, domain, Network.PUBLIC);
-// → ContractChallengeValidationErrorInvalidServerSignature or InvalidNetworkPassphrase
+// → jwtToken(contractId, [signer]) throws ArgumentError (no RPC server); with sorobanRpcUrl set,
+//   ContractChallengeValidationErrorInvalidNetworkPassphrase or ContractChallengeValidationErrorInvalidServerSignature
 
 // CORRECT: match the network to the anchor's actual network
 final webAuth = WebAuthForContracts(endpoint, contractId, signingKey, domain, Network.TESTNET);

@@ -744,7 +744,7 @@ final webAuth = WebAuth(endpoint, Network.TESTNET, signingKey, domain);
 // WRONG: KeyPair.fromAccountId() has no private key and cannot sign
 final publicOnly = KeyPair.fromAccountId(accountId);
 await webAuth.jwtToken(accountId, [publicOnly]);
-// → server rejects signed challenge (SubmitCompletedChallengeErrorResponseException)
+// → throws an Exception: the KeyPair has no secret key
 
 // CORRECT: KeyPair.fromSecretSeed() includes the private key
 final fullKeyPair = KeyPair.fromSecretSeed(secretSeed);
