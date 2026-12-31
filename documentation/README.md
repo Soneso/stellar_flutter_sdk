@@ -34,7 +34,7 @@ Welcome to the documentation for the Stellar SDK for Flutter. Whether you're bui
 
 ## Tested Examples
 
-All code examples in this documentation are tested. Runnable test files can be found in [`test/docsTest/`](../test/docsTest/).
+Tests for many of the code examples are in [`test/docsTest/`](../test/docsTest/) and [`test/unit/docs/`](../test/unit/docs/).
 
 ## Getting Help
 

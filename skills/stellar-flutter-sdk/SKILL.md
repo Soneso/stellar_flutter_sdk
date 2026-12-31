@@ -2,10 +2,10 @@
 name: stellar-flutter-sdk
 description: Builds Stellar blockchain applications in Flutter/Dart using stellar_flutter_sdk. Use when generating Dart code for transaction building, signing, Horizon API queries, Soroban RPC, smart contract deployment and invocation, smart accounts (OpenZeppelin) with passkey / WebAuthn authentication, XDR encoding/decoding, XDR-JSON, and SEP protocol integration, with async/await and Stream patterns across Android, iOS, and Web. Reach for it when the developer mentions Stellar, blockchain, passkey, smart wallet, or biometric signing in a Flutter app.
 license: MIT
-compatibility: Requires Dart SDK >=3.8.0 <4.0.0 and stellar_flutter_sdk ^3.15.0
+compatibility: Requires Dart SDK >=3.8.0 <4.0.0 and stellar_flutter_sdk ^3.16.0
 metadata:
-  version: "1.14.0"
-  sdk_version: "3.15.0"
+  version: "1.15.0"
+  sdk_version: "3.16.0"
 ---
 
 # Stellar SDK for Flutter
@@ -18,7 +18,7 @@ The Stellar Flutter SDK (`stellar_flutter_sdk`) is a full-featured Dart library 
 
 ```yaml
 dependencies:
-  stellar_flutter_sdk: ^3.15.0
+  stellar_flutter_sdk: ^3.16.0
 ```
 
 > iOS: set the app's deployment target to 15.0 or higher. Passkey smart-account features need iOS 16 at runtime.
@@ -160,7 +160,7 @@ For all Horizon endpoints, advanced queries, and pagination patterns:
 
 ## 3. Horizon API - Streaming
 
-Real-time update patterns using Server-Sent Events (SSE). Set cursor to `"now"` for real-time events. Always store the `StreamSubscription` to cancel later.
+Real-time update patterns using Server-Sent Events (SSE). Set cursor to `"now"` for real-time events.
 
 ### Stream Payments
 
@@ -168,7 +168,8 @@ Real-time update patterns using Server-Sent Events (SSE). Set cursor to `"now"` 
 import 'dart:async';
 
 // From the section Accounts: accountId (String), sdk (StellarSDK)
-// Stream pattern: same for payments, transactions, ledgers, operations, effects, offers
+// Same pattern for transactions, operations, effects, trades, and ledgers (ledgers have no forAccount())
+// Offers and the order book differ: see the Horizon Streaming Guide
 StreamSubscription<OperationResponse> subscription = sdk.payments
     .forAccount(accountId)
     .cursor('now')
@@ -177,13 +178,15 @@ StreamSubscription<OperationResponse> subscription = sdk.payments
   if (response is PaymentOperationResponse) {
     print('${response.amount} ${response.assetCode ?? "XLM"} from ${response.from}');
   }
+}, onError: (error) {
+  print('Stream error: $error');
 });
 
 // Cancel when no longer needed (e.g., in Flutter widget dispose())
 // subscription.cancel();
 ```
 
-When Horizon sends an SSE `close` event or an event fails to parse, the SDK opens a new connection with the same URI and no last event id. If the response ends without a close event, it does not reconnect. So keep the last `pagingToken` and resubscribe with `.cursor(...)`. Connection failures do not reach `onError` but surface as uncaught asynchronous errors; catch them with `runZonedGuarded` or the app's global error handler and watch for silence. Always cancel subscriptions to prevent resource leaks.
+The stream reconnects by itself and continues after the last event it delivered. If the connection drops before the first event, it starts at your cursor again. With `now`, it misses the events in between. Each failed connection and each unreadable event goes to `onError`. Without `onError` it is an uncaught asynchronous error. After an error you need no new subscription. If you do open a new stream, cancel the old subscription first.
 
 For reconnection patterns and all streaming endpoints:
 [Horizon Streaming Guide](./references/horizon_streaming.md)

@@ -424,7 +424,7 @@ try {
   print('Unknown action result: $e');
 
 } on IssuerAccountNotFound catch (e) {
-  // Failed to load issuer account (for authorizationRequired check)
+  // Issuer account does not exist on the network (authorizationRequired check)
   print('Issuer not found: $e');
 
 } catch (e) {

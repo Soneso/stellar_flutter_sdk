@@ -1,7 +1,7 @@
 # SEP-0010 (Stellar Web Authentication) Compatibility Matrix
 
-**Generated:** 2026-12-22 22:03:01  
-**SDK Version:** 3.15.0  
+**Generated:** 2026-12-31 19:11:27  
+**SDK Version:** 3.16.0  
 **SEP Version:** 3.4.1  
 **SEP Status:** Active  
 **SEP URL:** https://github.com/stellar/stellar-protocol/blob/master/ecosystem/sep-0010.md

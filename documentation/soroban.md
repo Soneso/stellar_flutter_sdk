@@ -552,7 +552,7 @@ A `C...` address authorizes through its own `__check_auth`, so `signAuthEntries`
 
 1. Set `signatureExpirationLedger` on the entry's `credentials.innerAddressCredentials` before computing the payload. The signatures commit to this value.
 2. Compute the value the contract's `__check_auth` verifies. `entry.buildPreimage(network)` gives the preimage whose SHA-256 the signers sign. `entry.sign(keyPair, network)` writes the signature in the account format, a vector of public key and signature maps. Other signature formats go into `innerAddressCredentials.signature`.
-3. Attach the entries with `tx.tx!.setSorobanAuth(entries)` on the `AssembledTransaction` that `transfer` returned. Do not call `simulate()` on it again. That replaces the entries with the simulation's and adds a second resource fee.
+3. Attach the entries with `tx.tx!.setSorobanAuth(entries)` on the `AssembledTransaction` that `transfer` returned. Do not call `simulate()` on it again. That overwrites the signed entries.
 4. Simulate in enforcing mode with `SorobanServer.simulateTransaction(SimulateTransactionRequest(tx.tx!, authMode: 'enforce'))`, and check the response's `error` and `resultError`.
 5. Assign the response's `transactionData` to `tx.tx!.sorobanTransactionData`, and set `tx.tx!.fee` to the inclusion fee, which is `MethodOptions.fee` (100 by default), plus its `minResourceFee`. `addResourceFee` adds to a fee that already holds the first simulation's resource fee. The signed entries stay.
 6. Sign and submit with `tx.signAndSend()`. `sign()` clones the current transaction. Delegated signatures are covered in [Delegated Authorization](#delegated-authorization).
@@ -682,7 +682,7 @@ String futureContractId = Address.deriveContractId(
 
 ## AssembledTransaction
 
-Fine-grained control over the transaction lifecycle. Use `buildInvokeMethodTx()` instead of `invokeMethod()` when you need to inspect simulation results, add memos, or handle multi-signature workflows.
+Fine-grained control over the transaction lifecycle. Use `buildInvokeMethodTx()` instead of `invokeMethod()` when you need to inspect simulation results, change the transaction before its simulation, or handle multi-signature workflows.
 
 ### Building Without Submitting
 
@@ -703,8 +703,8 @@ SorobanClient client = await SorobanClient.forClientOptions(
 
 // Build without submitting
 AssembledTransaction tx = await client.buildInvokeMethodTx(
-  name: 'transfer',
-  args: [XdrSCVal.forSymbol('test')],
+  name: 'hello',
+  args: [XdrSCVal.forSymbol('World')],
 );
 ```
 
@@ -740,7 +740,7 @@ if (tx.isReadCall()) {
 
 ### Modifying Before Submission
 
-Skip automatic simulation to modify the transaction (e.g., add memo) before simulating.
+Skip automatic simulation to modify the transaction before simulating, for example to set a fixed time window.
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
@@ -752,8 +752,14 @@ AssembledTransaction tx = await client.buildInvokeMethodTx(
   methodOptions: MethodOptions(simulate: false),
 );
 
+// Time window in Unix seconds; replace opensAt and closesAt with yours
+int now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+int opensAt = now - 60;
+int closesAt = now + 60;
+
 // Modify the raw transaction builder
-tx.raw!.addMemo(MemoText('My memo'));
+tx.raw!.addPreconditions(TransactionPreconditions()
+  ..timeBounds = TimeBounds(opensAt, closesAt));
 
 // Now simulate and submit
 await tx.simulate();
@@ -792,8 +798,13 @@ AssembledTransaction tx = await client.buildInvokeMethodTx(
   args: [
     XdrSCVal.forAccountAddress(alice.accountId),
     XdrSCVal.forAccountAddress(bob.accountId),
-    XdrSCVal.forI128Parts(BigInt.zero, BigInt.from(1000)),
-    XdrSCVal.forI128Parts(BigInt.zero, BigInt.from(500)),
+    // token_a and token_b, the contracts of the two tokens; replace both with yours
+    XdrSCVal.forContractAddress('CCTHWH6DJQY6N2HSPVOFNKFT3FBM4MFBVEXXOAQ6UOS7BTML4JDRSXQP'),
+    XdrSCVal.forContractAddress('CAGRIGZCFEYDOPSFJRJVUYLIN53H3BELSKM2BJ5OWW6MHSWR3DP6MACS'),
+    XdrSCVal.forI128Parts(BigInt.zero, BigInt.from(1000)), // amount_a
+    XdrSCVal.forI128Parts(BigInt.zero, BigInt.from(4500)), // min_b_for_a
+    XdrSCVal.forI128Parts(BigInt.zero, BigInt.from(5000)), // amount_b
+    XdrSCVal.forI128Parts(BigInt.zero, BigInt.from(950)), // min_a_for_b
   ],
 );
 
@@ -988,6 +999,7 @@ Create XDR values manually for contract arguments.
 Basic data types like numbers, booleans, and strings.
 
 ```dart
+import 'dart:typed_data';
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 XdrSCVal boolVal = XdrSCVal.forBool(true);
@@ -1091,9 +1103,9 @@ List<XdrSCVal> args = spec.funcArgsToXdrSCValues('swap', {
   'token_a': 'CCTHWH6DJQY6N2HSPVOFNKFT3FBM4MFBVEXXOAQ6UOS7BTML4JDRSXQP',
   'token_b': 'CAGRIGZCFEYDOPSFJRJVUYLIN53H3BELSKM2BJ5OWW6MHSWR3DP6MACS',
   'amount_a': 1000,         // Auto-converts to i128
-  'min_b_for_a': 950,
-  'amount_b': 500,
-  'min_a_for_b': 450,
+  'min_b_for_a': 4500,
+  'amount_b': 5000,
+  'min_a_for_b': 950,
 });
 
 // Explore contract functions
@@ -1412,9 +1424,10 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 SorobanServer server = SorobanServer('https://soroban-testnet.stellar.org:443');
 
-// Get events starting from ledger 12345
+// Get the events of the last 100 ledgers
+GetLatestLedgerResponse latest = await server.getLatestLedger();
 GetEventsResponse response = await server.getEvents(
-  GetEventsRequest(startLedger: 12345),
+  GetEventsRequest(startLedger: latest.sequence! - 100),
 );
 
 if (response.events != null) {
@@ -1438,21 +1451,22 @@ SorobanServer server = SorobanServer('https://soroban-testnet.stellar.org:443');
 // The id names a deployed contract; replace it with yours.
 String contractId = 'CCTHWH6DJQY6N2HSPVOFNKFT3FBM4MFBVEXXOAQ6UOS7BTML4JDRSXQP';
 
-// Filter: any first topic, "transfer" as second topic
+// Filter: "transfer" as first topic, then any further topics
 EventFilter filter = EventFilter(
   type: 'contract',
   contractIds: [contractId],
   topics: [
     TopicFilter([
-      '*', // Wildcard for first topic
       XdrSCVal.forSymbol('transfer').toBase64EncodedXdrString(),
+      '**',
     ]),
   ],
 );
 
+GetLatestLedgerResponse latest = await server.getLatestLedger();
 GetEventsResponse response = await server.getEvents(
   GetEventsRequest(
-    startLedger: 12345,
+    startLedger: latest.sequence! - 100,
     filters: [filter],
   ),
 );
@@ -1646,11 +1660,8 @@ tx.sign(keyPair, Network.TESTNET);
 SendTransactionResponse sendResponse = await server.sendTransaction(tx);
 
 // Poll for result
-GetTransactionResponse txResponse;
-do {
-  await Future.delayed(Duration(seconds: 3));
-  txResponse = await server.getTransaction(sendResponse.hash!);
-} while (txResponse.status == GetTransactionResponse.STATUS_NOT_FOUND);
+GetTransactionResponse txResponse =
+    await server.pollTransaction(sendResponse.hash!);
 
 if (txResponse.status == GetTransactionResponse.STATUS_SUCCESS) {
   String? wasmHash = txResponse.getWasmId();
@@ -1765,8 +1776,12 @@ tx.sign(keyPair, Network.TESTNET);
 
 // Submit and poll for result
 SendTransactionResponse sendResponse = await server.sendTransaction(tx);
-// Poll getTransaction until success, then get result:
-// XdrSCVal? result = txResponse.getResultValue();
+GetTransactionResponse txResponse =
+    await server.pollTransaction(sendResponse.hash!);
+
+if (txResponse.status == GetTransactionResponse.STATUS_SUCCESS) {
+  XdrSCVal? result = txResponse.getResultValue();
+}
 ```
 
 ### Deploy Stellar Asset Contract (SAC)

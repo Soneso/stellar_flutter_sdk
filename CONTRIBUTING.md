@@ -13,7 +13,7 @@ Open a feature request issue and describe the use case and the proposed behavior
 ## Setting up
 
 - Flutter at or above the floor in `pubspec.yaml`; the CI matrix in `.github/workflows/tests.yml` names the tested versions. The Commands section of `AGENTS.md` has the dependency, analysis, format, and test commands.
-- Chrome for the browser suites, and Node with WasmGC support for the smoke test.
+- Chrome for the browser suites, and Node 24.15 or later for the smoke test.
 - For the XDR generator: Docker, or Ruby with Bundler for the setup without Docker. For the SEP-51 tools: Python 3 and Rust's cargo for the pinned reference CLI. For the compatibility matrices: Python 3, network, and the sibling clones the generator README names; a GitHub token raises the API rate limit. Each tool's README under `tools/` names its requirements.
 
 Run the unit suite as `AGENTS.md` describes before you change anything, so you know the baseline is green on your machine.

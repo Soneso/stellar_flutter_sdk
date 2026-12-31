@@ -109,11 +109,11 @@ Muxed accounts (M... addresses) bundle a user ID with a G... account. This lets 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
-final webAuth = await WebAuth.fromDomain('testanchor.stellar.org', Network.TESTNET);
+final webAuth = await WebAuth.fromDomain('anchor.example.com', Network.TESTNET);
 final userKeyPair = KeyPair.fromSecretSeed('SBUFKERJDFHSPHX6NFJ3YZJ7HWDBHSTPSGCWDJZ2MCCN566MTPKINC3V');
 
 // Create muxed account with user ID embedded in the address
-final muxedAccount = MuxedAccount(userKeyPair.accountId, 1234567890);
+final muxedAccount = MuxedAccount(userKeyPair.accountId, BigInt.from(1234567890));
 
 final jwtToken = await webAuth.jwtToken(
   muxedAccount.accountId, // Returns M... address
@@ -212,18 +212,17 @@ final jwtToken = await webAuth.jwtToken(
 
 ### Multiple home domains
 
-When an anchor serves multiple domains from the same authentication server, specify which domain the challenge should be issued for.
+When an anchor serves multiple domains from the same authentication server, create one `WebAuth` instance per domain. The SDK refuses a challenge for another domain.
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
-final webAuth = await WebAuth.fromDomain('testanchor.stellar.org', Network.TESTNET);
+final webAuth = await WebAuth.fromDomain('other-domain.com', Network.TESTNET);
 final userKeyPair = KeyPair.fromSecretSeed('SBUFKERJDFHSPHX6NFJ3YZJ7HWDBHSTPSGCWDJZ2MCCN566MTPKINC3V');
 
 final jwtToken = await webAuth.jwtToken(
   userKeyPair.accountId,
   [userKeyPair],
-  homeDomain: 'other-domain.com', // Request challenge for specific domain
 );
 ```
 
@@ -382,8 +381,6 @@ final jwtToken = await authenticateWithRetry(webAuth, userKeyPair.accountId, [us
 - **Use the correct network.** Ensure you pass `Network.TESTNET` or `Network.PUBLIC` matching the server's network.
 
 The SDK automatically validates challenges (sequence number, signatures, time bounds, operations) and throws specific exceptions if anything looks wrong.
-
-> **Note:** The SDK does not currently support Authorization headers when requesting challenges (SEP-10 v3.4.0 feature). Most servers don't require this, as it's an optional feature that servers may implement to restrict or rate-limit challenge generation.
 
 ## Testing
 

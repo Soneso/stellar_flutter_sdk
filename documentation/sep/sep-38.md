@@ -168,7 +168,7 @@ SEP38PricesResponse prices = await quoteService.prices(
   sellAsset: 'iso4217:BRL',
   sellAmount: '500',
   sellDeliveryMethod: 'PIX',
-  countryCode: 'BRA',
+  countryCode: 'BR',
   jwtToken: jwtToken,
 );
 
@@ -240,7 +240,7 @@ SEP38PriceResponse price = await quoteService.price(
   buyAsset: 'stellar:USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN',
   sellAmount: '500',
   sellDeliveryMethod: 'PIX',
-  countryCode: 'BRA',
+  countryCode: 'BR',
   jwtToken: jwtToken,
 );
 ```
@@ -339,7 +339,7 @@ SEP38PostQuoteRequest request = SEP38PostQuoteRequest(
   buyAsset: 'stellar:USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN',
   sellAmount: '1000',
   sellDeliveryMethod: 'ACH',
-  countryCode: 'BRA',
+  countryCode: 'BR',
 );
 
 SEP38QuoteResponse quote = await quoteService.postQuote(request, jwtToken);
@@ -484,7 +484,7 @@ try {
 
 ## Further reading
 
-- [SDK test cases](../../test/integration/sep0038_test.dart) - Examples of all SEP-38 functionality
+- [SDK test cases](../../test/unit/docs/sep_38_test.dart) - Examples of all SEP-38 functionality
 
 ## Reference
 

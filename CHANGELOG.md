@@ -7,32 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.16.0] - 2026-12-31
+
 ### Fixed
-- SEP-10: `WebAuth.jwtToken` logs in at the domain you passed to `WebAuth.fromDomain`, also when the server serves several domains. In 3.15.0, the request named this domain only if you passed it a second time, as `homeDomain`. Without it, such a login could fail with `ChallengeValidationErrorInvalidHomeDomain`.
-- Horizon streams continue after the last record they delivered when the SDK reconnects. In 3.15.0, every new connection started at the cursor the app had passed, so an app received the same records again, or could miss some with `cursor('now')`. The stream of the offers of an account delivers each offer once; in 3.15.0, the open offers came again with each reconnect.
-- Horizon streams report each failed connection through `onError` and then reconnect: `TooManyRequestsException` for the status 429, `ErrorResponse` for another status, and an exception of the HTTP client, such as `ClientException`, for a broken connection. In 3.15.0, the stream stopped after a failed connection without a call of `onError` or `onDone`.
-- If you call `simulate()` on a contract call that the SDK has already simulated, the fee is the one from `MethodOptions` plus the resource fee of the new simulation. In 3.15.0, the new resource fee was added to the previous one, so the transaction offered a higher fee than it needed.
-- The transaction that restores archived contract data before a call offers the fee from `MethodOptions` plus its resource fee. In 3.15.0, it contained the resource fee twice.
-- `SorobanClient.install`, `deploy` and `deployFromExternalRef` name the hash and the result XDR of a transaction that failed on the network. In 3.15.0, the error said only that the wasm hash or the contract ID was missing.
-- A contract call with `force: true` throws `SorobanSimulationException` with the reason when its simulation fails. In 3.15.0, the SDK sent the call anyway, and the error did not name the reason.
-- `getResultValue()` returns the return value of a contract call also for the transactions of `SorobanServer.getTransactions`. In 3.15.0, it was null there.
-- `toXdrJson()` also writes the largest u128 and u256 values that you create with `XdrSCVal.forU128BigInt` and `forU256BigInt`. In 3.15.0, it threw a `FormatException` for a u128 from 2^127 and a u256 from 2^255. The XDR itself stays the same.
-- Canceling the subscription of a Horizon stream closes its connection. In 3.15.0, the connection stayed open until Horizon ended it.
+
+#### Horizon
+- When a Horizon stream reconnects, it continues after the last record it delivered. In 3.15.0, records came again or, with `cursor('now')`, were missing. A stream with `cursor('now')` can still miss records until it has delivered its first one; pass a saved paging token if your app needs every record.
+- The stream of an account's offers delivers each offer once. In 3.15.0, each reconnect delivered the open offers again. If your app used this to see changed amounts, query the offers.
+- When the connection of a Horizon stream fails, `onError` receives a `TooManyRequestsException`, an `ErrorResponse` or an exception of the HTTP client, and the stream reconnects. Pass `onError`, otherwise each failure is an uncaught error. Remove code that opens a new stream after a failure, otherwise both deliver. In 3.15.0, the stream stopped without calling `onError` or `onDone`.
+- Canceling the subscription of a Horizon stream closes its connection. In 3.15.0, it stayed open until Horizon ended it.
+- If the URL of your Horizon server has a path, such as `https://horizon.example/v1`, every method that submits a transaction sends to this path. In 3.15.0, they sent to the root of the host.
+- `rateLimitLimit`, `rateLimitRemaining` and `rateLimitReset` of a Horizon response hold the numbers that the server sends. `rateLimitReset` is in seconds, not a timestamp. In 3.15.0, they stayed null.
 - `TooManyRequestsException.retryAfter` is null when the server names a date in place of seconds. In 3.15.0, the request threw a `FormatException`.
-- Custom headers that you pass as `httpRequestHeaders` to a SEP-2 lookup of `Federation` reach the federation server. In 3.15.0, only the request for the `stellar.toml` carried them. In a web app, the federation server must allow them through CORS.
-- Local times such as `DateTime.now()` go to an anchor in UTC, as `expireAfter` in a SEP-38 quote and as `noOlderThan` in the transaction lists of SEP-6 and SEP-24. In 3.15.0, they went out without a time zone, and an anchor could refuse the request or read another moment from them.
-- `StellarToml.fromDomain` and `StellarToml.currencyFromUrl` read a `stellar.toml` as UTF-8, also when the server does not name the encoding, and accept a byte order mark at the start. In 3.15.0, accents and symbols in names and descriptions came out wrong for such a server ("ZÃ¼rich" in place of "Zürich"), and the SDK refused a file with a byte order mark.
-- In a web app, the browser asks the server whether a `stellar.toml` has changed before it uses its own copy, if you pass no `httpClient`. In 3.15.0, it could answer with an old copy after an anchor had changed its signing key or the address of a service.
-- `TransferServerService.patchTransaction`, the SEP-6 update for anchors that still use the deprecated `fields` of `/info`, sends the values as JSON, as SEP-6 defines. In 3.15.0, it sent a form.
-- If the URL of your Horizon server has a path, such as `https://horizon.example/v1`, `submitTransaction`, `submitAsyncTransaction` and the methods for fee bump transactions send below this path, as reads do. In 3.15.0, they sent to the root of the host. A slash at the end of the path is allowed.
-- `rateLimitLimit`, `rateLimitRemaining` and `rateLimitReset` of a Horizon response hold the numbers that the server sends. In 3.15.0, they stayed null. `rateLimitReset` holds seconds, not a timestamp.
-- A SEP-45 login for which your app sets neither an RPC server nor `signatureExpirationLedger` throws an `ArgumentError` that says so, except on testnet, where the SDK has a default server. In 3.15.0, the SDK asked `https://soroban.stellar.org` in this case, a website, and the login failed without naming the cause.
-- `RegulatedAssetsService.authorizationRequired` (SEP-8) throws `IssuerAccountNotFound` only when the issuer account does not exist. Catch `TooManyRequestsException`, `ErrorResponse` and `ClientException` too, for example for a phone that is offline. In 3.15.0, the method threw `IssuerAccountNotFound` for every failure.
-- Your app gets the body of an anchor error that does not come as JSON, for example the HTML page of a proxy. SEP-24 and SEP-6 throw an `ErrorResponse`, SEP-38 and SEP-30 the exception of the status, and `postTransaction` of SEP-8 an `UnknownPostTransactionResponse`. In 3.15.0, SEP-24 calls and some error statuses of the other services ended in a `FormatException` without the status.
-- A SEP-45 login with an empty list of signers gets an expiration ledger if the server sets none and an RPC server is known. In 3.15.0, the ledger stayed 0, so the login counted as expired.
+
+#### Contracts
+- The fee of a contract call that you simulate again with `AssembledTransaction.simulate()`, and of the transaction that restores archived contract data before a call, is `MethodOptions.fee` plus the resource fee. In 3.15.0, the resource fee counted twice, and the restore transaction ignored `MethodOptions.fee`. Raise `MethodOptions.fee` if these transactions do not go through on a busy network.
+- When a transaction of `SorobanClient.install`, `deploy` or `deployFromExternalRef` fails on the network, the exception names its hash and result XDR. In 3.15.0, it said only that the wasm hash or the contract ID was missing.
+- When the simulation of a contract call with `force: true` fails, the SDK throws `SorobanSimulationException` with the reason. In 3.15.0, it sent the call anyway.
+- `TransactionInfo.getResultValue()`, for a transaction from `SorobanServer.getTransactions`, returns the return value of a contract call. In 3.15.0, it was null.
+- `toXdrJson()` also writes a u128 of 2^127 or more and a u256 of 2^255 or more that you create with `XdrSCVal.forU128BigInt` or `forU256BigInt`. In 3.15.0, it threw a `FormatException`.
+
+#### Login
+- SEP-10: `WebAuth.jwtToken` names the domain of your `WebAuth` in its request, so a login at a server for several domains needs no `homeDomain`. In 3.15.0, such a login could fail with `ChallengeValidationErrorInvalidHomeDomain`. If you send a token of your own in the `Authorization` header of this request, add the claim `home_domain` with the domain of your `WebAuth`.
+- SEP-45: outside testnet, a login with signers throws an `ArgumentError` when your app sets no RPC server and no expiration ledger. Set `sorobanRpcUrl` or `sorobanServer`, or pass `signatureExpirationLedger`. In 3.15.0, the login failed without naming the cause.
+- SEP-45: a login with an empty list of signers gets an expiration ledger from the RPC server if the anchor sets none. Outside testnet, set `sorobanRpcUrl` or `sorobanServer` for this case. In 3.15.0, the login counted as expired.
+
+#### Anchors
+- `StellarToml.fromDomain` and `StellarToml.currencyFromUrl` read a `stellar.toml` as UTF-8. In 3.15.0, names came out wrong ("ZÃ¼rich" in place of "Zürich") when the server named no encoding or another one. Remove code of yours that repairs such names.
+- In a web app, the browser asks the server whether a `stellar.toml` has changed before it uses its own copy, if you pass no `httpClient`. In 3.15.0, your app could get an old signing key or service address.
+- SEP-2: the `httpRequestHeaders` of a `Federation` lookup also go to the federation server. In a web app, this server must allow them through CORS, otherwise the lookup fails. In 3.15.0, only the request for the `stellar.toml` carried them.
+- Local times such as `DateTime.now()` go to an anchor in UTC, as `expireAfter` in a SEP-38 quote and as `noOlderThan` in the transaction lists of SEP-6 and SEP-24. In 3.15.0, they carried no time zone, and an anchor could refuse the request or read another moment. Remove code of yours that shifts a local time by hand.
+- SEP-6: `TransferServerService.patchTransaction` sends JSON. In 3.15.0, it sent a form.
+- SEP-8: `RegulatedAssetsService.authorizationRequired` throws `IssuerAccountNotFound` only when the issuer account does not exist. Catch `TooManyRequestsException`, `ErrorResponse` and `ClientException` too. In 3.15.0, it threw `IssuerAccountNotFound` for every failure.
+- When an anchor answers a SEP-6, SEP-8, SEP-24, SEP-30 or SEP-38 request with an error that is not JSON, such as the HTML page of a proxy, your app gets its text. SEP-6 and SEP-24 throw it in an `ErrorResponse`, SEP-30 and SEP-38 in the exception of the status, and `postTransaction` of SEP-8 in an `UnknownPostTransactionResponse`. In 3.15.0, SEP-24 calls and some error statuses of the others ended in a `FormatException`.
 
 ### Security
-- The SDK works with `pinenacl` 0.7 too. Version 0.7.0 fixes [GHSA-qxjr-f4cw-wm5p](https://github.com/ilap/pinenacl-dart/security/advisories/GHSA-qxjr-f4cw-wm5p): about one signature in 360 billion came out wrong, and the network refused the transaction. Run `flutter pub upgrade pinenacl` to get it. If another package of your app needs `pinenacl` 0.6, your app keeps 0.6.0. In 3.15.0, the SDK required 0.6.
+- The SDK works with `pinenacl` 0.7 too. Version 0.7.0 fixes [GHSA-qxjr-f4cw-wm5p](https://github.com/ilap/pinenacl-dart/security/advisories/GHSA-qxjr-f4cw-wm5p): about one signature in 360 billion came out wrong, and the network refused the transaction. Run `flutter pub upgrade pinenacl` to get it. If another package of your app needs `pinenacl` 0.6, your app keeps 0.6.0 until that package allows 0.7.
 
 ## [3.15.0] - 2026-12-23
 
