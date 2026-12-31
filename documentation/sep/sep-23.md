@@ -166,7 +166,7 @@ String muxedAccountId =
 // Validate M-address format
 StrKey.isValidStellarMuxedAccountId(muxedAccountId); // true
 
-// Decode to raw binary (40 bytes: 8-byte ID + 32-byte public key)
+// Decode to raw binary (40 bytes: 32-byte public key + 8-byte ID)
 Uint8List rawData = StrKey.decodeStellarMuxedAccountId(muxedAccountId);
 
 // Encode raw binary back to M-address

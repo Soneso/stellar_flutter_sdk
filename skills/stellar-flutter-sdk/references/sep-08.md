@@ -636,7 +636,7 @@ try {
   print('stellar.toml incomplete: $e');
 
 } on IssuerAccountNotFound catch (e) {
-  // authorizationRequired() could not load issuer account from Horizon
+  // authorizationRequired(): the issuer account does not exist on the network
   print('Issuer account not found: $e');
 
 } on UnknownPostTransactionResponse catch (e) {

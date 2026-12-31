@@ -104,7 +104,7 @@ WebAuthForContracts(
   Network network, {
   http.Client? httpClient,
   Map<String, String>? httpRequestHeaders,
-  String? sorobanRpcUrl,     // defaults to soroban-testnet.stellar.org / soroban.stellar.org
+  String? sorobanRpcUrl,     // default on testnet: https://soroban-testnet.stellar.org, none elsewhere
   SorobanServer? sorobanServer, // RPC client to use instead of one built from sorobanRpcUrl
 })
 ```
@@ -123,8 +123,9 @@ WebAuthForContracts(endpoint, webAuthContractId, serverSigningKey, domain, Netwo
 
 ### Custom Soroban RPC URL
 
-By default the SDK uses `https://soroban-testnet.stellar.org` (testnet) or
-`https://soroban.stellar.org` (pubnet). Pass `sorobanRpcUrl` to override.
+On testnet the SDK uses `https://soroban-testnet.stellar.org` by default. On any other network, pass
+`sorobanRpcUrl` or `sorobanServer`. `fromDomain()` has no `sorobanRpcUrl`: pass
+`sorobanServer: SorobanServer(url)`.
 
 ```dart
 // From your app: serverSigningKey (String), webAuthContractId (String)
@@ -147,7 +148,7 @@ final webAuth = WebAuthForContracts(
 1. GET challenge from server (`authorization_entries` + optional `network_passphrase`)
 2. Validate `network_passphrase` if present
 3. Decode and validate all authorization entries (contract address, function name, args, server signature, nonce consistency)
-4. Auto-fetch current ledger via Soroban RPC to set `signatureExpirationLedger` (if signers provided and no explicit expiration)
+4. Auto-fetch current ledger via Soroban RPC to set `signatureExpirationLedger`, unless you pass one. Without signers, this happens only if `signatureExpirationLedger` of the client entry is 0
 5. Sign the client authorization entry with the provided keypairs
 6. POST signed entries to server and return the JWT token string
 
@@ -188,7 +189,7 @@ final jwtTokenWithOptions = await webAuth.jwtToken(
 );
 ```
 
-**Signature expiration:** When signers are provided and `signatureExpirationLedger` is `null`, the SDK calls `SorobanServer.getLatestLedger()` and sets expiration to `sequence + 10` (~50–60 seconds). If the signers array is empty, this Soroban RPC call is skipped entirely.
+**Signature expiration:** When signers are provided and `signatureExpirationLedger` is `null`, the SDK calls `SorobanServer.getLatestLedger()` and sets expiration to `sequence + 10` (about 50 to 60 seconds). With signers, but neither an RPC server nor `signatureExpirationLedger`, `jwtToken()` throws `ArgumentError`.
 
 **Protocol 27 credentials (CAP-71):** signing accepts `ADDRESS`, `ADDRESS_V2`, and `ADDRESS_WITH_DELEGATES` entries and preserves the arm, with no flow change. `jwtToken` and `signAuthorizationEntries` sign the top-level node only. For a delegate node, this code replaces steps 5 and 6 of the [step-by-step flow](#step-by-step-authentication): it signs the entries and sends them. It sets the expiration ledger on the client entry before any signature, because the signed payload covers that ledger.
 
@@ -221,7 +222,7 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 final webAuth = await WebAuthForContracts.fromDomain('anchor.example.com', Network.TESTNET);
 
-// Empty signers list — no signatures added, no Soroban RPC call made
+// Empty signers list: no signatures added
 final jwtToken = await webAuth.jwtToken(
   'CDZJIDQW5WTPAZ64PGIJGVEIDNK72LL3LKUZWG3G6GWXYQKI2JNIVFNV',
   [],
@@ -508,7 +509,8 @@ try {
 
 } on ArgumentError catch (e) {
   // Bad parameters: non-C... clientAccountId, clientDomain without signing means,
-  // invalid constructor args (wrong prefixes, bad URL, empty domain)
+  // invalid constructor args (wrong prefixes, bad URL, empty domain),
+  // signers without an RPC server or signatureExpirationLedger
   print('Invalid arguments: $e');
 
 } on NoWebAuthForContractsEndpointFoundException catch (e) {
@@ -599,7 +601,7 @@ try {
 
 | Exception class | Trigger | Notes |
 |-----------------|---------|-------|
-| `ArgumentError` (Dart built-in) | Non-C... clientAccountId; clientDomain without signing means; bad constructor params | Fix calling code |
+| `ArgumentError` (Dart built-in) | Non-C... clientAccountId; clientDomain without signing means; bad constructor params; signers without an RPC server or `signatureExpirationLedger` | Fix calling code |
 | `NoWebAuthForContractsEndpointFoundException` | `fromDomain()`: stellar.toml missing `WEB_AUTH_FOR_CONTRACTS_ENDPOINT`; field `domain` | Check domain supports SEP-45 |
 | `NoWebAuthContractIdFoundException` | `fromDomain()`: stellar.toml missing `WEB_AUTH_CONTRACT_ID`; field `domain` | Check domain supports SEP-45 |
 | `MissingClientDomainForContractAuthException` | `clientDomainSigningCallback` provided without `clientDomain` | Add `clientDomain` parameter |

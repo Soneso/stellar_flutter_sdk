@@ -368,7 +368,7 @@ StellarToml stellarToml = await StellarToml.fromDomain(
 
 Use these tools to validate your stellar.toml configuration:
 
-- **[Stellar Anchor Validator](https://anchor-tests.stellar.org/)** - Test suite for anchor implementations, including stellar.toml validation
+- **[Stellar Anchor Tests](https://github.com/stellar/stellar-anchor-tests)** - Test suite for anchor implementations, including stellar.toml validation
 - **[stellar.toml checker](https://stellar.sui.li)** - Quick validation tool for stellar.toml files
 
 ## Related SEPs

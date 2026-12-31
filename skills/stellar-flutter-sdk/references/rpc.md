@@ -365,8 +365,9 @@ Retrieve a paginated list of transactions from ledger history.
 
 ```dart
 // From the setup above: server (SorobanServer)
+final latest = await server.getLatestLedger();
 final request = GetTransactionsRequest(
-  startLedger: 1000,
+  startLedger: latest.sequence! - 100, // the server keeps only recent ledgers
   paginationOptions: PaginationOptions(limit: 50),
 );
 
@@ -402,14 +403,15 @@ final filter = EventFilter(
   contractIds: [contractId], // the C... id of the contract
   topics: [
     TopicFilter([
-      '*',
       XdrSCVal.forSymbol('transfer').toBase64EncodedXdrString(),
+      '**', // any further topics
     ]),
   ],
 );
 
+final latest = await server.getLatestLedger();
 final request = GetEventsRequest(
-  startLedger: 1000,
+  startLedger: latest.sequence! - 100, // the server keeps only recent ledgers
   filters: [filter],
   paginationOptions: PaginationOptions(limit: 100),
 );
@@ -433,7 +435,7 @@ if (response.events != null) {
 - `"system"` -- system-level events (e.g., TTL extensions)
 - `"diagnostic"` -- diagnostic events (includes internal host function calls)
 
-**TopicFilter:** Takes a list of segment matchers. Use `"*"` as a wildcard for any segment, base64-encoded `XdrSCVal` for exact match.
+**TopicFilter:** Takes a list of segment matchers. Use `"*"` as a wildcard for one segment, `"**"` at the end for any further segments, base64-encoded `XdrSCVal` for exact match.
 
 ---
 
