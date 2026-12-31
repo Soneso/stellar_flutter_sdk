@@ -21,7 +21,7 @@ When you resolve a Stellar address like `bob*example.com`, this happens:
 1. **Parse the address** - Split on `*` to get username (`bob`) and domain (`example.com`)
 2. **Fetch stellar.toml** - Download `https://example.com/.well-known/stellar.toml`
 3. **Find federation server** - Extract the `FEDERATION_SERVER` URL from the TOML
-4. **Query federation server** - Make GET request: `FEDERATION_SERVER/federation?q=bob*example.com&type=name`
+4. **Query federation server** - Make GET request: `FEDERATION_SERVER?q=bob*example.com&type=name`
 5. **Get account details** - Server returns account ID and optional memo
 
 The SDK handles this entire flow automatically with `Federation.resolveStellarAddress()`.

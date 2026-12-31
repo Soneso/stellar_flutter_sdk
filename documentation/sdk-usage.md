@@ -270,10 +270,10 @@ Transaction memoTransaction = TransactionBuilder(account)
 
 // Time bounds (valid for next 5 minutes)
 int now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-TimeBounds timeBounds = TimeBounds(now, now + 300);
+TimeBounds timeBounds = TimeBounds(0, now + 300); // 0: no earliest time
 Transaction timeBoundTransaction = TransactionBuilder(account)
     .addOperation(operation)
-    .addTimeBounds(timeBounds)
+    .addPreconditions(TransactionPreconditions()..timeBounds = timeBounds)
     .build();
 
 // Custom fee (stroops per operation, default 100)
@@ -384,16 +384,17 @@ Page<PathResponse> pathsPage = await sdk.strictSendPaths
 
 // Find the path with the best destination amount
 List<PathResponse> paths = pathsPage.records;
-if (paths.isNotEmpty) {
-  PathResponse bestPath = paths[0];
-  for (PathResponse p in paths) {
-    if (double.parse(p.destinationAmount) > double.parse(bestPath.destinationAmount)) {
-      bestPath = p;
-    }
-  }
-  String destMin = bestPath.destinationAmount; // expected USD amount
-  List<Asset> path = bestPath.path;            // intermediate assets
+if (paths.isEmpty) {
+  throw Exception("No path found");
 }
+PathResponse bestPath = paths[0];
+for (PathResponse p in paths) {
+  if (double.parse(p.destinationAmount) > double.parse(bestPath.destinationAmount)) {
+    bestPath = p;
+  }
+}
+String destMin = bestPath.destinationAmount; // expected USD amount
+List<Asset> path = bestPath.path;            // intermediate assets
 ```
 
 Then build the path payment operation:
@@ -416,23 +417,24 @@ For strict receive (recipient gets exact amount, you pay variable):
 ```dart
 // Find paths: "If recipient needs exactly 100 USD, how much XLM do I send?"
 Page<PathResponse> pathsPage = await sdk.strictReceivePaths
-    .sourceAccount("GSENDER...")
+    .sourceAssets([xlm])
     .destinationAsset(usdAsset)
     .destinationAmount("100")
     .execute();
 
 // Find the path with the lowest source amount (least XLM to send)
 List<PathResponse> paths = pathsPage.records;
-if (paths.isNotEmpty) {
-  PathResponse bestPath = paths[0];
-  for (PathResponse p in paths) {
-    if (double.parse(p.sourceAmount) < double.parse(bestPath.sourceAmount)) {
-      bestPath = p;
-    }
-  }
-  String sendMax = bestPath.sourceAmount; // max XLM needed
-  List<Asset> path = bestPath.path;
+if (paths.isEmpty) {
+  throw Exception("No path found");
 }
+PathResponse bestPath = paths[0];
+for (PathResponse p in paths) {
+  if (double.parse(p.sourceAmount) < double.parse(bestPath.sourceAmount)) {
+    bestPath = p;
+  }
+}
+String sendMax = bestPath.sourceAmount; // max XLM needed
+List<Asset> path = bestPath.path;
 
 // Strict receive: receive exactly 100 USD, send at most $sendMax XLM
 PathPaymentStrictReceiveOperation pathPaymentOp = PathPaymentStrictReceiveOperationBuilder(
@@ -463,18 +465,18 @@ CreateAccountOperation createOp = CreateAccountOperationBuilder(
 
 #### Merge Account
 
-Close an account and transfer all its assets to another account. The merged account is removed from the ledger.
+Close an account and transfer its XLM balance to another account. The merged account is removed from the ledger.
 
 The account being merged is the operation's source account. If not set, it defaults to the transaction's source account.
 
-The destination account must have trustlines for all non-XLM assets the account to be merged holds, otherwise the operation fails.
+Before the merge, move all other assets out of the account and remove its trustlines, offers, and data entries. Otherwise the operation fails.
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 // Merge the transaction's source account into destination
 AccountMergeOperation mergeOp = AccountMergeOperationBuilder(
-  "GDEST...", // destination receives all XLM and other assets
+  "GDEST...", // destination receives the XLM balance
 ).build();
 
 // Or merge a different account (must also sign the transaction)
@@ -610,11 +612,11 @@ BumpSequenceOperation bumpOp = BumpSequenceOperationBuilder(
 
 ### Asset Operations
 
-Before receiving a custom asset, an account must create a trustline for it. Trustlines specify which assets the account accepts and set optional limits.
+Before receiving a custom asset, an account must create a trustline for it. Trustlines specify which assets the account accepts and set limits.
 
 #### Create Trustline
 
-Create a trustline to allow your account to hold a custom asset. The limit specifies the maximum amount you're willing to hold. If omitted, the limit defaults to the maximum possible value (unlimited).
+Create a trustline to allow your account to hold a custom asset. The limit specifies the maximum amount you're willing to hold. For the maximum possible value, pass `ChangeTrustOperationBuilder.MAX_LIMIT`.
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
@@ -627,7 +629,7 @@ ChangeTrustOperation trustOp = ChangeTrustOperationBuilder(
   "10000",  // limit (max amount you can hold)
 ).build();
 
-// Without limit (defaults to maximum possible value)
+// With the maximum possible limit
 ChangeTrustOperation trustOpUnlimited = ChangeTrustOperationBuilder(
   usdAsset,
   ChangeTrustOperationBuilder.MAX_LIMIT,
@@ -683,7 +685,7 @@ SetTrustLineFlagsOperation authorizeOp = SetTrustLineFlagsOperationBuilder(
   1,              // flags to set (1 = AUTHORIZED_FLAG)
 ).build();
 
-// Revoke authorization (holder can no longer receive, but can send)
+// Revoke authorization (holder can neither receive nor send the asset)
 SetTrustLineFlagsOperation revokeOp = SetTrustLineFlagsOperationBuilder(
   "GTRUSTOR...",
   usdAsset,
@@ -723,12 +725,12 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 Asset usdAsset = AssetTypeCreditAlphaNum4("USD", "GISSUER...");
 
-// Buy 50 USD at 0.20 USD per XLM (spend 250 XLM total)
+// Buy 50 USD at 5 XLM per USD (spend 250 XLM total)
 ManageBuyOfferOperation buyOp = ManageBuyOfferOperationBuilder(
   Asset.NATIVE, // selling asset (what you pay with)
   usdAsset,     // buying asset (what you receive)
   "50",         // amount to buy
-  "0.20",       // price (buying asset per selling asset)
+  "5",          // price (selling asset per buying asset)
 ).build();
 ```
 
@@ -1058,7 +1060,7 @@ Asset usdAsset = AssetTypeCreditAlphaNum4("USD", "GISSUER...");
 Transaction transaction = TransactionBuilder(sponsorAccount)
     .addOperation(BeginSponsoringFutureReservesOperationBuilder(userId).build())
     .addOperation(
-      ChangeTrustOperationBuilder(usdAsset)
+      ChangeTrustOperationBuilder(usdAsset, ChangeTrustOperationBuilder.MAX_LIMIT)
           .setSourceAccount(userId) // user creates the trustline
           .build(),
     )
@@ -1531,8 +1533,8 @@ Page<TradeResponse> tradesPage = await sdk.trades
     .execute();
 
 for (TradeResponse trade in tradesPage.records) {
-  print("${trade.baseAmount} ${trade.baseAssetCode}"
-      " for ${trade.counterAmount} ${trade.counterAssetCode}");
+  print("${trade.baseAmount} ${trade.baseAssetCode ?? 'XLM'}"
+      " for ${trade.counterAmount} ${trade.counterAssetCode ?? 'XLM'}");
 }
 ```
 
@@ -1592,14 +1594,14 @@ int startTime = DateTime.now()
     .millisecondsSinceEpoch;
 int endTime = DateTime.now().millisecondsSinceEpoch;
 
-Page<TradeAggregationResponse> aggregations = await sdk.tradeAggregations(
+Page<TradeAggregationResponse> aggregations = await (sdk.tradeAggregations(
   Asset.NATIVE,  // base asset
   usdAsset,      // counter asset
   startTime,     // start time in ms
   endTime,       // end time in ms
   3600000,       // resolution: 1 hour in ms
   0,             // offset
-).limit(24).execute();
+)..limit(24)).execute();
 
 for (TradeAggregationResponse candle in aggregations.records) {
   print("Open: ${candle.open}");
@@ -1679,14 +1681,14 @@ OrderBookResponse orderBook = await sdk.orderBook
     .buyingAsset(usdAsset)
     .execute();
 
-// Bids: offers to buy the base asset (XLM)
+// Bids: offers to buy the base asset (XLM); the amount is in USD, the asset the buyer pays with
 for (var bid in orderBook.bids) {
-  print("Bid: ${bid.amount} XLM at ${bid.price} USD");
+  print("Bid: ${bid.amount} USD at ${bid.price} USD per XLM");
 }
 
 // Asks: offers to sell the base asset (XLM)
 for (var ask in orderBook.asks) {
-  print("Ask: ${ask.amount} XLM at ${ask.price} USD");
+  print("Ask: ${ask.amount} XLM at ${ask.price} USD per XLM");
 }
 ```
 
@@ -1728,7 +1730,7 @@ Asset usdAsset = Asset.createNonNativeAsset("USD", "GISSUER...");
 
 // "If recipient needs 100 USD, how much XLM do I send?"
 Page<PathResponse> pathsPage = await sdk.strictReceivePaths
-    .sourceAccount("GSENDER...")
+    .sourceAssets([Asset.NATIVE])
     .destinationAsset(usdAsset)
     .destinationAmount("100")
     .execute();
@@ -1831,7 +1833,7 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 StellarSDK sdk = StellarSDK.TESTNET;
 
 LiquidityPoolResponse pool = await sdk.liquidityPools
-    .liquidityPool("poolid123...");
+    .forPoolId("poolid123...");
 print("Total shares: ${pool.totalShares}");
 print("Total trustlines: ${pool.totalTrustlines}");
 ```
@@ -1893,7 +1895,7 @@ if (page.records.isNotEmpty) {
 
 ## Streaming (SSE)
 
-Get real-time updates via Server-Sent Events. The SDK wraps SSE connections as Dart `Stream` objects that automatically reconnect on connection drops. Use `cursor("now")` to start from the current position rather than replaying historical data.
+Get real-time updates via Server-Sent Events. The SDK wraps SSE connections as Dart `Stream` objects that automatically reconnect on connection drops. Each failed connection goes to `onError`. Without this callback your app gets an uncaught error. Use `cursor("now")` to start from the current position rather than replaying historical data. Leave `cursor("now")` out for offers and the order book.
 
 Always store the `StreamSubscription` to cancel later when you no longer need updates.
 
@@ -1917,6 +1919,8 @@ StreamSubscription<OperationResponse> subscription = sdk.payments
   } else if (payment is PathPaymentStrictReceiveOperationResponse) {
     print("Path payment: ${payment.amount}");
   }
+}, onError: (error) {
+  print("Stream error: $error");
 });
 
 // Cancel when done
@@ -1941,6 +1945,8 @@ StreamSubscription<TransactionResponse> accountSubscription = sdk.transactions
     .listen((TransactionResponse tx) {
   print("Transaction: ${tx.hash}");
   print("Operations: ${tx.operationCount}");
+}, onError: (error) {
+  print("Stream error: $error");
 });
 
 // Stream all transactions on the network
@@ -1949,6 +1955,8 @@ StreamSubscription<TransactionResponse> networkSubscription = sdk.transactions
     .stream()
     .listen((TransactionResponse tx) {
   print("New transaction in ledger ${tx.ledger}");
+}, onError: (error) {
+  print("Stream error: $error");
 });
 ```
 
@@ -1968,6 +1976,8 @@ StreamSubscription<LedgerResponse> subscription = sdk.ledgers
     .listen((LedgerResponse ledger) {
   print("Ledger ${ledger.sequence} closed");
   print("Transactions: ${ledger.successfulTransactionCount}");
+}, onError: (error) {
+  print("Stream error: $error");
 });
 ```
 
@@ -1987,6 +1997,8 @@ StreamSubscription<OperationResponse> subscription = sdk.operations
     .stream()
     .listen((OperationResponse op) {
   print("Operation: ${op.type}");
+}, onError: (error) {
+  print("Stream error: $error");
 });
 ```
 
@@ -2006,6 +2018,8 @@ StreamSubscription<EffectResponse> subscription = sdk.effects
     .stream()
     .listen((EffectResponse effect) {
   print("Effect: ${effect.type}");
+}, onError: (error) {
+  print("Stream error: $error");
 });
 ```
 
@@ -2026,6 +2040,8 @@ StreamSubscription<TradeResponse> subscription = sdk.trades
     .stream()
     .listen((TradeResponse trade) {
   print("Trade: ${trade.baseAmount} for ${trade.counterAmount}");
+}, onError: (error) {
+  print("Stream error: $error");
 });
 ```
 
@@ -2047,12 +2063,14 @@ StreamSubscription<OrderBookResponse> subscription = sdk.orderBook
     .listen((OrderBookResponse orderBook) {
   print("Bids: ${orderBook.bids.length}");
   print("Asks: ${orderBook.asks.length}");
+}, onError: (error) {
+  print("Stream error: $error");
 });
 ```
 
 ### Stream Offers
 
-Stream offer updates for an account.
+Stream the open offers of an account, then each new offer. The stream does not report changes or removals of an offer; query the offers again for their current state.
 
 ```dart
 import 'dart:async';
@@ -2062,10 +2080,11 @@ StellarSDK sdk = StellarSDK.TESTNET;
 
 StreamSubscription<OfferResponse> subscription = sdk.offers
     .forAccount("GABC...")
-    .cursor("now")
     .stream()
     .listen((OfferResponse offer) {
   print("Offer ${offer.id}: ${offer.amount} at ${offer.price}");
+}, onError: (error) {
+  print("Stream error: $error");
 });
 ```
 
@@ -2395,7 +2414,7 @@ AssetTypePoolShare poolShareAsset = AssetTypePoolShare(assetA: Asset.NATIVE, ass
 
 ### Trustlines
 
-Before receiving a custom asset, an account must create a trustline for it. Trustlines specify which assets the account accepts and set optional limits.
+Before receiving a custom asset, an account must create a trustline for it. Trustlines specify which assets the account accepts and set limits.
 
 For detailed trustline operations (create, modify, remove, authorize), see [Asset Operations](#asset-operations) in the Operations chapter.
 

@@ -273,6 +273,7 @@ PaymentOperation paymentOp = PaymentOperationBuilder(
 
 ChangeTrustOperation trustOp = ChangeTrustOperationBuilder(
   Asset.createNonNativeAsset("USD", "GISSUER..."),
+  ChangeTrustOperationBuilder.MAX_LIMIT,
 ).build();
 
 // Add operations to transaction
@@ -362,7 +363,8 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 // Testnet
 SorobanServer server = SorobanServer("https://soroban-testnet.stellar.org");
 
-// Mainnet: SorobanServer("https://soroban.stellar.org")
+// Mainnet: use the URL of an RPC provider, see
+// https://developers.stellar.org/docs/data/apis/rpc/providers
 ```
 
 ### Health Check

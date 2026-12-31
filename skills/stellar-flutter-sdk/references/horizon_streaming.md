@@ -6,7 +6,7 @@ All code examples assume `import 'dart:async';` and `import 'package:stellar_flu
 
 ## Overview
 
-Horizon supports real-time updates via Server-Sent Events (SSE). The SDK wraps SSE connections as Dart `Stream` objects using a custom `EventSource` implementation. It opens a new connection when Horizon sends its close event or an event fails to parse; the app keeps the position and watches for a dead stream ([Reconnection Behavior](#reconnection-behavior)).
+Horizon supports real-time updates via Server-Sent Events (SSE). The SDK wraps SSE connections as Dart `Stream` objects that reconnect by themselves ([Reconnection Behavior](#reconnection-behavior)).
 
 ## Basic Streaming Pattern
 
@@ -34,11 +34,11 @@ StreamSubscription<OperationResponse> subscription = sdk.payments
 // subscription.cancel();
 ```
 
-The `stream()` method internally creates a broadcast `StreamController`. When you cancel the subscription (and no other listeners remain), the underlying `EventSource` is closed.
+The `stream()` method returns a broadcast stream. When you cancel the last subscription, the SDK closes the connection.
 
 ## Streamable Resources
 
-All resources follow the same pattern: `sdk.<resource>[.forAccount(id)].cursor('now').stream().listen(...)`.
+All resources except offers and the order book follow the same pattern: `sdk.<resource>[.forAccount(id)].cursor('now').stream().listen(...)`. Leave `cursor('now')` out for these two. The order book stream sends the book itself, not a list of events. `sdk.offers.forAccount(id).stream()` starts with the open offers, then delivers each new one; it does not report changes or removals.
 
 | Builder | Response Type | Supports `forAccount()` |
 |---------|--------------|------------------------|
@@ -47,7 +47,7 @@ All resources follow the same pattern: `sdk.<resource>[.forAccount(id)].cursor('
 | `sdk.operations` | `OperationResponse` | Yes |
 | `sdk.payments` | `OperationResponse` (type-check subclasses) | Yes |
 | `sdk.effects` | `EffectResponse` | Yes |
-| `sdk.offers` | `OfferResponse` | Yes |
+| `sdk.offers` | `OfferResponse` | Yes (required) |
 | `sdk.trades` | `TradeResponse` | Yes |
 | `sdk.orderBook` | `OrderBookResponse` | No (requires `sellingAsset`/`buyingAsset`) |
 
@@ -65,6 +65,8 @@ StreamSubscription<TransactionResponse> sub = sdk.transactions
     .stream()
     .listen((TransactionResponse tx) {
   print('TX ${tx.hash}: ${tx.operationCount} ops');
+}, onError: (error) {
+  print('Stream error: $error');
 });
 
 // Transactions for a specific account
@@ -74,6 +76,8 @@ StreamSubscription<TransactionResponse> accountSub = sdk.transactions
     .stream()
     .listen((TransactionResponse tx) {
   print('Account TX: ${tx.hash}');
+}, onError: (error) {
+  print('Stream error: $error');
 });
 ```
 
@@ -92,7 +96,9 @@ StreamSubscription<OrderBookResponse> sub = sdk.orderBook
     .buyingAsset(buying)
     .stream()
     .listen((OrderBookResponse book) {
-  print('Bids: ${book.bids?.length}, Asks: ${book.asks?.length}');
+  print('Bids: ${book.bids.length}, Asks: ${book.asks.length}');
+}, onError: (error) {
+  print('Stream error: $error');
 });
 ```
 
@@ -122,7 +128,6 @@ void startPaymentStream() {
     }
   }, onError: (error) {
     print('Stream error: $error');
-    // Parse errors arrive here; connection failures do not (see Reconnection Behavior)
   });
 }
 
@@ -134,60 +139,17 @@ void stopPaymentStream() {
 
 ## Reconnection Behavior
 
-The `stream()` method and the `EventSource` class reconnect as follows:
+The stream never ends by itself:
 
-1. When Horizon sends its close event or an event fails to parse, `stream()` opens a new `EventSource` with the same request URI and no last event id. With `cursor('now')` the events between the two connections are lost; with a fixed cursor the new connection starts at that cursor again and repeats events.
-2. A transport error inside a connection is not retried: the error escapes the stream as an uncaught asynchronous error, `onError` does not receive it, and no further events arrive. Catch it with `runZonedGuarded` around the subscription or with the app's global error handler, and restart the stream from the last saved paging token.
-3. When the HTTP response ends without a close event, the connection stays closed and the stream delivers no further events.
+1. After a dropped connection it reconnects and continues after the last event it delivered.
+2. If the connection drops before the first event, it starts at your cursor again. With `cursor('now')`, it misses the events in between.
+3. After a failed connection it waits 3 seconds, after repeated failures up to 30 seconds, and connects again. A 429 answer (rate limit) can ask for a longer wait, its `retryAfter`; the stream then waits that long.
 
-So the app keeps the `pagingToken` of the last event, resumes with `.cursor(lastPagingToken)` as in [Cursor Management](#cursor-management), and treats silence as a possibly dead stream.
+Save the `pagingToken` of the last event to resume after a restart of the app, as in [Cursor Management](#cursor-management). Cancel the old subscription before you open a new stream; otherwise both deliver.
 
 ## Error Handling
 
-The `onError` callback receives parse errors (malformed event data; the stream then reconnects). A failed connection, for example an HTTP error status when the stream opens, and transport errors do not reach `onError`; they surface as uncaught asynchronous errors. A stream that stops delivering events is detected through silence: restart it from the last paging token after a timeout.
-
-```dart
-import 'dart:async';
-
-import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
-
-// From your app: savedPagingToken (String)
-final StellarSDK sdk = StellarSDK.TESTNET;
-// Resume from the saved numeric paging token; repeated events must be handled
-// idempotently. Starting with 'now' can miss events during a reconnect.
-String lastPagingToken = savedPagingToken;
-StreamSubscription<OperationResponse>? subscription;
-Timer? silenceTimer;
-
-// Opens the stream at the last seen event and restarts it after two minutes of silence.
-void subscribe(String accountId) {
-  subscription?.cancel();
-  subscription = sdk.payments
-      .forAccount(accountId)
-      .cursor(lastPagingToken)
-      .stream()
-      .listen((OperationResponse response) {
-    lastPagingToken = response.pagingToken;
-    restartSilenceTimer(accountId);
-    // handle the payment
-  }, onError: (error) {
-    print('Stream error: $error'); // parse errors only
-  });
-  restartSilenceTimer(accountId);
-}
-
-// Silence is either a dead connection or an account without new payments;
-// resubscribing continues after the last handled paging token in either case.
-void restartSilenceTimer(String accountId) {
-  silenceTimer?.cancel();
-  silenceTimer = Timer(const Duration(minutes: 2), () => subscribe(accountId));
-}
-
-void unsubscribe() {
-  silenceTimer?.cancel();
-  subscription?.cancel();
-}
-```
+`onError` receives each failed connection and each event that the SDK cannot read. The stream goes on after both. Without `onError` they surface as uncaught asynchronous errors. `error` is a `TooManyRequestsException` at the rate limit and an `ErrorResponse` with the status in `code` for other HTTP errors.
 
 ## Resource Cleanup
 
@@ -209,7 +171,7 @@ class _PaymentScreenState extends State<PaymentScreen> {
         .forAccount(widget.accountId)
         .cursor('now')
         .stream()
-        .listen(_handlePayment);
+        .listen(_handlePayment, onError: (error) => print('Stream error: $error'));
   }
 
   @override

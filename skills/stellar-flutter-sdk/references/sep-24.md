@@ -231,7 +231,7 @@ Future<SEP24FeeResponse> fee(SEP24FeeRequest request)
 
 `SEP24FeeResponse` has a single field: `fee` (`double?`).
 
-**Throws:** `SEP24AuthenticationRequiredException` (403), `RequestErrorException` (4xx/5xx).
+**Throws:** `SEP24AuthenticationRequiredException`, `RequestErrorException`, `TooManyRequestsException`, `ErrorResponse`. When each one comes: [Error Handling](#11-error-handling).
 
 ---
 
@@ -400,7 +400,7 @@ SEP24InteractiveResponse response = await service.deposit(request);
 // After completion, check tx.claimableBalanceId if the anchor used a claimable balance
 ```
 
-**Throws:** `SEP24AuthenticationRequiredException` (403), `RequestErrorException` (4xx/5xx).
+**Throws:** `SEP24AuthenticationRequiredException`, `RequestErrorException`, `TooManyRequestsException`, `ErrorResponse`. When each one comes: [Error Handling](#11-error-handling).
 
 ---
 
@@ -543,7 +543,7 @@ if (tx.status == 'pending_user_transfer_start') {
 }
 ```
 
-**Throws:** `SEP24AuthenticationRequiredException` (403), `RequestErrorException` (4xx/5xx).
+**Throws:** `SEP24AuthenticationRequiredException`, `RequestErrorException`, `TooManyRequestsException`, `ErrorResponse`. When each one comes: [Error Handling](#11-error-handling).
 
 ---
 
@@ -598,7 +598,7 @@ Future<SEP24TransactionResponse> transaction(SEP24TransactionRequest request)
 
 At least one of `id`, `stellarTransactionId`, or `externalTransactionId` must be set.
 
-**Throws:** `SEP24TransactionNotFoundException` (404), `SEP24AuthenticationRequiredException` (403), `RequestErrorException` (4xx/5xx).
+**Throws:** `SEP24TransactionNotFoundException`, `SEP24AuthenticationRequiredException`, `RequestErrorException`, `TooManyRequestsException`, `ErrorResponse`. When each one comes: [Error Handling](#11-error-handling).
 
 ### Polling loop
 
@@ -741,7 +741,7 @@ if (response.transactions.isNotEmpty) {
 }
 ```
 
-**Throws:** `SEP24AuthenticationRequiredException` (403), `RequestErrorException` (4xx/5xx).
+**Throws:** `SEP24AuthenticationRequiredException`, `RequestErrorException`, `TooManyRequestsException`, `ErrorResponse`. When each one comes: [Error Handling](#11-error-handling).
 
 ---
 
@@ -923,13 +923,17 @@ if (tx.refunds != null) {
 
 ## 11. Error Handling
 
-Three exceptions can be thrown by SEP-24 service methods:
+SEP-24 service methods throw these exceptions for an error status:
 
 | Exception | HTTP status | Trigger | Action |
 |-----------|-------------|---------|--------|
 | `SEP24AuthenticationRequiredException` | 403 | JWT missing, expired, or invalid | Re-authenticate with SEP-10 and retry |
 | `RequestErrorException` | 400/5xx | Invalid parameters, unsupported asset, server error | Check `exception.error` for anchor error details |
 | `SEP24TransactionNotFoundException` | 404 | Transaction ID unknown or not owned by user | Only thrown by `transaction()`, not `transactions()` |
+| `TooManyRequestsException` | 429 | Rate limit reached | Retry after `exception.retryAfter` seconds, if set |
+| `ErrorResponse` | Any except 429 | Every other error answer, for example one without an `error` message | Check `exception.code` and `exception.body` |
+
+`info()` throws only `ErrorResponse` and `TooManyRequestsException`.
 
 `RequestErrorException` has a field `error` (String) with the anchor's error message, and `toString()` returns that message.
 

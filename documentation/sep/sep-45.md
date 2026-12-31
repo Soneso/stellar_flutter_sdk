@@ -35,7 +35,7 @@ The `jwtToken()` method handles the entire flow automatically. This example load
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 // Your contract account (must implement __check_auth)
-const contractId = 'CCIBUCGPOHWMMMFPFTDWBSVHQRT4DIBJ7AD6BZJYDITBK2LCVBYW7HUQ';
+const contractId = 'CDZJIDQW5WTPAZ64PGIJGVEIDNK72LL3LKUZWG3G6GWXYQKI2JNIVFNV';
 
 // Signer registered in your contract's __check_auth implementation
 final signer = KeyPair.fromSecretSeed('SXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX');
@@ -84,7 +84,7 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 final webAuth = WebAuthForContracts(
   'https://anchor.example.com/auth/sep45',
-  'CCALHRGH5RXIDJDRLPPG4ZX2S563TB2QKKJR4STWKVQCYB6JVPYQXHRG', // webAuthContractId (C...)
+  'CA7A3N2BB35XMTFPAYWVZEF4TEYXW7DAEWDXJNQGUPR5SWSM2UVZCJM2', // webAuthContractId (C...)
   'GBWMCCC3NHSKLAOJDBKKYW7SSH2PFTTNVFKWSGLWGDLEBKLOVP5JLBBP', // serverSigningKey (G...)
   'anchor.example.com',
   Network.TESTNET,
@@ -93,14 +93,14 @@ final webAuth = WebAuthForContracts(
 
 ### Custom Soroban RPC URL
 
-By default, the SDK uses `soroban-testnet.stellar.org` for testnet and `soroban.stellar.org` for pubnet. Specify a custom URL if you run a private RPC server.
+To set the signature expiration, the SDK reads the current ledger from a Soroban RPC server. On testnet it uses `https://soroban-testnet.stellar.org` by default. On any other network, pass the URL of your RPC provider: to the constructor as `sorobanRpcUrl`, to `fromDomain()` as `sorobanServer: SorobanServer(url)`.
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 final webAuth = WebAuthForContracts(
   'https://anchor.example.com/auth/sep45',
-  'CCALHRGH5RXIDJDRLPPG4ZX2S563TB2QKKJR4STWKVQCYB6JVPYQXHRG',
+  'CA7A3N2BB35XMTFPAYWVZEF4TEYXW7DAEWDXJNQGUPR5SWSM2UVZCJM2',
   'GBWMCCC3NHSKLAOJDBKKYW7SSH2PFTTNVFKWSGLWGDLEBKLOVP5JLBBP',
   'anchor.example.com',
   Network.TESTNET,
@@ -115,7 +115,7 @@ The `jwtToken()` method executes the complete SEP-45 flow: requesting the challe
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
-const contractId = 'CCIBUCGPOHWMMMFPFTDWBSVHQRT4DIBJ7AD6BZJYDITBK2LCVBYW7HUQ';
+const contractId = 'CDZJIDQW5WTPAZ64PGIJGVEIDNK72LL3LKUZWG3G6GWXYQKI2JNIVFNV';
 final signer = KeyPair.fromSecretSeed('SXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX');
 
 final webAuth = await WebAuthForContracts.fromDomain('anchor.example.com', Network.TESTNET);
@@ -168,7 +168,7 @@ final webAuth = await WebAuthForContracts.fromDomain('anchor.example.com', Netwo
 final jwtToken = await webAuth.jwtToken(contractId, []);
 ```
 
-**Note:** When the signers list is empty, the SDK skips the Soroban RPC call since no signature expiration is needed. This only works if both the anchor and your contract support signature-less authentication.
+**Note:** An empty signers list works only if both the anchor and your contract support signature-less authentication.
 
 ## Client domain verification
 
@@ -181,7 +181,7 @@ When you have direct access to the client domain's signing key, you can sign loc
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
-const contractId = 'CCIBUCGPOHWMMMFPFTDWBSVHQRT4DIBJ7AD6BZJYDITBK2LCVBYW7HUQ';
+const contractId = 'CDZJIDQW5WTPAZ64PGIJGVEIDNK72LL3LKUZWG3G6GWXYQKI2JNIVFNV';
 final signer = KeyPair.fromSecretSeed('SXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX');
 
 // Your wallet's SIGNING_KEY from stellar.toml
@@ -207,7 +207,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
-const contractId = 'CCIBUCGPOHWMMMFPFTDWBSVHQRT4DIBJ7AD6BZJYDITBK2LCVBYW7HUQ';
+const contractId = 'CDZJIDQW5WTPAZ64PGIJGVEIDNK72LL3LKUZWG3G6GWXYQKI2JNIVFNV';
 final signer = KeyPair.fromSecretSeed('SXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX');
 
 Future<SorobanAuthorizationEntry> signingCallback(SorobanAuthorizationEntry entry) async {
@@ -252,7 +252,7 @@ For more control, you can execute each step individually. Helpful for debugging 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
-const contractAccountId = 'CCIBUCGPOHWMMMFPFTDWBSVHQRT4DIBJ7AD6BZJYDITBK2LCVBYW7HUQ';
+const contractAccountId = 'CDZJIDQW5WTPAZ64PGIJGVEIDNK72LL3LKUZWG3G6GWXYQKI2JNIVFNV';
 final signerKeyPair = KeyPair.fromSecretSeed('SXXXXX...');
 const homeDomain = 'anchor.example.com';
 
@@ -427,13 +427,25 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 // Testnet
 final webAuthTestnet = await WebAuthForContracts.fromDomain('testnet.anchor.com', Network.TESTNET);
 
-// Public network (mainnet)
-final webAuthPubnet = await WebAuthForContracts.fromDomain('anchor.com', Network.PUBLIC);
+// Public network (mainnet), with the URL of your RPC provider
+final webAuthPubnet = await WebAuthForContracts.fromDomain(
+  'anchor.com',
+  Network.PUBLIC,
+  sorobanServer: SorobanServer('https://your-rpc-provider.example.com'),
+);
 ```
 
 ## Protocol 27 credentials
 
-The SDK signs whichever credential arm the server returns. `jwtToken()` accepts `ADDRESS`, `ADDRESS_V2`, and `ADDRESS_WITH_DELEGATES` entries (protocol 27, CAP-71) and preserves the arm on write-back, so no flow change is needed when an anchor adopts the V2 or delegated arms. For `ADDRESS_WITH_DELEGATES` entries, every signer registered in the contract's `__check_auth` rules must be supplied in the signers list, including delegate signers.
+A challenge can let another address, a delegate, sign for your contract account (`ADDRESS_WITH_DELEGATES` credentials, CAP-71). `jwtToken()` accepts these credentials as well as `ADDRESS` and `ADDRESS_V2`, but signs for the contract account only. Add the signature of a delegate between steps 5 and 6 of the [step-by-step flow](#step-by-step-authentication). The delegate signs the same expiration ledger, which step 5 has already set.
+
+```dart
+// delegateAddress: address of the delegate, delegateKeyPair: its key pair
+final clientEntry = signedEntries.firstWhere((entry) =>
+    entry.credentials.innerAddressCredentials?.address.toXdr().toStrKey() ==
+    contractAccountId);
+clientEntry.sign(delegateKeyPair, Network.TESTNET, forAddress: delegateAddress);
+```
 
 ## Reference contracts
 

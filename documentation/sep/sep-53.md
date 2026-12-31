@@ -21,6 +21,7 @@ Sign a message and verify the signature:
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+import 'dart:typed_data';
 
 // Generate a random keypair (or use KeyPair.fromSecretSeed() for an existing key)
 KeyPair keyPair = KeyPair.random();
@@ -41,6 +42,7 @@ Sign a message and encode the signature for transmission. The raw signature is 6
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+import 'dart:typed_data';
 import 'dart:convert';
 
 KeyPair keyPair = KeyPair.fromSecretSeed("SXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX");
@@ -63,6 +65,7 @@ Verify a signature using only the public key. This is typically done server-side
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+import 'dart:typed_data';
 import 'dart:convert';
 
 // Create keypair from public key only (no private key needed for verification)
@@ -87,6 +90,7 @@ If the signature was transmitted as a hex string, decode it with `Util.hexToByte
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+import 'dart:typed_data';
 
 KeyPair publicKey = KeyPair.fromAccountId("GABC...");
 
@@ -103,6 +107,7 @@ The message doesn't have to be text. You can sign any binary data such as file c
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+import 'dart:typed_data';
 import 'dart:convert';
 import 'dart:io';
 
@@ -122,6 +127,7 @@ A complete authentication flow where the server generates a challenge and the cl
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+import 'dart:typed_data';
 import 'dart:convert';
 import 'dart:math';
 
@@ -157,6 +163,7 @@ Attempting to sign with a public-key-only keypair throws an `Exception`:
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+import 'dart:typed_data';
 
 // This keypair has no private key
 KeyPair publicKeyOnly = KeyPair.fromAccountId("GABC...");
@@ -175,6 +182,8 @@ Use `canSign()` to check whether a keypair has a private key before attempting t
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+import 'dart:typed_data';
+import 'dart:convert';
 
 KeyPair keyPair = KeyPair.fromSecretSeed("SXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX");
 
@@ -192,6 +201,7 @@ When verification fails, several causes are possible:
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+import 'dart:typed_data';
 import 'dart:convert';
 
 KeyPair publicKey = KeyPair.fromAccountId("GABC...");
@@ -234,6 +244,7 @@ Use these official test vectors from the SEP-53 specification to validate your i
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+import 'dart:typed_data';
 import 'dart:convert';
 
 String seed = "SAKICEVQLYWGSOJS4WW7HZJWAHZVEEBS527LHK5V4MLJALYKICQCJXMW";
@@ -261,6 +272,7 @@ print("ASCII test vector passed");
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+import 'dart:typed_data';
 import 'dart:convert';
 
 String seed = "SAKICEVQLYWGSOJS4WW7HZJWAHZVEEBS527LHK5V4MLJALYKICQCJXMW";
@@ -282,6 +294,7 @@ print("Japanese test vector passed");
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+import 'dart:typed_data';
 import 'dart:convert';
 
 String seed = "SAKICEVQLYWGSOJS4WW7HZJWAHZVEEBS527LHK5V4MLJALYKICQCJXMW";
@@ -336,6 +349,7 @@ SEP-53 signatures work across all Stellar SDKs. A signature created in Java, Pyt
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
+import 'dart:typed_data';
 import 'dart:convert';
 
 // Signature from Java/Python/PHP SDK

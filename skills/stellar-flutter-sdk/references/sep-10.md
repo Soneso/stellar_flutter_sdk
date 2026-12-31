@@ -129,7 +129,7 @@ Future<String> jwtToken(
   List<KeyPair> signers,                                    // must include private keys
   {
     int? memo,                                              // ID memo for shared accounts (G... only)
-    String? homeDomain,                                     // override home domain when server serves multiple
+    String? homeDomain,                                     // optional; if set, must equal the home domain of this instance
     String? clientDomain,                                   // wallet domain for client attribution
     KeyPair? clientDomainAccountKeyPair,                    // wallet signing keypair (if local)
     Future<String> Function(String transactionXdr)?         // callback for remote signing
@@ -235,7 +235,7 @@ import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 // From your app: baseSecretSeed (String)
 void main() async {
-  final webAuth = await WebAuth.fromDomain('testanchor.stellar.org', Network.TESTNET);
+  final webAuth = await WebAuth.fromDomain('anchor.example.com', Network.TESTNET);
 
   // Muxed account address (M...) — encodes both the G... account and a memo ID
   const muxedAccountId = 'MB4L7JUU5DENUXYH3ANTLVYQL66KQLDDJTN5SF7MWEDGWSGUA375UAAAAAAACMICQP7P4';
@@ -371,21 +371,21 @@ await webAuth.jwtToken(accountId, [keyPair],
 
 ## Multiple Home Domains
 
-When an anchor's auth server handles multiple home domains, use `homeDomain` to specify
-which domain the challenge should be issued for.
+When an anchor's auth server handles multiple home domains, create one `WebAuth` instance
+per domain: `fromDomain()` reads the `stellar.toml` of that domain, and the SDK refuses a challenge
+for another one.
 
 ```dart
 import 'package:stellar_flutter_sdk/stellar_flutter_sdk.dart';
 
 // From your app: userSecretSeed (String)
 void main() async {
-  final webAuth = await WebAuth.fromDomain('testanchor.stellar.org', Network.TESTNET);
+  final webAuth = await WebAuth.fromDomain('other-domain.com', Network.TESTNET);
   final userKeyPair = KeyPair.fromSecretSeed(userSecretSeed);
 
   final jwtToken = await webAuth.jwtToken(
     userKeyPair.accountId,
     [userKeyPair],
-    homeDomain: 'other-domain.com',
   );
 
   print('Authenticated as ${userKeyPair.accountId}');
